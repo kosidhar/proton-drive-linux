@@ -947,6 +947,12 @@ describe('the Shared with me folder in the drive (#629)', () => {
             async topNames() {
                 return new Map();
             },
+            async item() {
+                return null;
+            },
+            servedRevision() {
+                return undefined;
+            },
         };
         return { drive, calls };
     }

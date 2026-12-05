@@ -1180,7 +1180,8 @@ impl State {
             // The Shared with me folder's files are read-only (#629). Its folders keep their write bits: the kernel checks
             // them (default_permissions) before the helper sees a change, and the unlinker's announcements of a new or
             // gone share must get past that check. The helper refuses every other change there with EROFS
-            Node::Online(entry) => match (entry.kind, entry.shared) {
+            // A shared file the owner may change has its write bits (#635)
+            Node::Online(entry) => match (entry.kind, entry.shared && !entry.writable) {
                 (Kind::File, false) => virtual_attr(FileType::RegularFile, 0o644, entry.size, entry.mtime),
                 (Kind::File, true) => virtual_attr(FileType::RegularFile, 0o444, entry.size, entry.mtime),
                 (Kind::Folder, _) => virtual_attr(FileType::Directory, 0o755, 0, entry.mtime),
@@ -4032,7 +4033,8 @@ mod tests {
                 r#"[{"name":"Team","type":"folder","size":0,"mtimeMs":5,"shared":true},
                     {"name":"a.txt","type":"file","size":12,"mtimeMs":5,"shared":true},
                     {"name":"Notes.protondoc","type":"file","size":2,"mtimeMs":5,"shared":true,
-                     "placeholder":{"kind":"doc","content":"{}"}}]"#
+                     "placeholder":{"kind":"doc","content":"{}"}},
+                    {"name":"w.txt","type":"file","size":3,"mtimeMs":5,"shared":true,"writable":true}]"#
             } else if line.starts_with("GET /vfs/children") {
                 "[]"
             } else if line.starts_with("POST /vfs/hydrate") {
@@ -4107,6 +4109,17 @@ mod tests {
             let err = s.daemon.delete("x.txt", removal).unwrap_err();
             assert_eq!(refusal("delete", err, allowed).errno, Errno::EROFS);
         }
+    }
+
+    #[test]
+    fn a_writable_shared_file_is_0o644_and_a_read_only_one_0o444() {
+        let g = shared_drive("shared-writable", || r#"{"ok":true}"#.into());
+        let s = &g.drive.state;
+        s.listing(Path::new(""));
+        s.listing(Path::new("Shared with me"));
+        let perm = |rel: &str| s.attr(1, &s.resolve(Path::new(rel)).unwrap()).perm;
+        assert_eq!(perm("Shared with me/w.txt"), 0o644);
+        assert_eq!(perm("Shared with me/a.txt"), 0o444);
     }
 
     #[test]

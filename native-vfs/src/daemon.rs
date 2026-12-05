@@ -378,6 +378,9 @@ struct WireEntry {
     /// In the Shared with me folder, or the folder itself (#629)
     #[serde(default)]
     shared: bool,
+    /// One the owner may change (#635)
+    #[serde(default)]
+    writable: bool,
 }
 
 #[derive(Deserialize)]
@@ -409,7 +412,7 @@ fn parse_children(body: serde_json::Value) -> Result<Vec<Entry>, DaemonError> {
                 _ => None,
             };
             let size = placeholder.as_ref().map_or(e.size as u64, |p| p.len() as u64);
-            Some(Entry { name: e.name.into(), kind, size, mtime, local: false, placeholder, shared: e.shared })
+            Some(Entry { name: e.name.into(), kind, size, mtime, local: false, placeholder, shared: e.shared, writable: e.writable })
         })
         .collect())
 }

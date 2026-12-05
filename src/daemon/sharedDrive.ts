@@ -102,7 +102,12 @@ export async function sweepAndTell(drive: Pick<SharedDrive, 'sweep'>, tell: () =
 
 export interface SharedEntry extends VfsEntry {
     shared: true;
+    // The owner may change it: an Editor's or Admin's item, never a Doc or Sheet (#635)
+    writable?: true;
 }
+
+// The owner's role on a shared item: null when it can't be worked out, which is read-only (#635)
+export type Role = 'viewer' | 'editor' | 'admin';
 
 export interface SharedDriveDeps {
     sdk: Pick<ProtonDriveClient, 'iterateSharedWithMeNodeUids' | 'iterateNodes' | 'iterateFolderChildren'>;
@@ -138,11 +143,27 @@ export interface SharedDrive {
     states(rel: string): FolderStates | null;
     // Each top item's name in the folder, by node uid (#636)
     topNames(): Promise<Map<string, string>>;
+    // The item at a path in the folder (null for the folder itself), as itemAt walks to it (#635)
+    item(rel: string, fresh: boolean): Promise<SharedItem | null>;
+    // The version hydrate last answered for a node: what an app opened, which an edit starts from (#635)
+    servedRevision(nodeUid: string): string | undefined;
 }
 
-interface Item {
+export interface SharedItem {
     entry: SharedEntry;
     node: NodeEntity;
+    role: Role | null;
+}
+type Item = SharedItem;
+
+// A role as Proton gives it: its own, or for 'inherited' its folder's. Anything else can't be worked out
+function roleOf(given: string | undefined, parent: Role | null): Role | null {
+    if (given === 'viewer' || given === 'editor' || given === 'admin') return given;
+    return given === 'inherited' ? parent : null;
+}
+
+function withRole(entry: SharedEntry, role: Role | null): SharedEntry {
+    return (role === 'editor' || role === 'admin') && !entry.placeholder ? { ...entry, writable: true } : entry;
 }
 
 interface Listing {
@@ -189,10 +210,12 @@ function topItems(nodes: NodeEntity[]): Map<string, Item> {
     for (const node of sorted) {
         const entry = entryOf(node, '');
         if (!entry) continue;
+        // The share's own role; an item inherited from a shared folder above says its own, or none
+        const role = roleOf(node.membership?.role ?? node.directRole, null);
         for (const name of downloadNames(entry.name)) {
             if (items.has(name)) continue;
             if (remoteNameProblem(name) !== null) break;
-            items.set(name, { entry: { ...entry, name }, node });
+            items.set(name, { entry: withRole({ ...entry, name }, role), node, role });
             break;
         }
     }
@@ -200,14 +223,16 @@ function topItems(nodes: NodeEntity[]): Map<string, Item> {
 }
 
 // A folder's children. Names are unique in a Proton folder; a Doc's placeholder gives way to a real item of its name
-function folderItems(nodes: NodeEntity[], parentUid: string): Map<string, Item> {
+function folderItems(nodes: NodeEntity[], parentUid: string, parentRole: Role | null): Map<string, Item> {
     const items = new Map<string, Item>();
     const placeholders: Item[] = [];
     for (const node of nodes) {
-        const entry = entryOf(node, parentUid);
-        if (!entry) continue;
-        if (entry.placeholder) placeholders.push({ entry, node });
-        else if (!items.has(entry.name)) items.set(entry.name, { entry, node });
+        const found = entryOf(node, parentUid);
+        if (!found) continue;
+        const role = roleOf(node.directRole, parentRole);
+        const entry = withRole(found, role);
+        if (entry.placeholder) placeholders.push({ entry, node, role });
+        else if (!items.has(entry.name)) items.set(entry.name, { entry, node, role });
     }
     for (const p of placeholders) if (!items.has(p.entry.name)) items.set(p.entry.name, p);
     return items;
@@ -227,9 +252,18 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
     // The downloads under way, by cache file name
     const downloading = new Map<string, Promise<{ path: string }>>();
 
+    // Each listed node's role, so its folder's children can inherit it (a folder is listed only after its parent)
+    const roles = new Map<string, Role | null>();
+    // The version hydrate last answered for each node (#635)
+    const served = new Map<string, string>();
+
     async function fetchItems(uid: string): Promise<Map<string, Item>> {
-        if (uid === TOP) return topItems(await loadSharedWithMe(sdk));
-        return folderItems(await Array.fromAsync(sdk.iterateFolderChildren(uid)), uid);
+        const items =
+            uid === TOP
+                ? topItems(await loadSharedWithMe(sdk))
+                : folderItems(await Array.fromAsync(sdk.iterateFolderChildren(uid)), uid, roles.get(uid) ?? null);
+        for (const item of items.values()) roles.set(item.node.uid, item.role);
+        return items;
     }
 
     // A folder's items from Proton, one fetch at a time; when Proton fails, the last good listing of this run
@@ -366,13 +400,25 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
             const revision = item.node.activeRevision;
             if (!revision) throw new DriveOpError('EIO', 'The file has no content in Proton Drive');
             const name = cacheFileName(item.node.uid, revision.uid);
-            const running = downloading.get(name);
-            if (running) return running;
-            const pending: Promise<{ path: string }> = download(item.node, revision.uid, item.entry.size, opener).finally(() => {
-                if (downloading.get(name) === pending) downloading.delete(name);
-            });
-            downloading.set(name, pending);
-            return pending;
+            let pending = downloading.get(name);
+            if (!pending) {
+                const started: Promise<{ path: string }> = download(item.node, revision.uid, item.entry.size, opener).finally(() => {
+                    if (downloading.get(name) === started) downloading.delete(name);
+                });
+                downloading.set(name, started);
+                pending = started;
+            }
+            const answer = await pending;
+            if (born === epoch) served.set(item.node.uid, revision.uid);
+            return answer;
+        },
+
+        async item(rel, fresh) {
+            return itemAt(partsOf(rel), fresh);
+        },
+
+        servedRevision(nodeUid) {
+            return served.get(nodeUid);
         },
 
         invalidate() {
@@ -387,6 +433,8 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
             generation++;
             fetching.clear();
             listings.clear();
+            roles.clear();
+            served.clear();
             await rm(deps.cacheDir, { recursive: true, force: true });
         },
 

@@ -137,6 +137,30 @@ describe('the Shared with me folder: names and listings (#629)', () => {
         expect(await drive.topNames()).toEqual(new Map([['a', 'Report.pdf'], ['b', 'Report (1).pdf'], ['team', 'Team']]));
     });
 
+    test("an Editor share's items are writable, a Viewer's not, inherited follows the folder (#635)", async () => {
+        const proton = fakeProton();
+        proton.top.find((n) => n.uid === 'team').membership = { ...shared('03'), role: 'editor' };
+        for (const n of [...proton.children.team, ...proton.children.plans]) n.directRole = 'inherited';
+        const { drive } = makeDrive({}, proton);
+        const writable = async (rel: string) => Object.fromEntries((await drive.children(rel)).map((e) => [e.name, e.writable === true]));
+        expect(await writable('')).toEqual({ 'Report.pdf': false, 'Report (1).pdf': false, Team: true });
+        expect(await writable('Team')).toEqual({ 'Notes.protondoc': false, Plans: true }); // a Doc stays browser-only
+        expect(await writable('Team/Plans')).toEqual({ 'q1.txt': true });
+        expect((await drive.item('Team/Plans/q1.txt', false))?.role).toBe('editor');
+        expect(await drive.item('', false)).toBeNull();
+    });
+
+    test("a role it can't work out is read-only (#635)", async () => {
+        const proton = fakeProton();
+        proton.top.find((n) => n.uid === 'team').membership = { ...shared('03'), role: 'admin' };
+        proton.children.team[1].directRole = 'viewer'; // Plans: given as Viewer below an Admin share
+        const { drive } = makeDrive({}, proton);
+        expect((await drive.children('Team')).find((e) => e.name === 'Plans')?.writable).toBeUndefined();
+        // q1.txt says no role at all: read-only
+        expect((await drive.children('Team/Plans'))[0]?.writable).toBeUndefined();
+        expect((await drive.item('Team/Plans/q1.txt', false))?.role).toBeNull();
+    });
+
     test('a folder lists its children, files with size and time, every entry marked shared', async () => {
         const { drive } = makeDrive();
         const entries = await drive.children('Team/Plans');
@@ -310,6 +334,15 @@ describe('the Shared with me folder: opening files (#629)', () => {
         expect(counter.fetches).toBe(1);
         expect(readdirSync(backing)).toEqual([]);
         expect(readdirSync(cacheDir)).toEqual([cacheFileName('uid-q1', 'rev-1')]);
+    });
+
+    test('hydrate remembers the version it served (#635)', async () => {
+        const { drive } = withCache();
+        expect(drive.servedRevision('uid-q1')).toBeUndefined();
+        await drive.hydrate('Team/Plans/q1.txt');
+        expect(drive.servedRevision('uid-q1')).toBe('rev-1');
+        await drive.clearCache();
+        expect(drive.servedRevision('uid-q1')).toBeUndefined();
     });
 
     test('two opens at once download once', async () => {

@@ -27,6 +27,8 @@ pub struct Entry {
     /// In the read-only Shared with me folder, or that folder itself, as the daemon marks it (#629): never put in the
     /// backing store, never changed
     pub shared: bool,
+    /// In the Shared with me folder, an item the owner may change: an Editor's or Admin's (#635)
+    pub writable: bool,
 }
 
 /// The file GNOME reads the sidebar name from; the helper serves it read-only at the root.
@@ -59,6 +61,7 @@ pub fn read_local(dir: &Path) -> Vec<Entry> {
             local: true,
             placeholder: None,
             shared: false,
+            writable: false,
         })
     })
     .collect()
@@ -82,6 +85,7 @@ pub fn merge_listing(local: Vec<Entry>, remote: Vec<Entry>, is_root: bool) -> Ve
             local: true,
             placeholder: None,
             shared: false,
+            writable: false,
         });
     }
     merged
@@ -92,11 +96,11 @@ mod tests {
     use super::*;
 
     fn file(name: &str, size: u64, local: bool) -> Entry {
-        Entry { name: name.into(), kind: Kind::File, size, mtime: UNIX_EPOCH, local, placeholder: None, shared: false }
+        Entry { name: name.into(), kind: Kind::File, size, mtime: UNIX_EPOCH, local, placeholder: None, shared: false, writable: false }
     }
 
     fn folder(name: &str, local: bool) -> Entry {
-        Entry { name: name.into(), kind: Kind::Folder, size: 0, mtime: UNIX_EPOCH, local, placeholder: None, shared: false }
+        Entry { name: name.into(), kind: Kind::Folder, size: 0, mtime: UNIX_EPOCH, local, placeholder: None, shared: false, writable: false }
     }
 
     fn names(entries: &[Entry]) -> Vec<&str> {
