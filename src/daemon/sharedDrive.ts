@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { chmod, lstat, mkdir, readdir, rename, rm, rmdir, utimes } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -80,6 +80,24 @@ export function withDrivePaths(
             return { ...listing, items: listing.items.map((item) => (at.has(item.uid) ? { ...item, drivePath: at.get(item.uid) } : item)) };
         },
     };
+}
+
+// The daily sweep of the cache: the files it removed go back to online-only in the file managers (#637). A telling
+// that fails (the engine can't list yet, at start) is not the sweep's failure: the icons catch up at the next change
+export async function sweepAndTell(drive: Pick<SharedDrive, 'sweep'>, tell: () => void, warn: (line: string) => void): Promise<void> {
+    let removed: number;
+    try {
+        removed = await drive.sweep();
+    } catch (e) {
+        warn(`Shared with me: the cache sweep failed: ${String(e)}`);
+        return;
+    }
+    if (removed === 0) return;
+    try {
+        tell();
+    } catch {
+        // Told at the next change instead
+    }
 }
 
 export interface SharedEntry extends VfsEntry {
@@ -339,7 +357,10 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
         async hydrate(rel, opener) {
             // An app the user blocked is refused first, quietly, as in My files
             if (opener !== undefined && deps.blockedApps().includes(opener)) throw new DriveOpError('EACCES', `Blocked: ${opener}`);
+            const born = epoch;
             const item = await itemAt(partsOf(rel), true);
+            // Signed out or in, or the folder hidden, while Proton answered: nothing is downloaded for it (#649)
+            if (born !== epoch) throw new DriveOpError('EIO', 'Shared with me changed while the file was opening');
             if (!item || item.entry.type === 'folder') throw new DriveOpError('EISDIR', 'Not a file');
             if (item.entry.placeholder) throw new DriveOpError('EPERM', 'A Proton Doc or Sheet opens in the browser');
             const revision = item.node.activeRevision;
@@ -411,10 +432,17 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
                 items = listings.get(item.node.uid)?.items;
             }
             if (!items) return null;
+            // One read of the cache folder for the whole folder's icons, not one look-up per file (#649)
+            let inCache: Set<string>;
+            try {
+                inCache = new Set(readdirSync(deps.cacheDir));
+            } catch {
+                inCache = new Set();
+            }
             const children: Record<string, ItemState | null> = {};
             for (const [name, { entry, node }] of items) {
                 const revision = node.activeRevision;
-                const cached = revision && existsSync(path.join(deps.cacheDir, cacheFileName(node.uid, revision.uid)));
+                const cached = revision && inCache.has(cacheFileName(node.uid, revision.uid));
                 const availability = cached ? 'downloaded' : 'online-only';
                 children[name] = entry.type === 'file' && !entry.placeholder ? { availability, transfer: null, readOnly: true } : null;
             }

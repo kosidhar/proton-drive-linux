@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { NodeType } from '@protontech/drive-sdk';
 
-import { cacheFileName, createSharedDrive, forgetSharedCache, refreshingShared, sharedCacheDir, sharedRootName, withDrivePaths, type SharedDriveDeps } from '../src/daemon/sharedDrive';
+import { cacheFileName, createSharedDrive, forgetSharedCache, refreshingShared, sharedCacheDir, sharedRootName, sweepAndTell, withDrivePaths, type SharedDriveDeps } from '../src/daemon/sharedDrive';
 import type { SharedWithMeService } from '../src/daemon/sharedWithMe';
 import { LOCAL_RESERVE_BYTES } from '../src/sync/syncEngine';
 
@@ -471,6 +471,19 @@ describe('the Shared with me folder: opening files (#629)', () => {
         expect(proton.calls.top).toBe(1);
     });
 
+    test('an open still waiting on Proton when the account changes or the folder is hidden downloads nothing (#649)', async () => {
+        const { drive, proton, cacheDir, counter } = withCache();
+        const release = slow(proton);
+        const opening = drive.hydrate('Team/Plans/q1.txt');
+        opening.catch(() => {});
+        for (let i = 0; i < 100 && proton.calls.top < 1; i++) await Promise.resolve();
+        await drive.clearCache();
+        release();
+        await expect(opening).rejects.toMatchObject({ code: 'EIO' });
+        expect(counter.fetches).toBe(0);
+        expect(existsSync(cacheDir)).toBe(false);
+    });
+
     test('a sweep says how many files it removed (#637)', async () => {
         const { drive, clock, cacheDir } = withCache();
         await drive.hydrate('Team/Plans/q1.txt');
@@ -506,6 +519,26 @@ test('a slow look-up of the paths never holds the page past a short grace (#636)
     const listing = await withDrivePaths(page, () => new Promise(() => {}), 20).list();
     expect(listing.items).toEqual([{ uid: 'a' }] as never);
     expect(Date.now() - started).toBeLessThan(500);
+});
+
+test("the daily sweep tells the file managers only when it removed files, and a failed telling isn't the sweep's (#649)", async () => {
+    const warned: string[] = [];
+    const told: number[] = [];
+    const sweeping = (removed: number | Error) => ({ sweep: async () => (removed instanceof Error ? Promise.reject(removed) : removed) });
+    await sweepAndTell(sweeping(0), () => void told.push(0), (line) => void warned.push(line));
+    await sweepAndTell(sweeping(2), () => void told.push(2), (line) => void warned.push(line));
+    await sweepAndTell(
+        sweeping(1),
+        () => {
+            throw new Error('the engine is starting');
+        },
+        (line) => void warned.push(line),
+    );
+    expect(told).toEqual([2]);
+    expect(warned).toEqual([]);
+    await sweepAndTell(sweeping(new Error('disk gone')), () => void told.push(9), (line) => void warned.push(line));
+    expect(warned).toEqual(['Shared with me: the cache sweep failed: Error: disk gone']);
+    expect(told).toEqual([2]);
 });
 
 test("the page's Accept, Decline and Leave refresh the folder once they succeed, and only then (#629)", async () => {

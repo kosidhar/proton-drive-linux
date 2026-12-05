@@ -78,6 +78,9 @@ export async function driveSettings(change: SettingsChange, deps: SettingsRouteD
     try {
         const prev = stateDb.getSettings();
         stateDb.updateSettings(change.settings);
+        // Before anything that can fail: the setting is stored, so what follows from it happens too (#649)
+        const { sharedInDrive } = stateDb.getSettings();
+        if (sharedInDrive !== prev.sharedInDrive) deps.onSharedInDriveChanged?.(sharedInDrive);
         if (change.settings.startAtLogin !== undefined && change.settings.startAtLogin !== prev.startAtLogin) {
             try {
                 deps.applyStartAtLogin?.(change.settings.startAtLogin);
@@ -87,8 +90,6 @@ export async function driveSettings(change: SettingsChange, deps: SettingsRouteD
                 throw new Error(`Couldn't change starting at login: ${messageOf(error)}`, { cause: error });
             }
         }
-        const { sharedInDrive } = stateDb.getSettings();
-        if (sharedInDrive !== prev.sharedInDrive) deps.onSharedInDriveChanged?.(sharedInDrive);
         if (JSON.stringify(prev.ignorePatterns) !== JSON.stringify(stateDb.getSettings().ignorePatterns)) {
             void engine.reconcileNow();
         }

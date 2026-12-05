@@ -3386,6 +3386,22 @@ impl ProtonDriveNativeApp {
                 Some("Files you haven't downloaded appear in Files and download when you open them."),
                 on,
             );
+            // The drive's read-only Shared with me folder, which some people won't want (#638), right under the drive's own switch (#649)
+            if vfs.mode == "virtual" {
+                ui.add_space(settings::ROW_GAP);
+                let note = self.setting_note("sharedInDrive");
+                if settings::switch_row_noted(
+                    ui,
+                    "Show Shared with me in the drive",
+                    None,
+                    Some("Files and folders others share with you, read-only, in a folder at the top of the drive."),
+                    self.edit_shared_in_drive,
+                    note.as_ref(),
+                ) {
+                    self.edit_shared_in_drive = !self.edit_shared_in_drive;
+                    self.apply_setting("sharedInDrive", serde_json::Value::from(self.edit_shared_in_drive));
+                }
+            }
             // Why the drive is a plain folder although the switch is on (switched off is the user's own choice)
             if on && matches!(vfs.reason.as_deref(), Some("fuse-unavailable" | "different-disk")) {
                 ui.add_space(6.0);
@@ -3407,22 +3423,6 @@ impl ProtonDriveNativeApp {
             if let Some(error) = &self.drive_error {
                 ui.add_space(10.0);
                 ui.add(egui::Label::new(RichText::new(error).size(12.5).color(DANGER_TEXT())).wrap());
-            }
-            // The drive's read-only Shared with me folder, which some people won't want (#638)
-            if vfs.mode == "virtual" {
-                ui.add_space(settings::ROW_GAP);
-                let note = self.setting_note("sharedInDrive");
-                if settings::switch_row_noted(
-                    ui,
-                    "Show Shared with me in the drive",
-                    None,
-                    Some("Files and folders others share with you, read-only, in a folder at the top of the drive."),
-                    self.edit_shared_in_drive,
-                    note.as_ref(),
-                ) {
-                    self.edit_shared_in_drive = !self.edit_shared_in_drive;
-                    self.apply_setting("sharedInDrive", serde_json::Value::from(self.edit_shared_in_drive));
-                }
             }
             if clicked {
                 if on {
