@@ -100,6 +100,12 @@ from their computer as on the web: open a document, change it, save it, or drop 
 - **A new file:** creating one asks the daemon for an empty working copy at that drive path.
 - **What a copy records** (in the queue's store): the drive path, the item it changes (its node uid, or for a new file
   its folder's node uid and name), and the version it started from.
+- **The version it started from:** the one the daemon last served for that item when an app opened it for reading, not
+  the one Proton has when the write begins.
+  - An app like LibreOffice reads a file when it opens it, and writes it minutes later.
+  - If the sharer saves in between, the save must not replace their newer version.
+  - The daemon remembers, per item, the version it last served, and copies that version (my call, from the builder
+    check).
 - **Listings:** the daemon's listing of a shared folder shows working copies over Proton's entries.
   - An edited file shows its local size and time.
   - A new file not uploaded yet is listed.
@@ -117,6 +123,9 @@ from their computer as on the web: open a document, change it, save it, or drop 
 - **Uploading a new file:** it is uploaded into its folder. If the name has been taken there since, it is kept as both,
   named the same way.
 - **After it is uploaded:** the working copy goes. Listings show Proton's new version, and the next open reads it.
+- **A working copy its app never closed** (a crash or power loss in the middle of a save): at the next start, it is
+  saved to Downloads with a notification, never uploaded. It may be half written, and must not become the sharer's
+  current version (my call).
 - **Failures:**
   - Passing failures (offline, a server error, rate limits) are retried with backoff, and kept across restarts.
   - Lasting failures (access lost, the item or its folder gone, the share left or revoked) save the edited file to
@@ -134,6 +143,14 @@ from their computer as on the web: open a document, change it, save it, or drop 
   - No network is needed at the moment of the rename.
 - **A rename over an existing file, where the source is already in Proton:** refused with `EROFS`. It would remove the
   target's identity, which is a delete.
+- **A rename of a Proton item to a local-only name:** this is how emacs and vim (when they save by renaming) move the
+  original out of the way. They rename `notes.txt` to `notes.txt~`, write a new `notes.txt`, then delete
+  `notes.txt~`. Such a rename is kept on this computer only, as an alias (my call, so these saves work as the Goals
+  say):
+  - Proton's item keeps its name, and the alias shows it under the local-only name.
+  - A new file then made at the old name becomes the item's working copy, from the version the alias holds.
+  - Deleting the alias removes only the alias.
+  - Aliases live in memory: after a restart, Proton's listing shows the item under its own name again.
 - **Other renames and moves within one share:** made in Proton at once, with `renameNode` or `moveNodes`, off the
   kernel's threads. Offline, they fail with `EIO`.
 - **A rename of a working copy not uploaded yet:** changes only where it will be uploaded.
@@ -143,13 +160,29 @@ from their computer as on the web: open a document, change it, save it, or drop 
 
 ### Local-only names
 
-- Never uploaded, and listed only on this computer:
-  - the sync's built-in ignore list and the user's ignore patterns;
+- Never uploaded, and listed only on this computer: files (never folders) named like
+  - the sync's built-in temporary files (`.proton-drive-tmp-*`, `*.part`, `*.crdownload`);
   - app lock, swap and backup files: `.~lock.*#` (LibreOffice), `.*.swp`, `.*.swx` and `.*.swo` (vim), and `*~`.
-  - The list is my call.
-- They live in the working folder. Apps can create, write, rename and delete them freely, and they go at sign-out.
+  - The list is my call. The user's own ignore patterns are not used here: a photo or video matching one would
+    otherwise never reach the sharer, and would then vanish at sign-out.
+- They live in the working folder. Apps can create, write, rename and delete them freely, and they go at sign-out
+  without being saved anywhere, since they are app clutter.
 - A save's temporary file that is renamed over the original (`.goutputstream-*`, `lu*.tmp`) is not local-only. It is
   a new file until the rename makes it the original's new version.
+
+### The top of the folder
+
+The top of Shared with me lists items shared one by one. There is no Proton folder there to put new items in.
+
+- Creating a file at the top is allowed, beside a file the owner may edit. Apps make their lock files and save
+  temporaries there.
+- A new top-level file renamed over a writable top-level item becomes that item's save, as anywhere else.
+- A new top-level file that is still a plain new file after its quiet time has no place in Proton. It is saved to
+  Downloads with a notification ("Files can't be added to the top of Shared with me"), then removed. This matches the
+  web, where nothing can be added there either.
+- New folders at the top, and renames or moves of top-level items (other than by a save), are refused with `EROFS`.
+  The top's names are the sharers' items, numbered on this computer.
+- All of this is my call, from the builder check.
 
 ### The helper
 
