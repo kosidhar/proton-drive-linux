@@ -194,6 +194,32 @@ impl DaemonClient {
         Ok(answer.get("path").and_then(|p| p.as_str()).map(PathBuf::from))
     }
 
+    /// The working copy an app writes an item shared with Editor access through (#635): made by the daemon (from the
+    /// version the app opened, downloaded unless `truncate`), which answers its path.
+    pub fn shared_write(&self, rel: &str, truncate: bool) -> Result<Option<PathBuf>, DaemonError> {
+        let body = serde_json::json!({ "path": rel, "truncate": truncate });
+        let answer = self.request("POST", "/vfs/shared/write", Some(&body), HYDRATE_TIMEOUT, &|| false)?;
+        Ok(answer.get("path").and_then(|p| p.as_str()).map(PathBuf::from))
+    }
+
+    /// A new file's working copy in a shared folder the owner may change (#635).
+    pub fn shared_create(&self, rel: &str) -> Result<Option<PathBuf>, DaemonError> {
+        let body = serde_json::json!({ "path": rel });
+        let answer = self.request("POST", "/vfs/shared/create", Some(&body), CHANGE_TIMEOUT, &|| false)?;
+        Ok(answer.get("path").and_then(|p| p.as_str()).map(PathBuf::from))
+    }
+
+    /// An app let go of a working copy: the last one queues its upload (#635).
+    pub fn shared_closed(&self, rel: &str) -> Result<(), DaemonError> {
+        self.notify("/vfs/shared/closed", serde_json::json!({ "path": rel }))
+    }
+
+    /// A new folder in a shared folder the owner may change, made in Proton (#635).
+    pub fn shared_mkdir(&self, rel: &str) -> Result<(), DaemonError> {
+        let body = serde_json::json!({ "path": rel });
+        self.request("POST", "/vfs/shared/mkdir", Some(&body), CHANGE_TIMEOUT, &|| false).map(|_| ())
+    }
+
     /// Renames or moves an item of the drive: the daemon does all of it (the local copy, its records, the listing, and
     /// the cloud's later on). With `no_replace`, anything at `to` refuses it with EEXIST.
     pub fn rename(&self, from: &str, to: &str, no_replace: bool) -> Result<(), DaemonError> {
