@@ -31,7 +31,7 @@ import { DriveController } from './driveController';
 import { pauseRoute } from './pauseRoute';
 import { withAvailability } from './remoteListing';
 import { isTrustedLocalRequest } from './requestGuard';
-import { createSharedDrive, refreshingShared, sharedCacheDir, sharedRootName, withDrivePaths } from './sharedDrive';
+import { createSharedDrive, refreshingShared, sharedCacheDir, sharedRootName, sweepAndTell, withDrivePaths } from './sharedDrive';
 import { createSharedWithMeService, redactingLogger } from './sharedWithMe';
 import { createShareService, ShareError } from './shareService';
 import { refuseOnTcp } from './tcpRefusals';
@@ -207,12 +207,11 @@ export async function startSyncDaemon(options: {
     engine.onSharedWithMeUpdated = refreshShared;
     // Files it removed go back to online-only in the file managers (#637)
     const sweepShared = () =>
-        void sharedDrive
-            .sweep()
-            .then((removed) => {
-                if (removed > 0) engine.stateEvents.touchSubtree(sharedRoot());
-            })
-            .catch((e: unknown) => runtime.logger.warn(`Shared with me: the cache sweep failed: ${String(e)}`));
+        void sweepAndTell(
+            sharedDrive,
+            () => engine.stateEvents.touchSubtree(sharedRoot()),
+            (line) => runtime.logger.warn(line),
+        );
     sweepShared();
     setInterval(sweepShared, 86_400_000).unref();
 

@@ -18,7 +18,7 @@ afterEach(() => {
     while (cleanups.length) cleanups.pop()!();
 });
 
-function setup() {
+function setup(opts: { loginEntryFails?: boolean } = {}) {
     const dir = mkdtempSync(path.join(os.tmpdir(), 'pd-settings-'));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
     const stateDb = new SyncStateDatabase(path.join(dir, 'state.sqlite'));
@@ -28,6 +28,13 @@ function setup() {
     const sharedInDrive: boolean[] = [];
     const deps = {
         onSharedInDriveChanged: (on: boolean) => void sharedInDrive.push(on),
+        ...(opts.loginEntryFails
+            ? {
+                  applyStartAtLogin: () => {
+                      throw new Error('no login entry here');
+                  },
+              }
+            : {}),
         stateDb,
         drive: {
             relocate: async (to: string) => to,
@@ -317,6 +324,14 @@ describe('sharedInDrive: the drive shows Shared with me (#638)', () => {
         expect(bad.status).toBe(400);
         expect(bad.json.error).toBe('sharedInDrive must be true or false');
         expect(s.stateDb.getSettings().sharedInDrive).toBe(false);
+    });
+
+    test('a save that fails over the login entry still passes the change on (#649)', async () => {
+        const s = setup({ loginEntryFails: true });
+        const res = await s.save({ startAtLogin: false, sharedInDrive: false });
+        expect(res.status).toBe(500);
+        expect(s.stateDb.getSettings().sharedInDrive).toBe(false);
+        expect(s.sharedInDrive).toEqual([false]);
     });
 
     test('a change is passed on once; a save that leaves it as it was passes nothing', async () => {
