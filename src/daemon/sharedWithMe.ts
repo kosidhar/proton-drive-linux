@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
-import { link, lstat, mkdir, readdir, rm, unlink } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { copyFile, link, lstat, mkdir, readdir, rm, unlink } from 'node:fs/promises';
 import path from 'node:path';
 
 import { MemberRole, NodeType, type Logger, type NodeEntity, type ProtonDriveClient } from '@protontech/drive-sdk';
@@ -178,6 +179,34 @@ function safeName(name: string): string {
 }
 
 // The names to try for a download: the safe name, then `name (1).ext`, `name (2).ext` and so on
+// Places `from` in `dir` under the first of `name`'s Downloads names nothing is at, and answers where. Placed with
+// link(), or an exclusive copy across disks, both of which fail where a file exists instead of replacing it: a file of
+// the user's is never overwritten (#635)
+export async function linkIntoDownloads(dir: string, from: string, name: string): Promise<string> {
+    let tries = 0;
+    for (const candidate of downloadNames(name)) {
+        if (++tries > MAX_NAME_TRIES) break;
+        const target = path.join(dir, candidate);
+        try {
+            await link(from, target);
+            return target;
+        } catch (e) {
+            const code = (e as NodeJS.ErrnoException).code;
+            if (code === 'EXDEV') {
+                try {
+                    await copyFile(from, target, constants.COPYFILE_EXCL);
+                    return target;
+                } catch (copied) {
+                    if ((copied as NodeJS.ErrnoException).code !== 'EEXIST') throw copied;
+                    continue;
+                }
+            }
+            if (code !== 'EEXIST') throw e;
+        }
+    }
+    throw new ShareError('Too many files with this name in Downloads');
+}
+
 export function* downloadNames(name: string): Generator<string> {
     const safe = safeName(name);
     yield safe;
@@ -402,18 +431,7 @@ export function createSharedWithMeService(deps: SharedWithMeDeps): SharedWithMeS
             try {
                 try {
                     await deps.fetchFile(node, temp);
-                    let tries = 0;
-                    for (const candidate of downloadNames(name ?? FALLBACK_NAME)) {
-                        if (++tries > MAX_NAME_TRIES) throw new ShareError('Too many files with this name in Downloads');
-                        const target = path.join(dir, candidate);
-                        try {
-                            await link(temp, target);
-                            placed = target;
-                            break;
-                        } catch (e) {
-                            if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-                        }
-                    }
+                    placed = await linkIntoDownloads(dir, temp, name ?? FALLBACK_NAME);
                 } catch (e) {
                     await rm(temp, { force: true }).catch(() => {});
                     const local = localFailure(e);

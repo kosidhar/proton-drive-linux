@@ -147,6 +147,8 @@ export interface SharedDrive {
     item(rel: string, fresh: boolean): Promise<SharedItem | null>;
     // The version hydrate last answered for a node: what an app opened, which an edit starts from (#635)
     servedRevision(nodeUid: string): string | undefined;
+    // An edit was uploaded as this version: the next save starts from it (#635)
+    noteServed(nodeUid: string, revisionUid: string): void;
 }
 
 export interface SharedItem {
@@ -419,6 +421,10 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
 
         servedRevision(nodeUid) {
             return served.get(nodeUid);
+        },
+
+        noteServed(nodeUid, revisionUid) {
+            served.set(nodeUid, revisionUid);
         },
 
         invalidate() {

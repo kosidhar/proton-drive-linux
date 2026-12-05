@@ -953,6 +953,7 @@ describe('the Shared with me folder in the drive (#629)', () => {
             servedRevision() {
                 return undefined;
             },
+            noteServed() {},
         };
         return { drive, calls };
     }

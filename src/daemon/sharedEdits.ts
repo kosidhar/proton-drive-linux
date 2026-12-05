@@ -1,12 +1,23 @@
 import { randomBytes } from 'node:crypto';
-import { chmodSync, closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeSync } from 'node:fs';
-import { copyFile, truncate, writeFile } from 'node:fs/promises';
+import { chmodSync, closeSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, writeSync } from 'node:fs';
+import { copyFile, mkdir, rm, truncate, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import type { Logger } from '@protontech/drive-sdk';
+import {
+    AbortError,
+    ConnectionError,
+    DecryptionError,
+    IntegrityError,
+    RateLimitedError,
+    ServerError,
+    ValidationError,
+    type Logger,
+} from '@protontech/drive-sdk';
 
+import { formatConflictFileName } from '../sync/conflictResolver';
 import { DriveOpError } from '../sync/driveOps';
 import { LOCAL_RESERVE_BYTES } from '../sync/syncEngine';
 import type { SharedDrive, SharedEntry } from './sharedDrive';
+import { linkIntoDownloads } from './sharedWithMe';
 
 // Editing items shared with Editor or Admin access in the drive's Shared with me folder (#635). An app's writes go to a
 // working copy in a folder of its own, never the backing store; once the app closes it, it is uploaded from a queue of
@@ -39,6 +50,8 @@ export interface Edit {
     // Every writer has closed it: an edit not closed at a restart was cut short
     closed: boolean;
     attempts: number;
+    // Left from an account signed out of, as Downloads couldn't take it then: only ever saved there, never uploaded
+    orphaned?: true;
 }
 
 export interface PendingEdit {
@@ -48,14 +61,35 @@ export interface PendingEdit {
     baseRevision?: string;
 }
 
+// Whether an upload's failure lasts (no access, the item gone): then the edit is saved to Downloads, not retried
+export function uploadFailureLasts(e: unknown): boolean {
+    if (e instanceof ConnectionError || e instanceof RateLimitedError || e instanceof AbortError) return false;
+    if (e instanceof ServerError) {
+        const status = e.statusCode;
+        return status !== undefined && status >= 400 && status < 500 && status !== 408 && status !== 429;
+    }
+    return e instanceof ValidationError || e instanceof DecryptionError || e instanceof IntegrityError;
+}
+
 export interface SharedEditsDeps {
-    drive: Pick<SharedDrive, 'item' | 'servedRevision' | 'hydrate' | 'children'>;
+    drive: Pick<SharedDrive, 'item' | 'servedRevision' | 'hydrate' | 'children' | 'noteServed' | 'invalidate'>;
     workDir: string;
     now(): number;
     freeBytes(dir: string): Promise<number>;
     logger: Logger;
-    // The last writer closed an edit (the upload queue's cue)
-    onClosed?: (edit: Edit) => void;
+    // A file to Proton: a new version of existingNodeUid, else a new file, 'taken' when its name is
+    upload(opts: { localPath: string; parentUid: string; name: string; existingNodeUid?: string }): Promise<{ nodeUid: string } | 'taken'>;
+    // A node as Proton has it now; null when it is gone, or no longer the owner's to see
+    getNode(uid: string): Promise<{ parentUid?: string; activeRevision?: string } | null>;
+    downloadsDir(): Promise<string>;
+    notify(title: string, body: string): void;
+    // An edit was uploaded (the drive's listings and file managers catch up)
+    uploaded?: (rel: string) => void;
+    // How long after its last close an edit waits, so a save's several closes upload once
+    quietMs?: number;
+    // The waits between tries of an upload that failed for now; the last repeats
+    retryMs?: number[];
+    lasting?: (e: unknown) => boolean;
 }
 
 export interface SharedEdits {
@@ -80,7 +114,16 @@ export interface SharedEdits {
     save(): void;
     // An edit is done with: its record goes (its file is the caller's)
     forget(edit: Edit): void;
+    // Uploads what is due, one at a time
+    drain(): Promise<void>;
+    // At start: what was cut short goes to Downloads, the rest is queued again
+    recover(): Promise<void>;
+    // Sign-out or another account: unsent edits go to Downloads, then the working folder is emptied
+    rescueAll(): Promise<void>;
 }
+
+// An upload that can't succeed by trying again, with why, for the notice
+class Lasting extends Error {}
 
 const STORE = 'edits.json';
 
@@ -92,10 +135,27 @@ const dirOf = (rel: string) => {
 export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
     const { workDir } = deps;
     const edits = new Map<string, Edit>(); // by rel
+    // Edits of an account signed out of (orphaned), by id: never listed, written or uploaded, only saved to Downloads
+    const orphans = new Map<string, Edit>();
     const writers = new Map<string, number>(); // open writers, by rel: in memory only
     const making = new Map<string, Promise<{ path: string }>>();
+    const quietMs = deps.quietMs ?? 2000;
+    const retryMs = deps.retryMs ?? [5_000, 30_000, 120_000, 600_000];
+    const lasting = deps.lasting ?? uploadFailureLasts;
+    // When each queued edit may go next (real time): its quiet time, or its retry's
+    const due = new Map<Edit, number>();
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let draining = false;
+    let inFlight: Edit | null = null;
+    // Written to again while it uploaded: it stays, building on what went up
+    const changedDuring = new Set<Edit>();
+    // Bumped by rescueAll: an upload of the account before it does nothing more
+    let epoch = 0;
 
-    for (const edit of load()) edits.set(edit.rel, edit);
+    for (const edit of load()) {
+        if (edit.orphaned) orphans.set(edit.id, edit);
+        else edits.set(edit.rel, edit);
+    }
 
     function load(): Edit[] {
         try {
@@ -118,7 +178,7 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
         const temp = path.join(workDir, `.${STORE}.${randomBytes(4).toString('hex')}`);
         const fd = openSync(temp, 'w', 0o600);
         try {
-            writeSync(fd, JSON.stringify({ edits: [...edits.values()] }));
+            writeSync(fd, JSON.stringify({ edits: [...edits.values(), ...orphans.values()] }));
             fsyncSync(fd);
         } finally {
             closeSync(fd);
@@ -131,6 +191,7 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
     function opened(rel: string): void {
         writers.set(rel, (writers.get(rel) ?? 0) + 1);
         const edit = edits.get(rel);
+        if (edit && edit === inFlight) changedDuring.add(edit);
         if (edit?.closed) {
             edit.closed = false;
             save();
@@ -181,6 +242,141 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
         return folder.node.uid;
     }
 
+    function forget(edit: Edit): void {
+        if (edits.get(edit.rel) === edit) edits.delete(edit.rel);
+        orphans.delete(edit.id);
+        due.delete(edit);
+        changedDuring.delete(edit);
+        save();
+    }
+
+    function schedule(): void {
+        if (timer) clearTimeout(timer);
+        timer = null;
+        const times = [...edits.values()].filter(queued).map((e) => due.get(e) ?? 0);
+        if (times.length === 0) return;
+        timer = setTimeout(() => void drain(), Math.max(0, Math.min(...times) - Date.now()));
+        timer.unref?.();
+    }
+
+    const queued = (e: Edit) => e.closed && e.kind !== 'local' && !e.orphaned && !writers.has(e.rel);
+
+    async function drain(): Promise<void> {
+        if (draining) return;
+        draining = true;
+        try {
+            for (;;) {
+                const now = Date.now();
+                const next = [...edits.values()].find((e) => queued(e) && (due.get(e) ?? 0) <= now);
+                if (!next) break;
+                await uploadOne(next);
+            }
+        } finally {
+            draining = false;
+        }
+        schedule();
+    }
+
+    const nameOf = (edit: Edit) => path.posix.basename(edit.rel);
+
+    // A new file in a folder; a name taken there by then keeps both, ours named as My files' conflict copies are
+    async function uploadNew(localPath: string, parentUid: string, name: string, asCopy = false): Promise<{ nodeUid: string; name: string }> {
+        for (let n = asCopy ? 0 : -1; n < 100; n++) {
+            const tried = n < 0 ? name : formatConflictFileName(name, new Date(), undefined, n);
+            const result = await deps.upload({ localPath, parentUid, name: tried });
+            if (result !== 'taken') return { nodeUid: result.nodeUid, name: tried };
+        }
+        throw new Lasting('too many files of that name in the shared folder');
+    }
+
+    async function uploadOne(edit: Edit): Promise<void> {
+        const born = epoch;
+        const file = fileOf(edit);
+        const snapshot = `${file}.up`;
+        inFlight = edit;
+        changedDuring.delete(edit);
+        try {
+            // What goes up is a copy: the app may write again while it uploads
+            await copyFile(file, snapshot);
+            const name = nameOf(edit);
+            let uploadedUid: string;
+            let conflict = false;
+            if (edit.kind === 'edit') {
+                const node = await deps.getNode(edit.nodeUid!);
+                if (!node?.parentUid) throw new Lasting('it is no longer in the shared folder, or no longer shared with you');
+                if (node.activeRevision !== edit.baseRevision) {
+                    // Someone saved a newer version meanwhile: never replaced, ours goes beside it
+                    const copy = await uploadNew(snapshot, node.parentUid, name, true);
+                    uploadedUid = copy.nodeUid;
+                    conflict = true;
+                    deps.notify('Saved as a copy', `${name} was changed by someone else while you edited it, so your version was saved beside it as ${copy.name}.`);
+                } else {
+                    const done = await deps.upload({ localPath: snapshot, parentUid: node.parentUid, name, existingNodeUid: edit.nodeUid });
+                    if (done === 'taken') throw new Error('Proton Drive refused the new version');
+                    uploadedUid = edit.nodeUid!;
+                }
+            } else {
+                if (!edit.parentUid) throw new Lasting("files can't be added to the top of Shared with me");
+                uploadedUid = (await uploadNew(snapshot, edit.parentUid, name)).nodeUid;
+            }
+            if (born !== epoch) return;
+            const revision = (await deps.getNode(uploadedUid).catch(() => null))?.activeRevision;
+            if (!conflict && revision) deps.drive.noteServed(uploadedUid, revision);
+            deps.drive.invalidate();
+            deps.uploaded?.(edit.rel);
+            if (changedDuring.has(edit) || writers.has(edit.rel) || !edit.closed) {
+                // Saved again while it uploaded: that goes up next, as a version of what just went up (a conflict
+                // keeps its old base, so it never replaces the sharer's version)
+                if (!conflict && revision) {
+                    edit.kind = 'edit';
+                    edit.nodeUid = uploadedUid;
+                    edit.baseRevision = revision;
+                    delete edit.parentUid;
+                }
+                edit.attempts = 0;
+                due.delete(edit);
+                save();
+            } else {
+                forget(edit);
+                await rm(file, { force: true });
+            }
+        } catch (e) {
+            if (born !== epoch) return;
+            if (e instanceof Lasting || lasting(e)) {
+                await rescue(edit, e instanceof Lasting ? e.message : "you can't change it any more");
+                return;
+            }
+            edit.attempts++;
+            save();
+            due.set(edit, Date.now() + retryMs[Math.min(edit.attempts, retryMs.length) - 1]!);
+            deps.logger.warn(`Shared with me: an upload failed, tried again later: ${e instanceof Error ? e.message : String(e)}`);
+        } finally {
+            if (inFlight === edit) inFlight = null;
+            await rm(snapshot, { force: true }).catch(() => {});
+        }
+    }
+
+    // An edit that can't be uploaded is saved to Downloads, never lost; one that can't be saved there either is kept
+    async function rescue(edit: Edit, why: string | null): Promise<boolean> {
+        try {
+            const dir = await deps.downloadsDir();
+            await mkdir(dir, { recursive: true });
+            const placed = await linkIntoDownloads(dir, fileOf(edit), nameOf(edit));
+            if (why !== null) {
+                deps.notify('Saved to Downloads', `${nameOf(edit)} couldn't be saved to the shared folder: ${why}. Your version is in Downloads as ${path.basename(placed)}.`);
+            }
+        } catch (e) {
+            deps.logger.error(`Shared with me: an edit couldn't be saved to Downloads: ${e instanceof Error ? e.message : String(e)}`);
+            edit.attempts++;
+            due.set(edit, Date.now() + retryMs[retryMs.length - 1]!);
+            save();
+            return false;
+        }
+        forget(edit);
+        await rm(fileOf(edit), { force: true });
+        return true;
+    }
+
     return {
         async write(rel, { truncate: truncateIt }) {
             const edit = edits.get(rel);
@@ -228,7 +424,9 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
             if (!edit) return;
             edit.closed = true;
             save();
-            deps.onClosed?.(edit);
+            if (edit.kind === 'local') return;
+            due.set(edit, Date.now() + quietMs);
+            schedule();
         },
 
         readPath(rel) {
@@ -250,7 +448,7 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
 
         pending() {
             return [...edits.values()]
-                .filter((e) => e.kind !== 'local')
+                .filter((e) => e.kind !== 'local' && !e.orphaned)
                 .map(({ rel, nodeUid, parentUid, baseRevision }) => {
                     const out: PendingEdit = { rel };
                     if (nodeUid) out.nodeUid = nodeUid;
@@ -261,16 +459,77 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
         },
 
         all() {
-            return [...edits.values()];
+            return [...edits.values(), ...orphans.values()];
         },
 
         fileOf,
         save,
 
         forget(edit) {
-            if (edits.get(edit.rel) === edit) edits.delete(edit.rel);
             writers.delete(edit.rel);
-            save();
+            forget(edit);
+        },
+
+        drain,
+
+        async recover() {
+            for (const edit of [...orphans.values()]) await rescue(edit, 'you signed out before it was uploaded');
+            for (const edit of [...edits.values()]) {
+                if (edit.closed) continue;
+                // Its app never closed it (a crash, or the power went): it may be half written, so it never goes up
+                if (edit.kind === 'local') {
+                    forget(edit);
+                    await rm(fileOf(edit), { force: true });
+                } else {
+                    await rescue(edit, 'it was being saved when Proton Drive stopped');
+                }
+            }
+            // Snapshots of uploads cut short
+            for (const name of (() => {
+                try {
+                    return readdirSync(workDir);
+                } catch {
+                    return [] as string[];
+                }
+            })()) {
+                if (name.endsWith('.up')) await rm(path.join(workDir, name), { force: true });
+            }
+            schedule();
+        },
+
+        async rescueAll() {
+            epoch++;
+            if (timer) clearTimeout(timer);
+            timer = null;
+            let saved = 0;
+            for (const edit of [...edits.values()]) {
+                if (edit.kind === 'local') continue;
+                if (await rescue(edit, null)) saved++;
+            }
+            if (saved > 0) {
+                deps.notify('Saved to Downloads', `${saved === 1 ? 'An edit' : `${saved} edits`} of files shared with you hadn't been uploaded yet, and ${saved === 1 ? 'is' : 'are'} in Downloads.`);
+            }
+            // An edit Downloads couldn't take is kept, with its file, and tried again; app clutter goes
+            const kept = [...edits.values()].filter((e) => e.kind !== 'local');
+            if (kept.length === 0) {
+                edits.clear();
+                writers.clear();
+                due.clear();
+                await rm(workDir, { recursive: true, force: true });
+            } else {
+                for (const edit of [...edits.values()]) {
+                    if (edit.kind === 'local') {
+                        forget(edit);
+                        await rm(fileOf(edit), { force: true });
+                    } else {
+                        edit.orphaned = true;
+                        due.delete(edit);
+                        edits.delete(edit.rel);
+                        orphans.set(edit.id, edit);
+                    }
+                }
+                save();
+            }
         },
     };
 }
