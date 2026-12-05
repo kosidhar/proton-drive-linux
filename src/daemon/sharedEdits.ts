@@ -306,7 +306,12 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
             if ((await deps.freeBytes(workDir)) - item.entry.size < LOCAL_RESERVE_BYTES) {
                 throw new DriveOpError('ENOSPC', "Not enough room on this computer's disk");
             }
-            await copyFile((await deps.drive.hydrate(rel)).path, file);
+            const cached = (await deps.drive.hydrate(rel)).path;
+            // The download took room of its own: the copy must still leave the reserve (#656)
+            if ((await deps.freeBytes(workDir)) - item.entry.size < LOCAL_RESERVE_BYTES) {
+                throw new DriveOpError('ENOSPC', "Not enough room on this computer's disk");
+            }
+            await copyFile(cached, file);
             chmodSync(file, 0o600);
         }
         return add(edit);
@@ -390,7 +395,11 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
         inFlight = edit;
         changedDuring.delete(edit);
         try {
-            // What goes up is a copy: the app may write again while it uploads
+            // What goes up is a copy: the app may write again while it uploads. Made only with room to spare, else
+            // tried again later (#656)
+            if ((await deps.freeBytes(workDir)) - statSync(file).size < LOCAL_RESERVE_BYTES) {
+                throw new Error('not enough room on this computer to upload it yet');
+            }
             await copyFile(file, snapshot);
             const name = nameOf(edit);
             let uploadedUid: string;

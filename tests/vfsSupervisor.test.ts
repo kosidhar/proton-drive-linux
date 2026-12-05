@@ -746,12 +746,17 @@ describe('VfsSupervisor: the helper session', () => {
         expect(h.logs).toContainEqual(expect.stringMatching(/^error protondrive-vfs is older than this app.*update/));
     });
 
-    test('a helper too old for --shared-work is said to be too, and not restarted (#635)', async () => {
+    test("a helper that doesn't know --shared-work runs without it: Shared with me stays read-only (#656)", async () => {
         const h = harness({ helperMounts: false });
         await h.supervisor.start();
+        expect(h.spawns[0]!.cmd).toContain('--shared-work');
         appendFileSync(h.logPath, 'protondrive-vfs: unknown argument "--shared-work"\n');
         h.crash(1);
-        await until(() => h.supervisor.status().reason === 'helper-outdated');
+        await until(() => h.spawns.length === 2);
+        expect(h.spawns[1]!.cmd).not.toContain('--shared-work');
+        expect(h.spawns[1]!.cmd).toContain('--shared-cache');
+        expect(h.supervisor.status().reason).not.toBe('helper-outdated');
+        expect(h.logs).toContainEqual(expect.stringContaining("editing items shared with you is off until it's updated"));
     });
 
     test("an older run's words in the helper's log are not taken for this one's (#634)", async () => {

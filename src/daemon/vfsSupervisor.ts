@@ -259,6 +259,8 @@ export class VfsSupervisor {
     private proc: HelperProcess | null = null;
     // Where the helper log stood when the running helper started: what it said is after that
     private helperLogFrom = 0;
+    // Whether the helper knows --shared-work: one that refused it runs without, Shared with me read-only (#656)
+    private sharedWorkKnown = true;
     private state: { mounted: boolean; reason: VfsReason } = { mounted: false, reason: 'starting' };
     private crashTimes: number[] = [];
     private restartTimer: ReturnType<typeof setTimeout> | null = null;
@@ -504,9 +506,9 @@ export class VfsSupervisor {
             // The Shared with me folder's opened files are downloaded there, and the helper opens none from elsewhere (#629)
             const sharedCache = sharedCacheDir(appDir);
             // And its edits' working copies (#635): the only files there the helper opens read-write
-            const sharedWork = sharedWorkDir(appDir);
+            const sharedWork = this.sharedWorkKnown ? ['--shared-work', sharedWorkDir(appDir)] : [];
             return this.spawn(
-                [helperPath, '--mountpoint', mountpoint, '--backing', backingDir, '--socket', socketPath, '--shared-cache', sharedCache, '--shared-work', sharedWork],
+                [helperPath, '--mountpoint', mountpoint, '--backing', backingDir, '--socket', socketPath, '--shared-cache', sharedCache, ...sharedWork],
                 {
                     stdin: 'ignore',
                     stdout: fd,
@@ -566,27 +568,33 @@ export class VfsSupervisor {
         this.restoreReadOnly();
         if (ejected) {
             this.state = { mounted: false, reason: 'ejected' };
-        } else if (this.helperTooOld()) {
+        } else if (this.helperRefused('--shared-cache')) {
             // Every restart would stop the same way
             this.logger.error(
                 `protondrive-vfs is older than this app and has to be updated: it doesn't know --shared-cache. The drive stays unmounted until it is`,
             );
             this.state = { mounted: false, reason: 'helper-outdated' };
+        } else if (this.sharedWorkKnown && this.helperRefused('--shared-work')) {
+            // A helper from before editing shared items: it runs without, and the folder stays read-only (#656)
+            this.sharedWorkKnown = false;
+            this.logger.warn(
+                `protondrive-vfs is older than this app: editing items shared with you is off until it's updated, and Shared with me stays read-only`,
+            );
+            this.scheduleRestart();
         } else {
             this.scheduleRestart();
         }
     }
 
-    // Whether the helper that stopped refused --shared-cache (#629), which only an older one does: by its own words in
-    // the log since it started
-    private helperTooOld(): boolean {
+    // Whether the helper that stopped refused an argument (--shared-cache, #629; --shared-work, #635), which only an
+    // older one does: by its own words in the log since it started
+    private helperRefused(argument: string): boolean {
         try {
             const fd = openSync(this.opts.logPath, 'r');
             try {
                 const said = Buffer.alloc(65_536);
                 const n = readSync(fd, said, 0, said.length, this.helperLogFrom);
-                const words = said.subarray(0, n).toString('utf8');
-                return words.includes('unknown argument "--shared-cache"') || words.includes('unknown argument "--shared-work"');
+                return said.subarray(0, n).toString('utf8').includes(`unknown argument "${argument}"`);
             } finally {
                 closeSync(fd);
             }
