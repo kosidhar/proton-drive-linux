@@ -414,6 +414,9 @@ export interface AvailabilityResult {
     refused: string | null;
 }
 
+// The account-wide events' scope (see sdk/events/manager.ts)
+const CORE_SCOPE_ID = 'core';
+
 export class ProtonDriveSyncEngine {
     private state: EngineState = 'idle';
     private currentAction: string | null = null;
@@ -430,6 +433,9 @@ export class ProtonDriveSyncEngine {
     private readonly givenUpMoves = new Set<string>();
     private watcher: LocalFolderWatcher;
     private unsubscribeDriveEvents: (() => void) | null = null;
+    // My files' tree, whose events are the ones acted on: the daemon follows sharers' trees too, for the drive's Shared
+    // with me folder (#655), and their events are none of the sync's business
+    private ownScopeId: string | null = null;
     private reconcileRunning = false;
     private reconcileQueued = false;
     // Full sync passes since start(). Folders that aren't on this computer are listed for the remote index only on
@@ -1840,6 +1846,7 @@ export class ProtonDriveSyncEngine {
                 return;
             }
             this.accountVerified = true;
+            this.ownScopeId = root.treeEventScopeId;
             await this.eventsManager.subscribeDriveScope(root.treeEventScopeId);
             this.index.setRoot(root.uid);
             if (this.stateDb.getMeta(PIN_ROOT_ON_FIRST_SYNC) === '1') {
@@ -4027,6 +4034,11 @@ export class ProtonDriveSyncEngine {
     }
 
     private async handleRemoteDriveEvent(event: DriveEvent): Promise<void> {
+        // Another tree's (a sharer's, followed for Shared with me): nothing of it is in My files (#655). Account-wide
+        // events (the core scope: what is shared with the user) are the sync's as before
+        if (this.ownScopeId && event.treeEventScopeId !== this.ownScopeId && event.treeEventScopeId !== CORE_SCOPE_ID) {
+            return;
+        }
         // Counted as soon as it comes in, whatever is done with it: Proton Drive changed, so no listing fetched before it
         // is used (see freshListingAhead)
         this.cloudChangesSeen += 1;

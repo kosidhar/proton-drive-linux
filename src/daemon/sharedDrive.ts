@@ -3,7 +3,7 @@ import { readdirSync } from 'node:fs';
 import { chmod, lstat, mkdir, readdir, rename, rm, rmdir, utimes } from 'node:fs/promises';
 import path from 'node:path';
 
-import { NodeType, type Logger, type NodeEntity, type ProtonDriveClient } from '@protontech/drive-sdk';
+import { NodeType, type Logger, type NodeEntity, type ProtonDriveClient, type Revision } from '@protontech/drive-sdk';
 
 import { remoteNameProblem, syncableName } from '../sdk/node';
 import { loadSharedWithMe } from '../sdk/paths';
@@ -118,7 +118,11 @@ export interface SharedDriveDeps {
     // Where opened files are downloaded: never inside the backing store or the sync folder
     cacheDir: string;
     // Downloads the file to toPath, a path nothing is at
-    fetchFile(node: NodeEntity, toPath: string): Promise<void>;
+    // Downloads the file to toPath, a path nothing is at: the given version, else the node's active one
+    fetchFile(node: NodeEntity, toPath: string, revision?: Revision): Promise<void>;
+    // The file's active version as Proton has it now, not the SDK's own copy, which may be old (#655); null when it
+    // can't be had (the listing's is used then)
+    currentRevision?: (nodeUid: string) => Promise<Revision | null>;
     freeBytes(dir: string): Promise<number>;
     // A download began, for this app if known: it counts toward the notice that an app downloads many files (#632)
     downloadStarted: (opener: string | undefined) => void;
@@ -126,6 +130,8 @@ export interface SharedDriveDeps {
     blockedApps(): string[];
     // Through redactingLogger: no addresses
     logger: Logger;
+    // A share's tree, to follow its events: the SDK keeps its own copy of nodes, which only events refresh (#655)
+    watchScope?: (scopeId: string) => void;
 }
 
 export interface SharedDrive {
@@ -261,13 +267,22 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
     const roles = new Map<string, Role | null>();
     // The version hydrate last answered for each node (#635)
     const served = new Map<string, string>();
+    // The shares' trees followed so far (#655)
+    const watched = new Set<string>();
 
     async function fetchItems(uid: string): Promise<Map<string, Item>> {
         const items =
             uid === TOP
                 ? topItems(await loadSharedWithMe(sdk))
                 : folderItems(await Array.fromAsync(sdk.iterateFolderChildren(uid)), uid, roles.get(uid) ?? null);
-        for (const item of items.values()) roles.set(item.node.uid, item.role);
+        for (const item of items.values()) {
+            roles.set(item.node.uid, item.role);
+            const scope = item.node.treeEventScopeId;
+            if (uid === TOP && scope && !watched.has(scope)) {
+                watched.add(scope);
+                deps.watchScope?.(scope);
+            }
+        }
         return items;
     }
 
@@ -334,7 +349,8 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
         return item;
     }
 
-    async function download(node: NodeEntity, revisionUid: string, size: number, opener: string | undefined): Promise<{ path: string }> {
+    async function download(node: NodeEntity, revision: Revision, size: number, opener: string | undefined): Promise<{ path: string }> {
+        const revisionUid = revision.uid;
         const { cacheDir } = deps;
         const name = cacheFileName(node.uid, revisionUid);
         const target = path.join(cacheDir, name);
@@ -366,7 +382,7 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
         const temp = path.join(cacheDir, `${CACHE_TEMP_PREFIX}${randomUUID()}`);
         deps.downloadStarted(opener);
         try {
-            await deps.fetchFile(node, temp);
+            await deps.fetchFile(node, temp, revision);
             await rename(temp, target);
             await dropIfStale();
             // A download is the first use: it came with the item's time in Proton, which may be years ago
@@ -402,12 +418,14 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
             if (born !== epoch) throw new DriveOpError('EIO', 'Shared with me changed while the file was opening');
             if (!item || item.entry.type === 'folder') throw new DriveOpError('EISDIR', 'Not a file');
             if (item.entry.placeholder) throw new DriveOpError('EPERM', 'A Proton Doc or Sheet opens in the browser');
-            const revision = item.node.activeRevision;
+            // The version Proton has now: the listing's may be the SDK's old copy (#655)
+            const fresh = deps.currentRevision ? await deps.currentRevision(item.node.uid).catch(() => null) : null;
+            const revision = fresh ?? item.node.activeRevision;
             if (!revision) throw new DriveOpError('EIO', 'The file has no content in Proton Drive');
             const name = cacheFileName(item.node.uid, revision.uid);
             let pending = downloading.get(name);
             if (!pending) {
-                const started: Promise<{ path: string }> = download(item.node, revision.uid, item.entry.size, opener).finally(() => {
+                const started: Promise<{ path: string }> = download(item.node, revision, fresh?.claimedSize ?? item.entry.size, opener).finally(() => {
                     if (downloading.get(name) === started) downloading.delete(name);
                 });
                 downloading.set(name, started);
@@ -444,6 +462,7 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
             listings.clear();
             roles.clear();
             served.clear();
+            watched.clear();
             await rm(deps.cacheDir, { recursive: true, force: true });
         },
 
