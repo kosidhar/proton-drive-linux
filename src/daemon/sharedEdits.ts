@@ -17,7 +17,7 @@ import { formatConflictFileName } from '../sync/conflictResolver';
 import { DriveOpError } from '../sync/driveOps';
 import { LOCAL_RESERVE_BYTES } from '../sync/syncEngine';
 import type { SharedDrive, SharedEntry } from './sharedDrive';
-import { linkIntoDownloads } from './sharedWithMe';
+import { linkIntoDownloads, type SharedWithMeService } from './sharedWithMe';
 
 // Editing items shared with Editor or Admin access in the drive's Shared with me folder (#635). An app's writes go to a
 // working copy in a folder of its own, never the backing store; once the app closes it, it is uploaded from a queue of
@@ -131,6 +131,37 @@ export interface SharedEdits {
     mkdir(rel: string): Promise<void>;
     // The item an alias shows (a local-only name an app gave it), for an open that reads it; null for no alias
     aliasOf(rel: string): string | null;
+}
+
+// The page's items with how many of their edits wait to upload, counted by the share each edit is in: its first name
+// in the folder, the item's name there (#635)
+export function withPendingEdits(
+    page: SharedWithMeService,
+    edits: Pick<SharedEdits, 'pending'>,
+    topNames: () => Promise<Map<string, string>>,
+): SharedWithMeService {
+    return {
+        ...page,
+        async list(signal) {
+            const listing = await page.list(signal);
+            const pending = edits.pending();
+            if (pending.length === 0) return listing;
+            const names = await topNames().catch(() => null);
+            if (!names) return listing;
+            const counts = new Map<string, number>();
+            for (const { rel } of pending) {
+                const top = rel.split('/')[0]!;
+                counts.set(top, (counts.get(top) ?? 0) + 1);
+            }
+            return {
+                ...listing,
+                items: listing.items.map((item) => {
+                    const n = counts.get(names.get(item.uid) ?? '');
+                    return n ? { ...item, pendingEdits: n } : item;
+                }),
+            };
+        },
+    };
 }
 
 // An upload that can't succeed by trying again, with why, for the notice

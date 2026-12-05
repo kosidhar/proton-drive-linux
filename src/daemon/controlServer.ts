@@ -17,6 +17,7 @@ import type { ConflictRecord } from '../sync/syncStateDb';
 import { type FileManagerSource, FM_ROUTES, fileManagerRoute } from './fileManagerRoutes';
 import { parseSettingsRequest, type SettingsChange } from './settingsValidation';
 import { shareRoute } from './shareRoutes';
+import type { SharedEdits } from './sharedEdits';
 import type { SharedWithMeService } from './sharedWithMe';
 import { SHARED_ROOT_NAME, sharedRootName, type SharedDrive, type SharedEntry } from './sharedDrive';
 import type { ShareService } from './shareService';
@@ -83,6 +84,8 @@ export interface ControlServerOptions {
     // the top of the backing store, which keep theirs against the folder as the engine's do
     sharedDrive?: SharedDrive;
     localTopNames?: () => string[];
+    // Editing items shared with Editor access (#635): without it, the folder is read-only
+    sharedEdits?: SharedEdits;
     // The setting that shows the folder (#638): without it, the folder is shown
     sharedInDrive?: () => boolean;
     // Where a share route's unexpected failure is logged (only the error's class)
@@ -239,7 +242,9 @@ async function driveRoute(req: Request, route: string, opts: ControlServerOption
         try {
             if (relPath === '') return Response.json({ entries: topListing(opts, since) });
             const shared = sharedPath(relPath, opts);
-            return Response.json({ entries: shared ? await shared.drive.children(shared.rel) : engine.vfsChildren(relPath) });
+            if (!shared) return Response.json({ entries: engine.vfsChildren(relPath) });
+            const entries = await shared.drive.children(shared.rel);
+            return Response.json({ entries: opts.sharedEdits ? opts.sharedEdits.overlay(shared.rel, entries) : entries });
         } catch (err) {
             return driveError(err);
         }
@@ -262,7 +267,11 @@ async function driveRoute(req: Request, route: string, opts: ControlServerOption
                 const opener = typeof body.opener === 'string' && body.opener.length > 0 && body.opener.length <= 64 ? body.opener : undefined;
                 const shared = sharedPath(body.path, opts);
                 if (shared) {
-                    const { path } = await shared.drive.hydrate(shared.rel, opener);
+                    // An edited file reads its working copy; an alias (an editor's backup name), the original (#635)
+                    const working = opts.sharedEdits?.readPath(shared.rel);
+                    if (working) return Response.json({ ok: true, path: working });
+                    const original = opts.sharedEdits?.aliasOf(shared.rel) ?? shared.rel;
+                    const { path } = await shared.drive.hydrate(original, opener);
                     engine.stateEvents.touch(drivePathOrNull(body.path) ?? body.path); // its status icon (#637)
                     return Response.json({ ok: true, path });
                 }
@@ -276,6 +285,15 @@ async function driveRoute(req: Request, route: string, opts: ControlServerOption
                 if (body.noReplace !== undefined && typeof body.noReplace !== 'boolean') {
                     return driveError(new Error('noReplace must be true or false'));
                 }
+                {
+                    const [from, to] = [sharedPath(body.from, opts), sharedPath(body.to, opts)];
+                    if (opts.sharedEdits && (from || to)) {
+                        // Between My files and the folder: EXDEV, so apps copy instead (#635)
+                        if (!from || !to) throw new DriveOpError('EXDEV', 'Not on the same drive as an item shared with you');
+                        await opts.sharedEdits.rename(from.rel, to.rel);
+                        break;
+                    }
+                }
                 refuseShared(opts, body.from, body.to);
                 await engine.renameItem(body.from, body.to, { noReplace: body.noReplace === true, deadlineMs });
                 break;
@@ -287,6 +305,13 @@ async function driveRoute(req: Request, route: string, opts: ControlServerOption
                 if (body.trash !== undefined && typeof body.trash !== 'boolean') {
                     return driveError(new Error('trash must be true or false'));
                 }
+                {
+                    const shared = sharedPath(body.path, opts);
+                    if (shared && opts.sharedEdits) {
+                        await opts.sharedEdits.remove(shared.rel);
+                        break;
+                    }
+                }
                 refuseShared(opts, body.path);
                 await engine.deleteItem(body.path, {
                     onlyIfEmpty: body.onlyIfEmpty === true,
@@ -294,6 +319,20 @@ async function driveRoute(req: Request, route: string, opts: ControlServerOption
                     deadlineMs,
                 });
                 break;
+            case '/vfs/shared/write':
+            case '/vfs/shared/create':
+            case '/vfs/shared/closed':
+            case '/vfs/shared/mkdir': {
+                if (typeof body.path !== 'string') return driveError(new Error('Missing path'));
+                const shared = sharedPath(body.path, opts);
+                const edits = opts.sharedEdits;
+                if (!shared || !edits) throw new DriveOpError('EROFS', "Not an item shared with you that can be changed");
+                if (route === '/vfs/shared/write') return Response.json({ ok: true, ...(await edits.write(shared.rel, { truncate: body.truncate === true })) });
+                if (route === '/vfs/shared/create') return Response.json({ ok: true, ...(await edits.create(shared.rel)) });
+                if (route === '/vfs/shared/closed') edits.closed(shared.rel);
+                else await edits.mkdir(shared.rel);
+                break;
+            }
             case '/vfs/truncate':
                 if (typeof body.path !== 'string') return driveError(new Error('Missing path'));
                 refuseShared(opts, body.path);
@@ -355,6 +394,11 @@ const DRIVE_ROUTES: readonly string[] = [
     '/vfs/writing',
     '/vfs/closed',
     '/vfs/refused',
+    // Editing items shared with Editor access (#635)
+    '/vfs/shared/write',
+    '/vfs/shared/create',
+    '/vfs/shared/closed',
+    '/vfs/shared/mkdir',
 ];
 
 // The files the drive's disk guard cut short, held from uploading until the user decides (#300): GET /cut-short lists

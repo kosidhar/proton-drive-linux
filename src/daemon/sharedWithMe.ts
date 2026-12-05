@@ -43,6 +43,8 @@ export interface SharedWithMeItem {
     unreadable?: string;
     // Its path in the drive (from the sync folder), while the drive's Shared with me folder shows it (#636)
     drivePath?: string;
+    // How many edits of it, or of what is in it, wait to upload from this computer (#635)
+    pendingEdits?: number;
 }
 
 export interface SharedWithMeService {

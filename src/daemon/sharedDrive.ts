@@ -19,6 +19,9 @@ import { downloadNames, TEMP_PREFIX, type SharedWithMeService } from './sharedWi
 // Where opened shared files are kept: never inside the backing store or the sync folder
 export const sharedCacheDir = (appDir: string) => path.join(appDir, 'shared-cache');
 
+// Where edits of items shared with Editor access are kept until they upload (#635): apart from the cache, never swept
+export const sharedWorkDir = (appDir: string) => path.join(appDir, 'shared-work');
+
 // What was shared with an account leaves this computer at every sign-in and sign-out, the CLI's too (#630)
 export async function forgetSharedCache(appDir: string): Promise<void> {
     await rm(sharedCacheDir(appDir), { recursive: true, force: true });

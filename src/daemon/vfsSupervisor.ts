@@ -24,7 +24,7 @@ import { makeUserFolder } from '../sync/layoutMigration';
 import { mergeInto } from '../sync/localMerge';
 import { localPathIn } from '../sync/localPath';
 import { canonicalPath, mountsAt, mountsUnder, pathsOverlap, readMountInfo } from '../sync/mountPoint';
-import { sharedCacheDir } from './sharedDrive';
+import { sharedCacheDir, sharedWorkDir } from './sharedDrive';
 
 export { mountsAt } from '../sync/mountPoint';
 
@@ -503,11 +503,16 @@ export class VfsSupervisor {
             this.helperLogFrom = fstatSync(fd).size;
             // The Shared with me folder's opened files are downloaded there, and the helper opens none from elsewhere (#629)
             const sharedCache = sharedCacheDir(appDir);
-            return this.spawn([helperPath, '--mountpoint', mountpoint, '--backing', backingDir, '--socket', socketPath, '--shared-cache', sharedCache], {
-                stdin: 'ignore',
-                stdout: fd,
-                stderr: fd,
-            });
+            // And its edits' working copies (#635): the only files there the helper opens read-write
+            const sharedWork = sharedWorkDir(appDir);
+            return this.spawn(
+                [helperPath, '--mountpoint', mountpoint, '--backing', backingDir, '--socket', socketPath, '--shared-cache', sharedCache, '--shared-work', sharedWork],
+                {
+                    stdin: 'ignore',
+                    stdout: fd,
+                    stderr: fd,
+                },
+            );
         } finally {
             closeSync(fd); // the helper has its own copy
         }
@@ -580,7 +585,8 @@ export class VfsSupervisor {
             try {
                 const said = Buffer.alloc(65_536);
                 const n = readSync(fd, said, 0, said.length, this.helperLogFrom);
-                return said.subarray(0, n).toString('utf8').includes('unknown argument "--shared-cache"');
+                const words = said.subarray(0, n).toString('utf8');
+                return words.includes('unknown argument "--shared-cache"') || words.includes('unknown argument "--shared-work"');
             } finally {
                 closeSync(fd);
             }

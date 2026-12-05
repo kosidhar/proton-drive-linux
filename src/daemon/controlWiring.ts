@@ -32,6 +32,7 @@ export function controlServerOptions(deps: {
     shareLog?: ControlServerOptions['shareLog'];
     sharedDrive?: ControlServerOptions['sharedDrive'];
     localTopNames?: ControlServerOptions['localTopNames'];
+    sharedEdits?: ControlServerOptions['sharedEdits'];
     onSharedInDriveChanged?: (on: boolean) => void;
 }): ControlServerOptions {
     const { socketPath, engine, drive, stateDb } = deps;
@@ -46,6 +47,7 @@ export function controlServerOptions(deps: {
         shareLog: deps.shareLog,
         sharedDrive: deps.sharedDrive,
         localTopNames: deps.localTopNames,
+        sharedEdits: deps.sharedEdits,
         sharedInDrive: () => stateDb.getSettings().sharedInDrive,
         driveMove: (action, from, to) => drive.resolveMove(action, from, to),
         driveSettings: (change) =>

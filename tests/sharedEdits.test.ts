@@ -2,7 +2,8 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
-import { createSharedEdits, isLocalOnlyName, type SharedEditsDeps } from '../src/daemon/sharedEdits';
+import { createSharedEdits, isLocalOnlyName, withPendingEdits, type SharedEditsDeps } from '../src/daemon/sharedEdits';
+import type { SharedWithMeService } from '../src/daemon/sharedWithMe';
 import { formatConflictFileName } from '../src/sync/conflictResolver';
 import { LOCAL_RESERVE_BYTES } from '../src/sync/syncEngine';
 import { editorProton, removeDirs, T, withCache } from './helpers/sharedFixtures';
@@ -433,4 +434,12 @@ describe('renames, folders, deletes and the top, in shared items (#635)', () => 
         const viewer = editing({}, withCache());
         await expect(viewer.edits.mkdir('Team/Q2')).rejects.toMatchObject({ code: 'EROFS' });
     });
+});
+
+test("the page counts each share's edits waiting to upload (#635)", async () => {
+    const page = { list: async () => ({ invitations: [], items: [{ uid: 'team' }, { uid: 'a' }] }) } as unknown as SharedWithMeService;
+    const edits = { pending: () => [{ rel: 'Team/Plans/q1.txt' }, { rel: 'Team/new.txt' }] };
+    const names = async () => new Map([['team', 'Team'], ['a', 'Report.pdf']]);
+    expect((await withPendingEdits(page, edits, names).list()).items).toEqual([{ uid: 'team', pendingEdits: 2 }, { uid: 'a' }] as never);
+    expect((await withPendingEdits(page, { pending: () => [] }, names).list()).items).toEqual([{ uid: 'team' }, { uid: 'a' }] as never);
 });
