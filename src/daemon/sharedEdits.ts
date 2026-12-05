@@ -274,7 +274,8 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
         timer.unref?.();
     }
 
-    const queued = (e: Edit) => e.closed && e.kind !== 'local' && !e.orphaned && !writers.has(e.rel);
+    // An edit held under an alias (its file moved out of the way by an editor saving) waits for the new file
+    const queued = (e: Edit) => e.closed && e.kind !== 'local' && !e.orphaned && !writers.has(e.rel) && !aliases.has(e.rel);
 
     async function drain(): Promise<void> {
         if (draining) return;
@@ -392,6 +393,33 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
         return true;
     }
 
+    // A file made (or opened to write) where an editor moved the original out of the way: the original's next version,
+    // empty. A save held under the alias becomes it, so the item uploads once, from the version the app opened. The
+    // alias stays, showing Proton's version, until the editor removes it. Null when no alias moved an item from there
+    async function takeAliasedPlace(rel: string): Promise<{ path: string } | null> {
+        if (edits.has(rel)) return null;
+        const movedTo = [...aliases.entries()].find(([, a]) => a.rel === rel);
+        if (!movedTo) return null;
+        const held = edits.get(movedTo[0]);
+        if (held) {
+            // Only the edit moves back: the alias stays where it is
+            edits.delete(held.rel);
+            held.rel = rel;
+            edits.set(rel, held);
+            await truncate(fileOf(held), 0);
+            held.closed = false;
+            writers.set(rel, 1);
+            save();
+            return { path: fileOf(held) };
+        }
+        const moved = movedTo[1];
+        const edit: Edit = { id: newId(), rel, kind: 'edit', nodeUid: moved.nodeUid, closed: false, attempts: 0 };
+        if (moved.baseRevision) edit.baseRevision = moved.baseRevision;
+        ensureDir();
+        await writeFile(fileOf(edit), '', { flag: 'wx', mode: 0o600 });
+        return add(edit);
+    }
+
     // The share a path is in: its first name, or '' for the top of the folder itself
     const shareOf = (rel: string) => (rel.includes('/') ? rel.slice(0, rel.indexOf('/')) : '');
 
@@ -497,8 +525,16 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
         if (!item) throw new DriveOpError('ENOENT', 'Not in Shared with me');
         if (!item.entry.writable) throw new DriveOpError('EROFS', 'Shared with you to view only');
         if (edits.has(to) || aliases.has(to) || (await lookup(to))) throw new DriveOpError('EROFS', 'Shared with you: it would replace a file');
-        if (isLocalOnlyName(path.posix.basename(to)) && dirOf(to) === dirOf(from) && !source && item.entry.type === 'file') {
-            aliases.set(to, { rel: from, nodeUid: item.node.uid, baseRevision: deps.drive.servedRevision(item.node.uid) ?? item.node.activeRevision?.uid });
+        if (isLocalOnlyName(path.posix.basename(to)) && dirOf(to) === dirOf(from) && item.entry.type === 'file') {
+            // An editor moving the original out of the way to save: on this computer only. A save of it still waiting
+            // to upload moves with it, held until the new file takes its place
+            if (source === inFlight && source) throw new DriveOpError('EROFS', 'It is being uploaded');
+            const baseRevision = source?.baseRevision ?? deps.drive.servedRevision(item.node.uid) ?? item.node.activeRevision?.uid;
+            if (source) {
+                rekey(from, to);
+                save();
+            }
+            aliases.set(to, { rel: from, nodeUid: item.node.uid, baseRevision });
             return;
         }
         if (dirOf(to) !== dirOf(from)) {
@@ -542,6 +578,8 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
                 if (truncateIt) await truncate(fileOf(edit), 0);
                 return { path: fileOf(edit) };
             }
+            const taken = await takeAliasedPlace(rel);
+            if (taken) return taken;
             const running = making.get(rel);
             if (running) {
                 const made = await running;
@@ -556,15 +594,8 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
 
         async create(rel) {
             if (edits.has(rel) || making.has(rel) || aliases.has(rel)) throw new DriveOpError('EEXIST', 'Already exists');
-            const moved = [...aliases.values()].find((a) => a.rel === rel);
-            if (moved) {
-                // The editor's new file where it moved the original from: the original's next version
-                const edit: Edit = { id: newId(), rel, kind: 'edit', nodeUid: moved.nodeUid, closed: false, attempts: 0 };
-                if (moved.baseRevision) edit.baseRevision = moved.baseRevision;
-                ensureDir();
-                await writeFile(fileOf(edit), '', { flag: 'wx', mode: 0o600 });
-                return add(edit);
-            }
+            const taken = await takeAliasedPlace(rel);
+            if (taken) return taken;
             const there = await deps.drive.item(rel, false).catch((e: unknown) => {
                 if (e instanceof DriveOpError && e.code === 'ENOENT') return null;
                 throw e;

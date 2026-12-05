@@ -181,7 +181,7 @@ describe('the upload queue of edits of shared items (#635)', () => {
         await until(() => e.uploads.length === 1);
         expect(e.uploads).toEqual([{ parentUid: 'plans', name: 'q1.txt', existingNodeUid: 'uid-q1', content: 'changed' }]);
         await until(() => e.edits.pending().length === 0);
-        expect(readdirSync(e.workDir).filter((n) => n !== 'edits.json')).toEqual([]);
+        await until(() => readdirSync(e.workDir).filter((n) => n !== 'edits.json').length === 0); // the copy and its snapshot
         expect(e.drive.servedRevision('uid-q1')).toBe('rev-up-1'); // the next save starts from ours
     });
 
@@ -358,6 +358,20 @@ describe('renames, folders, deletes and the top, in shared items (#635)', () => 
         expect(e.uploads[0]).toMatchObject({ existingNodeUid: 'uid-q1', content: 'new content' });
         expect(e.changes).toEqual([]);
         expect(await listed()).toEqual(['q1.txt']);
+    });
+
+    test("an emacs save of a file whose last save waits to upload goes up once, never renaming the sharer's file", async () => {
+        const e = editing({ quietMs: 60 });
+        await e.drive.hydrate(Q1);
+        await save(e, Q1, 'v1'); // waits its quiet time
+        await e.edits.rename(Q1, 'Team/Plans/q1.txt~');
+        await save(e, Q1, 'v2');
+        await e.edits.remove('Team/Plans/q1.txt~');
+        await until(() => e.uploads.length === 1);
+        await Bun.sleep(120);
+        expect(e.uploads).toEqual([{ parentUid: 'plans', name: 'q1.txt', existingNodeUid: 'uid-q1', content: 'v2' }]);
+        expect(e.changes).toEqual([]);
+        expect(e.notices).toEqual([]);
     });
 
     test('a rename over an item you may only view is refused, and the new file kept', async () => {
