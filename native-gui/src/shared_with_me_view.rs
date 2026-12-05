@@ -70,6 +70,15 @@ fn kind_icon(kind: Kind) -> (&'static str, Color32) {
     }
 }
 
+/// The note under a row with edits waiting to upload from this computer (#635).
+fn pending_note(item: &Item) -> Option<String> {
+    match item.pending_edits {
+        Some(1) => Some("1 edit waiting to upload".into()),
+        Some(n) if n > 1 => Some(format!("{n} edits waiting to upload")),
+        _ => None,
+    }
+}
+
 /// What an item's ⋯ menu holds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum MenuEntry {
@@ -472,7 +481,11 @@ impl ProtonDriveNativeApp {
     /// What goes under a row: a note (`Downloading…`, `Saved to Downloads`) or why its action failed.
     fn row_note_text(&self, uid: &str) -> Option<(String, bool)> {
         let page = &self.shared_with_me;
-        page.row_errors.get(uid).map(|e| (e.clone(), true)).or_else(|| page.notes.get(uid).map(|n| (n.clone(), false)))
+        page.row_errors
+            .get(uid)
+            .map(|e| (e.clone(), true))
+            .or_else(|| page.notes.get(uid).map(|n| (n.clone(), false)))
+            .or_else(|| self.listing_item(uid).as_ref().and_then(pending_note).map(|n| (n, false)))
     }
 
     /// Paints a row's note in the `rect` under it, from `at`, and has screen readers say it politely as it appears. A
@@ -755,6 +768,7 @@ mod tests {
             can_leave,
             unreadable: None,
             drive_path: drive_path.map(String::from),
+            pending_edits: None,
         };
         use MenuEntry::*;
         let path = Some("Shared with me/a");
@@ -771,6 +785,34 @@ mod tests {
         assert_eq!(read.drive_path.as_deref(), path);
     }
 
+    // #635: edits of an item shared with Editor access that wait to upload from this computer
+    #[test]
+    fn a_row_with_unsent_edits_says_so() {
+        let item = |pending_edits: Option<u32>| Item {
+            uid: "v~1".into(),
+            name: Some("Team".into()),
+            kind: Kind::Folder,
+            shared_by: None,
+            shared_by_verified: false,
+            shared_at: None,
+            role: crate::shared_with_me::Role::Editor,
+            can_leave: true,
+            unreadable: None,
+            drive_path: None,
+            pending_edits,
+        };
+        assert_eq!(pending_note(&item(Some(1))).as_deref(), Some("1 edit waiting to upload"));
+        assert_eq!(pending_note(&item(Some(3))).as_deref(), Some("3 edits waiting to upload"));
+        assert_eq!(pending_note(&item(Some(0))), None);
+        assert_eq!(pending_note(&item(None)), None);
+        let read: Item = serde_json::from_value(serde_json::json!({
+            "uid": "v~1", "name": "Team", "kind": "folder", "sharedBy": null, "sharedByVerified": false, "sharedAt": null,
+            "role": "editor", "canLeave": true, "pendingEdits": 2
+        }))
+        .unwrap();
+        assert_eq!(read.pending_edits, Some(2));
+    }
+
     #[test]
     fn a_sharer_that_isnt_known_is_a_dash_and_only_an_unverified_one_is_marked() {
         let item = |shared_by: Option<&str>, verified: bool, can_leave: bool, unreadable: bool| Item {
@@ -784,6 +826,7 @@ mod tests {
             can_leave,
             unreadable: unreadable.then(|| "Proton Drive couldn't load this item".to_string()),
             drive_path: None,
+            pending_edits: None,
         };
         let text = |i: Item| sharer_text(&i);
         assert_eq!(text(item(Some("sam@proton.me"), true, true, false)), ("sam@proton.me".into(), false));
