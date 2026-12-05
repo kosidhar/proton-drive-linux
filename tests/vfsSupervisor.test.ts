@@ -383,6 +383,9 @@ describe('VfsSupervisor: preparing the mount point', () => {
             // Where the Shared with me folder's opened files are (#629): the helper opens nothing shared outside it
             '--shared-cache',
             path.join(h.appDir, 'shared-cache'),
+            // Where its edits' working copies are (#635): the helper opens nothing else there read-write
+            '--shared-work',
+            path.join(h.appDir, 'shared-work'),
         ]);
     });
 
@@ -741,6 +744,14 @@ describe('VfsSupervisor: the helper session', () => {
         await Bun.sleep(50);
         expect(h.spawns).toHaveLength(1);
         expect(h.logs).toContainEqual(expect.stringMatching(/^error protondrive-vfs is older than this app.*update/));
+    });
+
+    test('a helper too old for --shared-work is said to be too, and not restarted (#635)', async () => {
+        const h = harness({ helperMounts: false });
+        await h.supervisor.start();
+        appendFileSync(h.logPath, 'protondrive-vfs: unknown argument "--shared-work"\n');
+        h.crash(1);
+        await until(() => h.supervisor.status().reason === 'helper-outdated');
     });
 
     test("an older run's words in the helper's log are not taken for this one's (#634)", async () => {

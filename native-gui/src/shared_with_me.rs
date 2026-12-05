@@ -82,6 +82,9 @@ pub struct Item {
     /// Its path in the drive from the sync folder, while the drive's Shared with me folder shows it (#636)
     #[serde(default)]
     pub drive_path: Option<String>,
+    /// How many edits of it, or of what is in it, wait to upload from this computer (#635)
+    #[serde(default)]
+    pub pending_edits: Option<u32>,
 }
 
 /// What GET /share/with-me gives.
@@ -362,6 +365,7 @@ pub fn fake_shared_with_me(state: &str, now_ms: i64) -> Option<Result<Listing, S
         can_leave,
         unreadable: None,
         drive_path: None,
+        pending_edits: None,
     };
     let invitations = vec![
         invitation("Trip photos", Some("Trip photos"), Kind::Folder, Some("sam@example.com"), true, Role::Viewer),
@@ -447,6 +451,7 @@ mod tests {
             can_leave: true,
             unreadable: None,
             drive_path: None,
+            pending_edits: None,
         }
     }
 

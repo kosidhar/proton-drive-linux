@@ -9,7 +9,7 @@ import { MemberRole, NodeType } from '@protontech/drive-sdk';
 
 import { ShareError } from '../src/daemon/shareService';
 import { resolveDownloadsDir } from '../src/daemon/downloadsDir';
-import { createSharedWithMeService, downloadNames, redactingLogger, type SharedWithMeDeps } from '../src/daemon/sharedWithMe';
+import { createSharedWithMeService, downloadNames, linkIntoDownloads, redactingLogger, type SharedWithMeDeps } from '../src/daemon/sharedWithMe';
 import { LOCAL_RESERVE_BYTES } from '../src/sync/syncEngine';
 import { SyncStateDatabase } from '../src/sync/syncStateDb';
 
@@ -756,4 +756,19 @@ describe('the Downloads folder', () => {
         }
         expect(await resolveDownloadsDir(home, async () => Promise.reject(new Error('no')))).toBe('/home/u/Downloads');
     });
+});
+
+test('linkIntoDownloads takes the next free name, never replacing a file (#635)', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'pd-link-'));
+    try {
+        await writeFile(path.join(dir, 'a.txt'), 'mine');
+        const from = path.join(dir, '.from');
+        await writeFile(from, 'edit');
+        const placed = await linkIntoDownloads(dir, from, 'a.txt');
+        expect(path.basename(placed)).toBe('a (1).txt');
+        expect(await readFile(path.join(dir, 'a.txt'), 'utf8')).toBe('mine');
+        expect(await readFile(placed, 'utf8')).toBe('edit');
+    } finally {
+        await rm(dir, { recursive: true, force: true });
+    }
 });

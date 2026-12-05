@@ -9,6 +9,7 @@ import {
     DEFAULT_CLIENT_UID_PREFIX,
     DEFAULT_SDK_VERSION,
     downloadDriveNodeToLocal,
+    uploadLocalFileToDrive,
     getClaimedSize,
     getName,
     init as initSdkRuntime,
@@ -19,11 +20,12 @@ import {
     THIRD_PARTY_DISCLOSURE,
 } from '../sdk';
 import { migrateExcludedFolders } from '../sync/availabilityMigration';
+import { DriveOpError } from '../sync/driveOps';
 import { backingDirFor, virtualDriveWanted } from '../sync/driveMode';
 import { drivePathOrNull, ProtonDriveSyncEngine } from '../sync/syncEngine';
 import { SyncStateDatabase } from '../sync/syncStateDb';
 import { APP_PACKAGE_VERSION } from '../version';
-import type { Logger, NodeEntity } from '@protontech/drive-sdk';
+import { NodeWithSameNameExistsValidationError, type Logger, type NodeEntity } from '@protontech/drive-sdk';
 import { defaultControlSocketPath, startControlServer } from './controlServer';
 import { controlServerOptions } from './controlWiring';
 import { resolveDownloadsDir } from './downloadsDir';
@@ -31,7 +33,8 @@ import { DriveController } from './driveController';
 import { pauseRoute } from './pauseRoute';
 import { withAvailability } from './remoteListing';
 import { isTrustedLocalRequest } from './requestGuard';
-import { createSharedDrive, refreshingShared, sharedCacheDir, sharedRootName, sweepAndTell, withDrivePaths } from './sharedDrive';
+import { createSharedDrive, refreshingShared, sharedCacheDir, sharedRootName, sharedWorkDir, sweepAndTell, withDrivePaths } from './sharedDrive';
+import { createSharedEdits, currentNode, withPendingEdits } from './sharedEdits';
 import { createSharedWithMeService, redactingLogger } from './sharedWithMe';
 import { createShareService, ShareError } from './shareService';
 import { refuseOnTcp } from './tcpRefusals';
@@ -215,6 +218,62 @@ export async function startSyncDaemon(options: {
     sweepShared();
     setInterval(sweepShared, 86_400_000).unref();
 
+    // Editing items shared with Editor access (#635): working copies apart from My files, uploaded from a queue of
+    // their own; whatever can't be uploaded is saved to Downloads
+    const sharedLogger = redactingLogger(runtime.logger);
+    // A name taken in Proton is EEXIST to the app, as in My files
+    const named = async <T>(work: () => Promise<T>): Promise<T> => {
+        try {
+            return await work();
+        } catch (e) {
+            if (e instanceof NodeWithSameNameExistsValidationError) throw new DriveOpError('EEXIST', 'Already exists');
+            throw e;
+        }
+    };
+    const sharedEdits = createSharedEdits({
+        drive: sharedDrive,
+        workDir: sharedWorkDir(appDir),
+        now: Date.now,
+        freeBytes,
+        logger: sharedLogger,
+        upload: async ({ localPath, parentUid, name, existingNodeUid }) => {
+            const result = await uploadLocalFileToDrive({
+                sdk: runtime.sdk,
+                logger: sharedLogger,
+                parentNode: parentUid,
+                localPath,
+                remoteName: name,
+                existingNodeUid,
+                collisionMode: existingNodeUid ? 'new-revision' : 'skip',
+            });
+            if (result.status === 'skipped') return 'taken';
+            const nodeUid = result.nodeUid ?? existingNodeUid;
+            if (!nodeUid) throw new Error('Proton Drive named no item for the upload');
+            return { nodeUid };
+        },
+        // The active version asked of Proton, not the SDK's own copy, which nothing refreshes for a sharer's drive
+        getNode: (uid) => currentNode(runtime.sdk, uid),
+        renameNode: (uid, name) => named(async () => void (await runtime.sdk.renameNode(uid, name))),
+        moveNode: (uid, parentUid) =>
+            named(async () => {
+                for await (const result of runtime.sdk.moveNodes([uid], parentUid)) {
+                    if (!result.ok) throw result.error;
+                }
+            }),
+        createFolder: (parentUid, name) => named(async () => ({ nodeUid: (await runtime.sdk.createFolder(parentUid, name)).uid })),
+        downloadsDir: () => resolveDownloadsDir(),
+        notify: (title, body) => sendDesktopNotification({ title, body, enabled: stateDb.getSettings().notificationsEnabled }),
+        uploaded: (rel) => {
+            try {
+                engine.stateEvents.touch(`${sharedRoot()}/${rel}`);
+            } catch {
+                // The icons catch up at the next change
+            }
+        },
+    });
+    void sharedEdits.recover().catch((e: unknown) => runtime.logger.warn(`Shared with me: unsent edits couldn't be looked at: ${String(e)}`));
+    const rescueEdits = () => sharedEdits.rescueAll().catch((e: unknown) => runtime.logger.warn(`Shared with me: unsent edits couldn't be saved: ${String(e)}`));
+
     let cachedAccount: ProtonAccountInfo | null = null;
     let lastAccountFetchMs = 0;
     let accountFetchPromise: Promise<ProtonAccountInfo | null> | null = null;
@@ -356,6 +415,9 @@ export async function startSyncDaemon(options: {
             .then(async () => {
                 // Signed in, maybe to another account than the engine knew: what it knew of the last one (its root, that
                 // it was checked) goes before anything runs under this session, and start() checks it afresh (#35)
+                // Unsent edits of the account before go to Downloads first, before anything else can upload them
+                // under this session (#635)
+                await rescueEdits();
                 await engine.stop();
                 // What was shared with the account before goes too, listings and files (#630)
                 await sharedDrive.clearCache().catch((e: unknown) => runtime.logger.warn(`Shared with me: emptying the cache failed: ${String(e)}`));
@@ -390,7 +452,8 @@ export async function startSyncDaemon(options: {
         await engine.stop();
         await runtime.auth.logout();
         await runtime.clearCaches();
-        // What was shared with this account leaves this computer with it
+        // What was shared with this account leaves this computer with it; unsent edits go to Downloads first (#635)
+        await rescueEdits();
         await sharedDrive.clearCache().catch((e: unknown) => runtime.logger.warn(`Shared with me: emptying the cache failed: ${String(e)}`));
         cachedAccount = null;
         engine.stateEvents.reset(); // the file manager's emblems start over
@@ -641,30 +704,40 @@ export async function startSyncDaemon(options: {
                     now: Date.now,
                 }),
                 // Each item's path in the drive while the folder shows it, for the page's Show in Files (#636)
-                sharedWithMe: withDrivePaths(
-                    refreshingShared(
-                        createSharedWithMeService({
-                            sdk: runtime.sdk,
-                            logActivity: (entry) => stateDb.logActivity(entry),
-                            now: Date.now,
-                            downloadsDir: () => resolveDownloadsDir(),
-                            freeBytes,
-                            fetchFile: fetchSharedFile,
-                            logError: (line) => runtime.logger.error(line),
-                        }),
-                        refreshShared,
+                sharedWithMe: withPendingEdits(
+                    withDrivePaths(
+                        refreshingShared(
+                            createSharedWithMeService({
+                                sdk: runtime.sdk,
+                                logActivity: (entry) => stateDb.logActivity(entry),
+                                now: Date.now,
+                                downloadsDir: () => resolveDownloadsDir(),
+                                freeBytes,
+                                fetchFile: fetchSharedFile,
+                                logError: (line) => runtime.logger.error(line),
+                            }),
+                            refreshShared,
+                        ),
+                        async () => {
+                            if (!drive.status().mounted || !stateDb.getSettings().sharedInDrive || !runtime.auth.isLoggedIn()) return null;
+                            const root = sharedRoot();
+                            return new Map([...(await sharedDrive.topNames())].map(([uid, name]) => [uid, `${root}/${name}`]));
+                        },
                     ),
-                    async () => {
-                        if (!drive.status().mounted || !stateDb.getSettings().sharedInDrive || !runtime.auth.isLoggedIn()) return null;
-                        const root = sharedRoot();
-                        return new Map([...(await sharedDrive.topNames())].map(([uid, name]) => [uid, `${root}/${name}`]));
-                    },
+                    sharedEdits,
+                    () => sharedDrive.topNames(),
                 ),
                 sharedDrive,
+                sharedEdits,
                 localTopNames,
                 // Hidden: what was downloaded from it goes, as nothing opens from it any more (#638)
                 onSharedInDriveChanged: (on) => {
-                    if (!on) void sharedDrive.clearCache().catch((e: unknown) => runtime.logger.warn(`Shared with me: emptying the cache failed: ${String(e)}`));
+                    if (!on) {
+                        void (async () => {
+                            await rescueEdits();
+                            await sharedDrive.clearCache().catch((e: unknown) => runtime.logger.warn(`Shared with me: emptying the cache failed: ${String(e)}`));
+                        })();
+                    }
                     refreshShared();
                 },
                 shareSignedIn: () => runtime.auth.isLoggedIn(),

@@ -141,6 +141,13 @@ struct Calls {
     writings: Mutex<Vec<Value>>,
     closes: Mutex<Vec<Value>>,
     refused_writes: Mutex<Vec<Value>>,
+    /// What was asked of the Shared with me folder's edits (#635): { route, body }
+    shared: Mutex<Vec<Value>>,
+}
+
+/// Whether a rename names the Shared with me folder at either end (#635)
+fn in_shared(body: &Value) -> bool {
+    [&body["from"], &body["to"]].iter().any(|p| p.as_str().is_some_and(|p| p.starts_with("Shared with me/")))
 }
 
 struct FakeDaemon {
@@ -204,6 +211,10 @@ impl FakeDaemon {
 
     fn deletes(&self) -> Vec<Value> {
         self.calls.deletes.lock().unwrap().clone()
+    }
+
+    fn shared_calls(&self) -> Vec<Value> {
+        self.calls.shared.lock().unwrap().clone()
     }
 
     fn truncates(&self) -> Vec<String> {
@@ -308,6 +319,34 @@ fn serve(mut stream: UnixStream, backing: &Path, mountpoint: &Path, fake: &Fake,
             }
         }
         ("GET", None) if target == "/vfs/space" => (200, json!({ "space": fake.space })),
+        // Edits of items shared with Editor access (#635): working copies made beside the backing store, never in it
+        ("POST", None) if target.starts_with("/vfs/shared/") => {
+            let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            calls.shared.lock().unwrap().push(json!({ "route": target, "body": body.clone() }));
+            let work = backing.parent().map(|root| root.join("shared-work")).unwrap_or_default();
+            match target {
+                "/vfs/shared/write" | "/vfs/shared/create" => {
+                    let _ = std::fs::create_dir_all(&work);
+                    let copy = work.join(body["path"].as_str().unwrap_or("").replace('/', "_"));
+                    let fresh = target.ends_with("create") || body["truncate"] == json!(true);
+                    let made = if fresh || !copy.exists() {
+                        std::fs::write(&copy, if fresh { &b""[..] } else { FIXTURE })
+                    } else {
+                        Ok(())
+                    };
+                    match made {
+                        Ok(()) => (200, json!({ "ok": true, "path": copy })),
+                        Err(err) => (400, json!({ "error": err.to_string(), "code": "EIO" })),
+                    }
+                }
+                _ => (200, json!({ "ok": true })),
+            }
+        }
+        // In the Shared with me folder, the daemon's edits decide; nothing of the backing store changes (#635)
+        ("POST", None) if target == "/vfs/rename" && in_shared(&without_deadline(&body)) => {
+            calls.renames.lock().unwrap().push(without_deadline(&body));
+            (200, json!({ "ok": true }))
+        }
         ("POST", None) if target == "/vfs/rename" => {
             let body = without_deadline(&body);
             calls.renames.lock().unwrap().push(body.clone());
@@ -526,6 +565,8 @@ struct Harness {
     socket_dir: Option<PathBuf>,
     daemon: Option<FakeDaemon>,
     helper: Option<Child>,
+    /// Starts the helper with --shared-work, beside the backing store, as the daemon does (#635)
+    editing: bool,
 }
 
 impl Harness {
@@ -543,7 +584,7 @@ impl Harness {
             let _ = std::fs::remove_dir_all(dir);
             std::fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
         }
-        Harness { root, mountpoint, backing, socket, socket_dir, daemon: None, helper: None }
+        Harness { root, mountpoint, backing, socket, socket_dir, daemon: None, helper: None, editing: false }
     }
 
     fn start_daemon(&mut self, children: HashMap<&str, Vec<Value>>) {
@@ -569,13 +610,12 @@ impl Harness {
 
     /// Mounts with the helper's stderr going where given (its log, normally)
     fn mount_with_stderr(&mut self, stderr: Stdio) {
-        let helper = Command::new(env!("CARGO_BIN_EXE_protondrive-vfs"))
-            .arg("--mountpoint")
-            .arg(&self.mountpoint)
-            .arg("--backing")
-            .arg(&self.backing)
-            .arg("--socket")
-            .arg(&self.socket)
+        let mut command = Command::new(env!("CARGO_BIN_EXE_protondrive-vfs"));
+        command.arg("--mountpoint").arg(&self.mountpoint).arg("--backing").arg(&self.backing).arg("--socket").arg(&self.socket);
+        if self.editing {
+            command.arg("--shared-work").arg(self.root.join("shared-work"));
+        }
+        let helper = command
             .stdout(Stdio::null())
             .stderr(stderr)
             .spawn()
@@ -2173,6 +2213,85 @@ fn watchers_of_the_shared_folder_hear_a_new_share_and_nothing_can_be_made_there(
     assert_eq!(refused(std::fs::remove_file(dir.join("a.txt"))), Some(libc::EROFS));
     assert_eq!(refused(std::fs::remove_dir(dir.join("Team"))), Some(libc::EROFS));
     assert!(!h.backing.join("Shared with me").exists(), "nothing shared reaches the backing store");
+}
+
+// #635: a mount whose Shared with me folder has w.txt, which the owner may change, and the daemon's edits behind it
+fn editing_harness() -> (Harness, PathBuf) {
+    let shared = |mut entry: Value| {
+        entry["shared"] = json!(true);
+        entry
+    };
+    let mut writable = shared(file("w.txt", 3));
+    writable["writable"] = json!(true);
+    let mut h = Harness::new();
+    h.editing = true;
+    h.start_daemon(HashMap::from([("", vec![shared(folder("Shared with me"))]), ("Shared with me", vec![writable])]));
+    h.mount();
+    let dir = h.mountpoint.join("Shared with me");
+    assert_eq!(ls(&dir), ["w.txt"]);
+    (h, dir)
+}
+
+fn heard_shared(h: &Harness, route: &str) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < LIMIT {
+        if h.daemon().shared_calls().iter().any(|c| c["route"] == json!(route)) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+#[test]
+fn a_gedit_style_save_in_the_shared_folder_reaches_the_daemon_as_create_write_rename() {
+    if !enabled() {
+        return;
+    }
+    let (h, dir) = editing_harness();
+    std::fs::write(dir.join(".goutputstream-AB"), b"saved").unwrap();
+    std::fs::rename(dir.join(".goutputstream-AB"), dir.join("w.txt")).unwrap();
+    assert!(heard_shared(&h, "/vfs/shared/closed"), "{:?} (stderr: {})", h.daemon().shared_calls(), h.stderr());
+    let calls = h.daemon().shared_calls();
+    assert_eq!(calls[0], json!({ "route": "/vfs/shared/create", "body": { "path": "Shared with me/.goutputstream-AB" } }));
+    assert!(calls.iter().any(|c| c["route"] == json!("/vfs/shared/closed")
+        && c["body"]["path"].as_str().is_some_and(|p| p.ends_with(".goutputstream-AB") || p.ends_with("w.txt"))));
+    let renames = h.daemon().renames();
+    assert_eq!(renames.last().map(|r| (r["from"].clone(), r["to"].clone())), Some((json!("Shared with me/.goutputstream-AB"), json!("Shared with me/w.txt"))));
+    assert_eq!(std::fs::read(h.root.join("shared-work/Shared with me_.goutputstream-AB")).unwrap(), b"saved");
+    assert!(!h.backing.join("Shared with me").exists(), "nothing shared reaches the backing store");
+}
+
+#[test]
+fn an_editor_save_in_place_writes_the_working_copy_and_the_close_is_told() {
+    if !enabled() {
+        return;
+    }
+    let (h, dir) = editing_harness();
+    let mut file = std::fs::OpenOptions::new().write(true).truncate(true).open(dir.join("w.txt")).unwrap();
+    file.write_all(b"edited").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    assert!(heard_shared(&h, "/vfs/shared/closed"), "{:?} (stderr: {})", h.daemon().shared_calls(), h.stderr());
+    let calls = h.daemon().shared_calls();
+    assert_eq!(calls[0], json!({ "route": "/vfs/shared/write", "body": { "path": "Shared with me/w.txt", "truncate": true } }));
+    assert_eq!(std::fs::read(h.root.join("shared-work/Shared with me_w.txt")).unwrap(), b"edited");
+    assert!(!h.backing.join("Shared with me").exists(), "nothing shared reaches the backing store");
+}
+
+// The guard keeps the disk from filling through a working copy as through the backing store (#295, #635)
+#[test]
+fn a_shared_write_that_would_fill_the_disk_is_refused() {
+    if !enabled() || !has_room(LOCAL_RESERVE_BYTES_FOR_TESTS) {
+        return;
+    }
+    let (h, dir) = editing_harness();
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(dir.join("w.txt")).unwrap();
+    let backing = statvfs(&h.backing);
+    let local_free = backing.f_bavail * backing.f_frsize;
+    let errno = |result: std::io::Result<()>| result.err().and_then(|err| err.raw_os_error());
+    assert_eq!(errno(file.set_len(local_free)), Some(libc::ENOSPC));
+    assert_eq!(errno(file.write_all_at(b"x", local_free)), Some(libc::ENOSPC));
 }
 
 // #629: listings in the Shared with me folder are live from Proton, and may be slow. The helper has a few threads for

@@ -7,6 +7,7 @@ import path from 'node:path';
 import { defaultControlSocketPath, startControlServer } from '../src/daemon/controlServer';
 import { ListCancelled, type ShareService } from '../src/daemon/shareService';
 import type { SharedDrive } from '../src/daemon/sharedDrive';
+import type { SharedEdits } from '../src/daemon/sharedEdits';
 import { DriveOpError, type VfsEntry } from '../src/sync/driveOps';
 import { type AvailabilityAction, type AvailabilityResult, type FilesMissingAction, FilesMissingRefused } from '../src/sync/syncEngine';
 
@@ -947,12 +948,26 @@ describe('the Shared with me folder in the drive (#629)', () => {
             async topNames() {
                 return new Map();
             },
+            async item() {
+                return null;
+            },
+            servedRevision() {
+                return undefined;
+            },
+            noteServed() {},
         };
         return { drive, calls };
     }
 
     async function startWith(
-        opts: { engine?: ReturnType<typeof makeFake>; signedIn?: boolean; shared?: SharedDrive | null; localTop?: string[]; shown?: boolean } = {},
+        opts: {
+            engine?: ReturnType<typeof makeFake>;
+            signedIn?: boolean;
+            shared?: SharedDrive | null;
+            localTop?: string[];
+            shown?: boolean;
+            edits?: SharedEdits;
+        } = {},
     ) {
         const root = mkdtempSync(path.join(os.tmpdir(), 'pd-control-'));
         cleanups.push(() => rmSync(root, { recursive: true, force: true }));
@@ -964,6 +979,7 @@ describe('the Shared with me folder in the drive (#629)', () => {
             engine: engine as never,
             shareSignedIn: () => opts.signedIn ?? true,
             ...(shared ? { sharedDrive: shared, localTopNames: () => opts.localTop ?? [], sharedInDrive: () => opts.shown ?? true } : {}),
+            ...(opts.edits ? { sharedEdits: opts.edits } : {}),
             fileManager: {
                 root: () => ({ syncDir: '/home/u/ProtonDrive', mode: 'virtual', mounted: true }),
                 states: (rel: string) => (engine.statesAsked.push(rel), { self: null, children: {} }),
@@ -1054,6 +1070,89 @@ describe('the Shared with me folder in the drive (#629)', () => {
             expect(((await res.json()) as { code: string }).code).toBe('EROFS');
         }
         expect(engine.driveCalls.filter((c) => c[0] !== 'children')).toEqual([]);
+    });
+
+    // Editing items shared with Editor access (#635): what the helper asks of the folder's edits
+    function fakeEdits() {
+        const calls: unknown[][] = [];
+        const edits = {
+            async write(rel: string, o: { truncate: boolean }) {
+                calls.push(['write', rel, o.truncate]);
+                return { path: '/work/abc' };
+            },
+            async create(rel: string) {
+                calls.push(['create', rel]);
+                return { path: '/work/new' };
+            },
+            closed(rel: string) {
+                calls.push(['closed', rel]);
+            },
+            async mkdir(rel: string) {
+                calls.push(['mkdir', rel]);
+            },
+            async rename(from: string, to: string) {
+                calls.push(['rename', from, to]);
+            },
+            async remove(rel: string) {
+                calls.push(['remove', rel]);
+            },
+            readPath: (rel: string) => (rel === 'Team/edited.txt' ? '/work/edited' : null),
+            aliasOf: (rel: string) => (rel === 'Team/a.txt~' ? 'Team/a.txt' : null),
+            overlay: (_rel: string, entries: VfsEntry[]) => [...entries, { name: 'new.txt', type: 'file', size: 1, mtimeMs: 1, shared: true, writable: true }],
+        } as unknown as SharedEdits;
+        return { edits, calls };
+    }
+
+    test('a write, a create, a close and a new folder in the folder go to its edits; elsewhere, or without them, EROFS (#635)', async () => {
+        const { edits, calls } = fakeEdits();
+        const { socketPath } = await startWith({ edits });
+        const answer = async (route: string, body: unknown) => {
+            const res = await post(socketPath, route, body);
+            return [res.status, await res.json()];
+        };
+        expect(await answer('/vfs/shared/write', { path: 'Shared with me/Team/a.txt', truncate: true })).toEqual([200, { ok: true, path: '/work/abc' }]);
+        expect(await answer('/vfs/shared/create', { path: 'Shared with me/Team/n.txt' })).toEqual([200, { ok: true, path: '/work/new' }]);
+        expect(await answer('/vfs/shared/closed', { path: 'Shared with me/Team/n.txt' })).toEqual([200, { ok: true }]);
+        expect(await answer('/vfs/shared/mkdir', { path: 'Shared with me/Team/Q2' })).toEqual([200, { ok: true }]);
+        expect(calls).toEqual([
+            ['write', 'Team/a.txt', true],
+            ['create', 'Team/n.txt'],
+            ['closed', 'Team/n.txt'],
+            ['mkdir', 'Team/Q2'],
+        ]);
+        expect((await answer('/vfs/shared/write', { path: 'Docs/a.txt' }))[1]).toMatchObject({ code: 'EROFS' });
+        const without = await startWith();
+        expect(((await (await post(without.socketPath, '/vfs/shared/create', { path: 'Shared with me/Team/n.txt' })).json()) as { code: string }).code).toBe('EROFS');
+    });
+
+    test('a rename and a delete in the folder go to its edits; between My files and the folder EXDEV (#635)', async () => {
+        const { edits, calls } = fakeEdits();
+        const { socketPath, engine } = await startWith({ edits });
+        expect((await post(socketPath, '/vfs/rename', { from: 'Shared with me/Team/a.txt', to: 'Shared with me/Team/b.txt' })).status).toBe(200);
+        expect((await post(socketPath, '/vfs/delete', { path: 'Shared with me/Team/.~lock.a#' })).status).toBe(200);
+        expect(calls).toEqual([
+            ['rename', 'Team/a.txt', 'Team/b.txt'],
+            ['remove', 'Team/.~lock.a#'],
+        ]);
+        for (const [from, to] of [
+            ['a.txt', 'Shared with me/Team/a.txt'],
+            ['Shared with me/Team/a.txt', 'Docs/a.txt'],
+        ]) {
+            const res = await post(socketPath, '/vfs/rename', { from, to });
+            expect(((await res.json()) as { code: string }).code).toBe('EXDEV');
+        }
+        expect(engine.driveCalls.filter((c) => c[0] !== 'children')).toEqual([]);
+    });
+
+    test('a read of an edited file or of an alias opens its working copy or the original; listings show working copies (#635)', async () => {
+        const { edits } = fakeEdits();
+        const shared = fakeShared();
+        const { socketPath } = await startWith({ edits, shared: shared.drive });
+        const opened = async (path: string) => ((await (await post(socketPath, '/vfs/hydrate', { path })).json()) as { path: string }).path;
+        expect(await opened('Shared with me/Team/edited.txt')).toBe('/work/edited');
+        expect(await opened('Shared with me/Team/a.txt~')).toBe('/cache/abc-def');
+        expect(shared.calls).toContainEqual(['hydrate', 'Team/a.txt', undefined]);
+        expect(await names(await call(socketPath, `/vfs/children?path=${encodeURIComponent('Shared with me/Team')}`))).toEqual(['Team', 'new.txt']);
     });
 
     test("hidden in Settings, the folder isn't there, and its name is My files' (#638)", async () => {
