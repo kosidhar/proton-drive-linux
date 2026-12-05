@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { chmodSync, closeSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, writeSync } from 'node:fs';
-import { copyFile, mkdir, rm, truncate, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, rename as renameFile, rm, truncate, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
     AbortError,
@@ -81,6 +81,9 @@ export interface SharedEditsDeps {
     upload(opts: { localPath: string; parentUid: string; name: string; existingNodeUid?: string }): Promise<{ nodeUid: string } | 'taken'>;
     // A node as Proton has it now; null when it is gone, or no longer the owner's to see
     getNode(uid: string): Promise<{ parentUid?: string; activeRevision?: string } | null>;
+    renameNode(uid: string, name: string): Promise<void>;
+    moveNode(uid: string, parentUid: string): Promise<void>;
+    createFolder(parentUid: string, name: string): Promise<{ nodeUid: string }>;
     downloadsDir(): Promise<string>;
     notify(title: string, body: string): void;
     // An edit was uploaded (the drive's listings and file managers catch up)
@@ -120,6 +123,14 @@ export interface SharedEdits {
     recover(): Promise<void>;
     // Sign-out or another account: unsent edits go to Downloads, then the working folder is emptied
     rescueAll(): Promise<void>;
+    // A rename or move in the folder (both paths in it): a save by rename, an alias, or Proton's rename or move
+    rename(from: string, to: string): Promise<void>;
+    // Removes what exists only on this computer; anything Proton has is EROFS
+    remove(rel: string): Promise<void>;
+    // A new folder in a folder the owner may change
+    mkdir(rel: string): Promise<void>;
+    // The item an alias shows (a local-only name an app gave it), for an open that reads it; null for no alias
+    aliasOf(rel: string): string | null;
 }
 
 // An upload that can't succeed by trying again, with why, for the notice
@@ -151,6 +162,10 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
     const changedDuring = new Set<Edit>();
     // Bumped by rescueAll: an upload of the account before it does nothing more
     let epoch = 0;
+    // An item renamed to a local-only name in its folder (how emacs and vim move the original out of the way to save):
+    // on this computer only, by its alias. Proton's item keeps its name, hidden here until a file is made there
+    const aliases = new Map<string, { rel: string; nodeUid: string; baseRevision?: string }>();
+    const aliased = (rel: string) => !edits.has(rel) && [...aliases.values()].some((a) => a.rel === rel);
 
     for (const edit of load()) {
         if (edit.orphaned) orphans.set(edit.id, edit);
@@ -377,7 +392,149 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
         return true;
     }
 
+    // The share a path is in: its first name, or '' for the top of the folder itself
+    const shareOf = (rel: string) => (rel.includes('/') ? rel.slice(0, rel.indexOf('/')) : '');
+
+    async function lookup(rel: string) {
+        return deps.drive.item(rel, false).catch((e: unknown) => {
+            if (e instanceof DriveOpError && e.code === 'ENOENT') return null;
+            throw e;
+        });
+    }
+
+    // An edit's record (and its writers, and those of everything under it for a folder) under a new path
+    function rekey(from: string, to: string): void {
+        for (const edit of [...edits.values()]) {
+            const under = edit.rel === from || edit.rel.startsWith(`${from}/`);
+            if (!under) continue;
+            const moved = to + edit.rel.slice(from.length);
+            edits.delete(edit.rel);
+            const open = writers.get(edit.rel);
+            if (open !== undefined) {
+                writers.delete(edit.rel);
+                writers.set(moved, open);
+            }
+            edit.rel = moved;
+            edits.set(moved, edit);
+        }
+        for (const [aliasRel, alias] of [...aliases]) {
+            if (alias.rel === from || alias.rel.startsWith(`${from}/`)) alias.rel = to + alias.rel.slice(from.length);
+            if (aliasRel === from || aliasRel.startsWith(`${from}/`)) {
+                aliases.delete(aliasRel);
+                aliases.set(to + aliasRel.slice(from.length), alias);
+            }
+        }
+    }
+
+    function queueIfClosed(edit: Edit): void {
+        save();
+        if (!edit.closed || edit.kind === 'local' || writers.has(edit.rel)) return;
+        due.set(edit, Date.now() + quietMs);
+        schedule();
+    }
+
+    // A file never uploaded (an app's temporary file) renamed over an item: it becomes that item's save
+    async function saveOver(source: Edit, to: string): Promise<void> {
+        const target = edits.get(to);
+        if (target?.kind === 'edit') {
+            await renameFile(fileOf(source), fileOf(target));
+            forget(source);
+            writers.delete(source.rel);
+            target.closed = source.closed;
+            if (target === inFlight) changedDuring.add(target);
+            queueIfClosed(target);
+            return;
+        }
+        const item = await lookup(to);
+        if (!item || item.entry.type === 'folder' || !item.entry.writable) throw new DriveOpError('EROFS', 'Shared with you to view only');
+        if (target) {
+            forget(target);
+            await rm(fileOf(target), { force: true });
+        }
+        const base = deps.drive.servedRevision(item.node.uid) ?? item.node.activeRevision?.uid;
+        rekey(source.rel, to);
+        source.kind = 'edit';
+        source.nodeUid = item.node.uid;
+        if (base) source.baseRevision = base;
+        delete source.parentUid;
+        queueIfClosed(source);
+    }
+
+    async function rename(from: string, to: string): Promise<void> {
+        if (from === to) return;
+        if (shareOf(from) !== shareOf(to)) throw new DriveOpError('EXDEV', 'Not in the same share');
+        const alias = aliases.get(from);
+        if (alias) {
+            // Back where it came from (an editor undoing its move): the alias goes
+            if (to === alias.rel && !edits.has(to)) {
+                aliases.delete(from);
+                return;
+            }
+            throw new DriveOpError('EROFS', 'Shared with you: it can only go back to its own name');
+        }
+        const source = edits.get(from);
+        if (source && source.kind !== 'edit') {
+            if (source === inFlight) throw new DriveOpError('EROFS', 'It is being uploaded');
+            if (aliases.has(to)) throw new DriveOpError('EROFS', 'Shared with you: it would replace a file');
+            if (edits.get(to)?.kind === 'edit' || (await lookup(to))) return saveOver(source, to);
+            // To a free name: it goes up from there
+            const parentUid = await writableFolder(dirOf(to));
+            const there = edits.get(to);
+            if (there) {
+                forget(there);
+                await rm(fileOf(there), { force: true });
+            }
+            rekey(from, to);
+            source.kind = isLocalOnlyName(path.posix.basename(to)) ? 'local' : 'new';
+            if (parentUid !== null && source.kind === 'new') source.parentUid = parentUid;
+            else delete source.parentUid;
+            queueIfClosed(source);
+            return;
+        }
+        // An item Proton has: never one at the top, and never over another (that would delete it)
+        if (shareOf(from) === '' || !to.includes('/')) throw new DriveOpError('EROFS', "The top of Shared with me is the sharers' items");
+        const item = await lookup(from);
+        if (!item) throw new DriveOpError('ENOENT', 'Not in Shared with me');
+        if (!item.entry.writable) throw new DriveOpError('EROFS', 'Shared with you to view only');
+        if (edits.has(to) || aliases.has(to) || (await lookup(to))) throw new DriveOpError('EROFS', 'Shared with you: it would replace a file');
+        if (isLocalOnlyName(path.posix.basename(to)) && dirOf(to) === dirOf(from) && !source && item.entry.type === 'file') {
+            aliases.set(to, { rel: from, nodeUid: item.node.uid, baseRevision: deps.drive.servedRevision(item.node.uid) ?? item.node.activeRevision?.uid });
+            return;
+        }
+        if (dirOf(to) !== dirOf(from)) {
+            const parentUid = await writableFolder(dirOf(to));
+            await deps.moveNode(item.node.uid, parentUid!);
+        }
+        if (path.posix.basename(to) !== path.posix.basename(from)) await deps.renameNode(item.node.uid, path.posix.basename(to));
+        rekey(from, to);
+        save();
+        deps.drive.invalidate();
+    }
+
     return {
+        rename,
+
+        async remove(rel) {
+            if (aliases.delete(rel)) return;
+            const edit = edits.get(rel);
+            if (!edit || edit.kind === 'edit' || edit === inFlight) throw new DriveOpError('EROFS', "Shared with you: it can't be deleted from here");
+            forget(edit);
+            writers.delete(rel);
+            await rm(fileOf(edit), { force: true });
+        },
+
+        async mkdir(rel) {
+            if (!rel.includes('/')) throw new DriveOpError('EROFS', "The top of Shared with me is the sharers' items");
+            if (edits.has(rel) || aliases.has(rel) || (await lookup(rel))) throw new DriveOpError('EEXIST', 'Already exists');
+            const parentUid = await writableFolder(dirOf(rel));
+            await deps.createFolder(parentUid!, path.posix.basename(rel));
+            deps.drive.invalidate();
+        },
+
+        aliasOf(rel) {
+            return aliases.get(rel)?.rel ?? null;
+        },
+
         async write(rel, { truncate: truncateIt }) {
             const edit = edits.get(rel);
             if (edit) {
@@ -398,7 +555,16 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
         },
 
         async create(rel) {
-            if (edits.has(rel) || making.has(rel)) throw new DriveOpError('EEXIST', 'Already exists');
+            if (edits.has(rel) || making.has(rel) || aliases.has(rel)) throw new DriveOpError('EEXIST', 'Already exists');
+            const moved = [...aliases.values()].find((a) => a.rel === rel);
+            if (moved) {
+                // The editor's new file where it moved the original from: the original's next version
+                const edit: Edit = { id: newId(), rel, kind: 'edit', nodeUid: moved.nodeUid, closed: false, attempts: 0 };
+                if (moved.baseRevision) edit.baseRevision = moved.baseRevision;
+                ensureDir();
+                await writeFile(fileOf(edit), '', { flag: 'wx', mode: 0o600 });
+                return add(edit);
+            }
             const there = await deps.drive.item(rel, false).catch((e: unknown) => {
                 if (e instanceof DriveOpError && e.code === 'ENOENT') return null;
                 throw e;
@@ -436,6 +602,14 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
 
         overlay(folderRel, entries) {
             const shown = new Map(entries.map((e) => [e.name, e]));
+            for (const [aliasRel, alias] of aliases) {
+                if (dirOf(aliasRel) !== folderRel) continue;
+                const original = shown.get(path.posix.basename(alias.rel));
+                if (!original) continue;
+                const name = path.posix.basename(aliasRel);
+                shown.set(name, { ...original, name, writable: true });
+                if (aliased(alias.rel)) shown.delete(original.name);
+            }
             for (const edit of edits.values()) {
                 if (dirOf(edit.rel) !== folderRel) continue;
                 const stat = statSync(fileOf(edit), { throwIfNoEntry: false });

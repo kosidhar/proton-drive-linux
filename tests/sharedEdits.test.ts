@@ -15,7 +15,11 @@ const quiet = { debug() {}, info() {}, warn() {}, error() {} };
 
 // Proton as the queue sees it: each node's active version and folder, and every upload asked of it
 function fakeUploads(cache: ReturnType<typeof withCache>) {
-    const nodes = new Map<string, { parentUid?: string; activeRevision?: string } | null>([['uid-q1', { parentUid: 'plans', activeRevision: 'rev-1' }]]);
+    const nodes = new Map<string, { parentUid?: string; activeRevision?: string } | null>([
+        ['uid-q1', { parentUid: 'plans', activeRevision: 'rev-1' }],
+        ['a', { parentUid: 'ann-root', activeRevision: 'rev-a' }],
+    ]);
+    const changes: unknown[][] = []; // renames, moves and new folders asked of Proton
     const uploads: Array<{ parentUid: string; name: string; existingNodeUid?: string; content: string }> = [];
     const control = { gate: null as Promise<void> | null, fail: null as Error | null, taken: new Set<string>(), lasting: false };
     let made = 0;
@@ -33,12 +37,22 @@ function fakeUploads(cache: ReturnType<typeof withCache>) {
         async getNode(uid) {
             return nodes.get(uid) ?? null;
         },
+        async renameNode(uid: string, name: string) {
+            changes.push(['rename', uid, name]);
+        },
+        async moveNode(uid: string, parentUid: string) {
+            changes.push(['move', uid, parentUid]);
+        },
+        async createFolder(parentUid: string, name: string) {
+            changes.push(['mkdir', parentUid, name]);
+            return { nodeUid: `folder-${name}` };
+        },
         downloadsDir: async () => join(dirname(cache.cacheDir), 'Downloads'),
         quietMs: 5,
         retryMs: [10, 20],
         lasting: () => control.lasting,
     } satisfies Partial<SharedEditsDeps>;
-    return { nodes, uploads, control, deps };
+    return { nodes, uploads, control, deps, changes };
 }
 
 function editing(over: Partial<SharedEditsDeps> = {}, cache = withCache({}, editorProton())) {
@@ -314,5 +328,95 @@ describe('the upload queue of edits of shared items (#635)', () => {
 
     test('conflict copies are named as My files names them', () => {
         expect(formatConflictFileName('q1.txt')).toStartWith('q1 (conflict');
+    });
+});
+
+describe('renames, folders, deletes and the top, in shared items (#635)', () => {
+    test("a gedit save (a temporary file renamed over the original) uploads as the original's new version", async () => {
+        const e = editing({ quietMs: 50 });
+        await e.drive.hydrate(Q1);
+        const temp = 'Team/Plans/.goutputstream-ABC';
+        writeFileSync((await e.edits.create(temp)).path, 'saved');
+        e.edits.closed(temp);
+        await e.edits.rename(temp, Q1);
+        await until(() => e.uploads.length === 1);
+        expect(e.uploads).toEqual([{ parentUid: 'plans', name: 'q1.txt', existingNodeUid: 'uid-q1', content: 'saved' }]);
+        expect(e.changes).toEqual([]);
+    });
+
+    test('an emacs save (the original renamed to ~, a new file, the ~ deleted) is a new version, and no ~ reaches Proton', async () => {
+        const e = editing();
+        await e.drive.hydrate(Q1);
+        const backup = 'Team/Plans/q1.txt~';
+        await e.edits.rename(Q1, backup);
+        const listed = async () => e.edits.overlay('Team/Plans', await e.drive.children('Team/Plans')).map((x) => x.name);
+        expect(await listed()).toEqual(['q1.txt~']); // the original is out of the way, on this computer only
+        expect(e.edits.aliasOf(backup)).toBe(Q1);
+        await save(e, Q1, 'new content');
+        await e.edits.remove(backup);
+        await until(() => e.uploads.length === 1);
+        expect(e.uploads[0]).toMatchObject({ existingNodeUid: 'uid-q1', content: 'new content' });
+        expect(e.changes).toEqual([]);
+        expect(await listed()).toEqual(['q1.txt']);
+    });
+
+    test('a rename over an item you may only view is refused, and the new file kept', async () => {
+        const e = editing({ quietMs: 10_000 });
+        await e.edits.create('x.tmp'); // at the top, beside Team, which the owner may edit
+        await expect(e.edits.rename('x.tmp', 'Report.pdf')).rejects.toMatchObject({ code: 'EROFS' });
+        expect(e.edits.readPath('x.tmp')).not.toBeNull();
+    });
+
+    test('renames and moves within a share go to Proton; across shares EXDEV; of a top item EROFS', async () => {
+        const e = editing();
+        await e.drive.children('Team/Plans');
+        await e.edits.rename(Q1, 'Team/Plans/q2.txt');
+        await e.edits.rename('Team/Plans', 'Team/Plans 2026');
+        await e.edits.rename(Q1, 'Team/q1.txt');
+        expect(e.changes).toEqual([
+            ['rename', 'uid-q1', 'q2.txt'],
+            ['rename', 'plans', 'Plans 2026'],
+            ['move', 'uid-q1', 'team'],
+        ]);
+        await expect(e.edits.rename(Q1, 'Elsewhere/q1.txt')).rejects.toMatchObject({ code: 'EXDEV' });
+        await expect(e.edits.rename('Team', 'Team 2')).rejects.toMatchObject({ code: 'EROFS' });
+        await expect(e.edits.rename(Q1, 'Team/Notes.protondoc')).rejects.toMatchObject({ code: 'EROFS' }); // a Proton item over another
+    });
+
+    test('a delete of anything Proton has is EROFS; of a lock file or a new file never uploaded it is fine', async () => {
+        const e = editing({ quietMs: 10_000 });
+        await expect(e.edits.remove(Q1)).rejects.toMatchObject({ code: 'EROFS' });
+        await expect(e.edits.remove('Team/Plans')).rejects.toMatchObject({ code: 'EROFS' });
+        await e.edits.create('Team/Plans/.~lock.q1.txt#');
+        await e.edits.create('Team/Plans/draft.txt');
+        await e.edits.remove('Team/Plans/.~lock.q1.txt#');
+        await e.edits.remove('Team/Plans/draft.txt');
+        expect(e.edits.all()).toEqual([]);
+        expect(readdirSync(e.workDir).filter((n) => n !== 'edits.json')).toEqual([]);
+    });
+
+    test('a photo dropped at the top goes to Downloads with a notice; a save over a top file works', async () => {
+        const proton = editorProton();
+        proton.top.find((n) => n.uid === 'a').membership = { ...proton.top.find((n) => n.uid === 'a').membership, role: 'editor' };
+        const e = editing({}, withCache({}, proton));
+        await save(e, 'photo.jpg', 'pixels');
+        await until(() => e.inDownloads().includes('photo.jpg'));
+        expect(e.notices[0]).toContain("files can't be added to the top of Shared with me");
+        expect(e.uploads).toEqual([]);
+
+        writeFileSync((await e.edits.create('.goutputstream-T')).path, 'report v2');
+        e.edits.closed('.goutputstream-T');
+        await e.edits.rename('.goutputstream-T', 'Report.pdf');
+        await until(() => e.uploads.length === 1);
+        expect(e.uploads[0]).toMatchObject({ existingNodeUid: 'a', content: 'report v2' });
+    });
+
+    test('a new folder in a writable folder goes to Proton; at the top, or in a viewer folder, EROFS', async () => {
+        const e = editing();
+        await e.edits.mkdir('Team/Plans/Q2');
+        expect(e.changes).toEqual([['mkdir', 'plans', 'Q2']]);
+        await expect(e.edits.mkdir('New share')).rejects.toMatchObject({ code: 'EROFS' });
+        const viewer = editing({}, withCache());
+        await expect(viewer.edits.mkdir('Team/Q2')).rejects.toMatchObject({ code: 'EROFS' });
     });
 });
