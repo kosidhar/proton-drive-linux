@@ -196,22 +196,18 @@ impl DaemonClient {
 
     /// The working copy an app writes an item shared with Editor access through (#635): made by the daemon (from the
     /// version the app opened, downloaded unless `truncate`), which answers its path.
-    pub fn shared_write(&self, rel: &str, truncate: bool) -> Result<Option<PathBuf>, DaemonError> {
+    /// It answers the token the close names this open by, too, whatever its path becomes.
+    pub fn shared_write(&self, rel: &str, truncate: bool) -> Result<WorkingCopy, DaemonError> {
         let body = serde_json::json!({ "path": rel, "truncate": truncate });
         let answer = self.request("POST", "/vfs/shared/write", Some(&body), HYDRATE_TIMEOUT, &|| false)?;
-        Ok(answer.get("path").and_then(|p| p.as_str()).map(PathBuf::from))
+        Ok(WorkingCopy::of(&answer))
     }
 
     /// A new file's working copy in a shared folder the owner may change (#635).
-    pub fn shared_create(&self, rel: &str) -> Result<Option<PathBuf>, DaemonError> {
+    pub fn shared_create(&self, rel: &str) -> Result<WorkingCopy, DaemonError> {
         let body = serde_json::json!({ "path": rel });
         let answer = self.request("POST", "/vfs/shared/create", Some(&body), CHANGE_TIMEOUT, &|| false)?;
-        Ok(answer.get("path").and_then(|p| p.as_str()).map(PathBuf::from))
-    }
-
-    /// An app let go of a working copy: the last one queues its upload (#635).
-    pub fn shared_closed(&self, rel: &str) -> Result<(), DaemonError> {
-        self.notify("/vfs/shared/closed", serde_json::json!({ "path": rel }))
+        Ok(WorkingCopy::of(&answer))
     }
 
     /// A new folder in a shared folder the owner may change, made in Proton (#635).
@@ -383,6 +379,22 @@ fn errno_of_code(code: Option<&str>) -> i32 {
         Some("EROFS") => libc::EROFS,
         Some("ENOTDIR") => libc::ENOTDIR,
         _ => libc::EIO,
+    }
+}
+
+/// The daemon's answer to an open for writing in the Shared with me folder (#635): the working copy's path, and the
+/// token its close names it by (none from an older daemon)
+pub struct WorkingCopy {
+    pub path: Option<PathBuf>,
+    pub token: Option<String>,
+}
+
+impl WorkingCopy {
+    fn of(answer: &serde_json::Value) -> WorkingCopy {
+        WorkingCopy {
+            path: answer.get("path").and_then(|p| p.as_str()).map(PathBuf::from),
+            token: answer.get("token").and_then(|t| t.as_str()).map(String::from),
+        }
     }
 }
 

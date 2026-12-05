@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
-import { createSharedEdits, isLocalOnlyName, withPendingEdits, type SharedEditsDeps } from '../src/daemon/sharedEdits';
+import { chmodSync } from 'node:fs';
+import { ConnectionError, ServerError, ValidationError } from '@protontech/drive-sdk';
+import { createSharedEdits, currentNode, isLocalOnlyName, uploadFailureLasts, withPendingEdits, type SharedEditsDeps } from '../src/daemon/sharedEdits';
 import type { SharedWithMeService } from '../src/daemon/sharedWithMe';
 import { formatConflictFileName } from '../src/sync/conflictResolver';
 import { LOCAL_RESERVE_BYTES } from '../src/sync/syncEngine';
@@ -18,7 +20,7 @@ const quiet = { debug() {}, info() {}, warn() {}, error() {} };
 function fakeUploads(cache: ReturnType<typeof withCache>) {
     const nodes = new Map<string, { parentUid?: string; activeRevision?: string } | null>([
         ['uid-q1', { parentUid: 'plans', activeRevision: 'rev-1' }],
-        ['a', { parentUid: 'ann-root', activeRevision: 'rev-a' }],
+        ['a', { activeRevision: 'rev-a' }], // shared on its own: Proton gives it no folder
     ]);
     const changes: unknown[][] = []; // renames, moves and new folders asked of Proton
     const uploads: Array<{ parentUid: string; name: string; existingNodeUid?: string; content: string }> = [];
@@ -125,7 +127,8 @@ describe('working copies of shared items (#635)', () => {
         for (const name of ['.~lock.a.odt#', '.a.txt.swp', '.a.txt.swx', '.a.txt.swo', 'notes.txt~', 'x.part', 'a.crdownload', '.proton-drive-tmp-1']) {
             expect(isLocalOnlyName(name)).toBe(true);
         }
-        for (const name of ['a.txt', '.goutputstream-ABC', 'lu123.tmp', '.git', 'swp']) expect(isLocalOnlyName(name)).toBe(false);
+        for (const name of ['#notes.txt#', '.notes.txt.kate-swp']) expect(isLocalOnlyName(name)).toBe(true); // emacs, Kate
+        for (const name of ['a.txt', '.goutputstream-ABC', 'lu123.tmp', '.git', 'swp', '#', '#tag']) expect(isLocalOnlyName(name)).toBe(false);
     });
 
     test("the listing shows working copies over Proton's entries", async () => {
@@ -442,4 +445,96 @@ test("the page counts each share's edits waiting to upload (#635)", async () => 
     const names = async () => new Map([['team', 'Team'], ['a', 'Report.pdf']]);
     expect((await withPendingEdits(page, edits, names).list()).items).toEqual([{ uid: 'team', pendingEdits: 2 }, { uid: 'a' }] as never);
     expect((await withPendingEdits(page, { pending: () => [] }, names).list()).items).toEqual([{ uid: 'team' }, { uid: 'a' }] as never);
+});
+
+describe('the final review of editing shared items (#635)', () => {
+    test("the version a save is checked against is Proton's, not the SDK's saved copy", async () => {
+        const sdk = {
+            getNode: async (uid: string) => {
+                if (uid === 'gone') throw new ValidationError('Node not found');
+                return { uid, parentUid: 'p', trashTime: uid === 'binned' ? new Date() : undefined, activeRevision: { uid: 'rev-1' } };
+            },
+            async *iterateRevisions() {
+                yield { uid: 'rev-1', state: 'superseded' };
+                yield { uid: 'rev-2', state: 'active' };
+            },
+        };
+        expect(await currentNode(sdk as never, 'n')).toEqual({ parentUid: 'p', activeRevision: 'rev-2' });
+        expect(await currentNode(sdk as never, 'binned')).toBeNull();
+        expect(await currentNode(sdk as never, 'gone')).toBeNull();
+    });
+
+    test('a file shared on its own saves as a new version; a conflict on it goes to Downloads', async () => {
+        const proton = editorProton();
+        proton.top.find((n) => n.uid === 'a').membership = { ...proton.top.find((n) => n.uid === 'a').membership, role: 'editor' };
+        const e = editing({}, withCache({}, proton));
+        await save(e, 'Report.pdf', 'v2');
+        await until(() => e.uploads.length === 1);
+        expect(e.uploads[0]).toMatchObject({ existingNodeUid: 'a', content: 'v2' });
+
+        e.nodes.set('a', { activeRevision: 'rev-sharer' });
+        await save(e, 'Report.pdf', 'v3');
+        await until(() => e.inDownloads().includes('Report.pdf'));
+        expect(e.uploads).toHaveLength(1);
+        expect(e.notices.at(-1)).toContain('Downloads');
+    });
+
+    test('a save cut short by a full disk goes to Downloads, never up', async () => {
+        const e = editing();
+        const made = await e.edits.write(Q1, { truncate: true });
+        writeFileSync(made.path, 'half');
+        e.edits.closed(made.token, { refused: true });
+        await until(() => e.inDownloads().includes('q1.txt'));
+        await Bun.sleep(30);
+        expect(e.uploads).toEqual([]);
+        expect(e.notices[0]).toContain('disk');
+    });
+
+    test("a close by the open's token reaches its edit after a rename (a save closed after its rename)", async () => {
+        const e = editing();
+        await e.drive.hydrate(Q1);
+        const temp = 'Team/Plans/.QSaveFile-1';
+        const made = await e.edits.create(temp);
+        writeFileSync(made.path, 'saved');
+        await e.edits.rename(temp, Q1);
+        e.edits.closed(made.token);
+        await until(() => e.uploads.length === 1);
+        expect(e.uploads[0]).toMatchObject({ existingNodeUid: 'uid-q1', content: 'saved' });
+    });
+
+    test("a queue that can't write its store never takes the daemon down, nor loses the edit", async () => {
+        const e = editing({ quietMs: 0 });
+        await save(e, Q1, 'kept');
+        // Before its upload runs: neither the snapshot can be made, nor the store written (a full disk, say)
+        const copy = e.edits.fileOf(e.edits.all()[0]!);
+        const store = join(e.workDir, 'edits.json');
+        chmodSync(copy, 0o000);
+        rmSync(store);
+        mkdirSync(store);
+        try {
+            await Bun.sleep(30);
+            await e.edits.drain();
+        } finally {
+            chmodSync(copy, 0o600);
+            rmSync(store, { recursive: true });
+        }
+        expect(e.uploads).toEqual([]);
+        expect(e.edits.pending()).toHaveLength(1);
+    });
+
+    test('mv -n onto an item answers EEXIST, and changes nothing', async () => {
+        const e = editing({ quietMs: 10_000 });
+        await e.edits.create('Team/Plans/draft.txt');
+        await expect(e.edits.rename('Team/Plans/draft.txt', Q1, { noReplace: true })).rejects.toMatchObject({ code: 'EEXIST' });
+        expect(e.edits.readPath('Team/Plans/draft.txt')).not.toBeNull();
+    });
+});
+
+test('an expired session waits to be signed in again; no access is for good (#635)', () => {
+    const status = (statusCode: number) => Object.assign(new ServerError('refused'), { statusCode });
+    expect(uploadFailureLasts(status(401))).toBe(false);
+    expect(uploadFailureLasts(status(500))).toBe(false);
+    expect(uploadFailureLasts(new ConnectionError('offline'))).toBe(false);
+    expect(uploadFailureLasts(status(403))).toBe(true);
+    expect(uploadFailureLasts(status(404))).toBe(true);
 });

@@ -34,6 +34,9 @@ pub enum Notice {
     /// The guard refused a write for lack of room on the system disk (#299): at most one every 30 s, as it logs them
     /// (see fs.rs's LocalRoom::report_to)
     Refused { needed: u64, available: u64 },
+    /// An app let go of a working copy in the Shared with me folder (#635), by its open's token (its path for an older
+    /// daemon): `refused` when a write or growth to it was refused for room, so it never uploads
+    SharedClosed { token: Option<String>, path: String, refused: bool },
 }
 
 impl Notice {
@@ -42,6 +45,7 @@ impl Notice {
             Notice::Writing { .. } => "/vfs/writing",
             Notice::Closed { .. } => "/vfs/closed",
             Notice::Refused { .. } => "/vfs/refused",
+            Notice::SharedClosed { .. } => "/vfs/shared/closed",
         }
     }
 
@@ -52,12 +56,16 @@ impl Notice {
                 serde_json::json!({ "path": path, "refused": refused, "replaced": replaced })
             }
             Notice::Refused { needed, available } => serde_json::json!({ "needed": needed, "available": available }),
+            Notice::SharedClosed { token, path, refused } => {
+                serde_json::json!({ "token": token, "path": path, "refused": refused })
+            }
         }
     }
 
     /// A close after a refused write: the daemon must hear of it, so it is never dropped.
     fn never_dropped(&self) -> bool {
-        matches!(self, Notice::Closed { refused: true, .. })
+        // A working copy's close queues its upload: the daemon waits for it
+        matches!(self, Notice::Closed { refused: true, .. } | Notice::SharedClosed { .. })
     }
 }
 

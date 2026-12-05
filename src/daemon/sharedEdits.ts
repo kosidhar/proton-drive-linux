@@ -8,9 +8,11 @@ import {
     DecryptionError,
     IntegrityError,
     RateLimitedError,
+    RevisionState,
     ServerError,
     ValidationError,
     type Logger,
+    type ProtonDriveClient,
 } from '@protontech/drive-sdk';
 
 import { formatConflictFileName } from '../sync/conflictResolver';
@@ -31,7 +33,9 @@ export function isLocalOnlyName(name: string): boolean {
         name.endsWith('.crdownload') ||
         /^\.~lock\..*#$/.test(name) || // LibreOffice
         /^\..+\.sw[pxo]$/.test(name) || // vim
-        (name.length > 1 && name.endsWith('~')) // backups
+        (name.length > 1 && name.endsWith('~')) || // backups
+        /^#.+#$/.test(name) || // emacs's auto-saves
+        /^\..+\.kate-swp$/.test(name) // Kate's swap files
     );
 }
 
@@ -52,6 +56,8 @@ export interface Edit {
     attempts: number;
     // Left from an account signed out of, as Downloads couldn't take it then: only ever saved there, never uploaded
     orphaned?: true;
+    // A write to it was refused for room: it may be cut short, so it is saved to Downloads, never uploaded
+    cutShort?: true;
 }
 
 export interface PendingEdit {
@@ -66,9 +72,31 @@ export function uploadFailureLasts(e: unknown): boolean {
     if (e instanceof ConnectionError || e instanceof RateLimitedError || e instanceof AbortError) return false;
     if (e instanceof ServerError) {
         const status = e.statusCode;
-        return status !== undefined && status >= 400 && status < 500 && status !== 408 && status !== 429;
+        // A 401 is an expired session: the edit waits for the user to sign in again
+        return status !== undefined && status >= 400 && status < 500 && status !== 401 && status !== 408 && status !== 429;
     }
     return e instanceof ValidationError || e instanceof DecryptionError || e instanceof IntegrityError;
+}
+
+// A node as Proton has it now, for the conflict check: its folder from the node, and its active version asked of
+// Proton itself. The SDK keeps its own copy of nodes, refreshed by events, which follow only the user's own drive:
+// a sharer's new version would never show there, and a save would replace it (#635)
+export async function currentNode(
+    sdk: Pick<ProtonDriveClient, 'getNode' | 'iterateRevisions'>,
+    uid: string,
+): Promise<{ parentUid?: string; activeRevision?: string } | null> {
+    try {
+        const node = await sdk.getNode(uid);
+        if (node.trashTime) return null;
+        let activeRevision: string | undefined;
+        for await (const revision of sdk.iterateRevisions(uid)) {
+            if (revision.state === RevisionState.Active) activeRevision = revision.uid;
+        }
+        return { parentUid: node.parentUid, activeRevision };
+    } catch (e) {
+        if (e instanceof ValidationError) return null; // gone, or no longer shared with this account
+        throw e;
+    }
 }
 
 export interface SharedEditsDeps {
@@ -98,11 +126,12 @@ export interface SharedEditsDeps {
 export interface SharedEdits {
     // An existing file's working copy for a writable open, made once: from the version cached (downloaded first) unless
     // the open truncates it. EROFS for anything the owner may only view
-    write(rel: string, opts: { truncate: boolean }): Promise<{ path: string }>;
+    write(rel: string, opts: { truncate: boolean }): Promise<Opened>;
     // A new file's working copy: EEXIST where an item is, EROFS in a folder the owner may only view
-    create(rel: string): Promise<{ path: string }>;
-    // A writer let go; the last one queues the edit
-    closed(rel: string): void;
+    create(rel: string): Promise<Opened>;
+    // A writer let go, by its open's token (or the edit's path): the last one queues the edit. `refused` when a write
+    // to it was refused for room
+    closed(key: string, opts?: { refused?: boolean }): void;
     // An edited file's working copy, for an open that reads; null when it has none
     readPath(rel: string): string | null;
     // A folder's listing with its working copies over Proton's entries
@@ -124,7 +153,7 @@ export interface SharedEdits {
     // Sign-out or another account: unsent edits go to Downloads, then the working folder is emptied
     rescueAll(): Promise<void>;
     // A rename or move in the folder (both paths in it): a save by rename, an alias, or Proton's rename or move
-    rename(from: string, to: string): Promise<void>;
+    rename(from: string, to: string, opts?: { noReplace?: boolean }): Promise<void>;
     // Removes what exists only on this computer; anything Proton has is EROFS
     remove(rel: string): Promise<void>;
     // A new folder in a folder the owner may change
@@ -164,6 +193,12 @@ export function withPendingEdits(
     };
 }
 
+// A working copy for an app's open, and the token its close names it by, whatever its path becomes
+export interface Opened {
+    path: string;
+    token: string;
+}
+
 // An upload that can't succeed by trying again, with why, for the notice
 class Lasting extends Error {}
 
@@ -179,8 +214,10 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
     const edits = new Map<string, Edit>(); // by rel
     // Edits of an account signed out of (orphaned), by id: never listed, written or uploaded, only saved to Downloads
     const orphans = new Map<string, Edit>();
-    const writers = new Map<string, number>(); // open writers, by rel: in memory only
-    const making = new Map<string, Promise<{ path: string }>>();
+    const writers = new Map<string, number>(); // open writers, by edit id: in memory only
+    // A token whose edit was folded into another's (a temporary file saved over an edited one): where its close goes
+    const foldedInto = new Map<string, string>();
+    const making = new Map<string, Promise<Opened>>();
     const quietMs = deps.quietMs ?? 2000;
     const retryMs = deps.retryMs ?? [5_000, 30_000, 120_000, 600_000];
     const lasting = deps.lasting ?? uploadFailureLasts;
@@ -234,26 +271,26 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
 
     const fileOf = (edit: Edit) => path.join(workDir, edit.id);
 
-    function opened(rel: string): void {
-        writers.set(rel, (writers.get(rel) ?? 0) + 1);
-        const edit = edits.get(rel);
-        if (edit && edit === inFlight) changedDuring.add(edit);
-        if (edit?.closed) {
+    function opened(edit: Edit): Opened {
+        writers.set(edit.id, (writers.get(edit.id) ?? 0) + 1);
+        if (edit === inFlight) changedDuring.add(edit);
+        if (edit.closed) {
             edit.closed = false;
             save();
         }
+        return { path: fileOf(edit), token: edit.id };
     }
 
-    function add(edit: Edit): { path: string } {
+    function add(edit: Edit): Opened {
         edits.set(edit.rel, edit);
         save();
-        writers.set(edit.rel, 1);
-        return { path: fileOf(edit) };
+        writers.set(edit.id, 1);
+        return { path: fileOf(edit), token: edit.id };
     }
 
     const newId = () => randomBytes(16).toString('hex');
 
-    async function makeWorkingCopy(rel: string, truncateIt: boolean): Promise<{ path: string }> {
+    async function makeWorkingCopy(rel: string, truncateIt: boolean): Promise<Opened> {
         const item = await deps.drive.item(rel, false);
         if (!item || item.entry.type === 'folder') throw new DriveOpError('EISDIR', 'Not a file');
         if (!item.entry.writable) throw new DriveOpError('EROFS', 'Shared with you to view only');
@@ -291,6 +328,7 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
     function forget(edit: Edit): void {
         if (edits.get(edit.rel) === edit) edits.delete(edit.rel);
         orphans.delete(edit.id);
+        writers.delete(edit.id);
         due.delete(edit);
         changedDuring.delete(edit);
         save();
@@ -301,12 +339,14 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
         timer = null;
         const times = [...edits.values()].filter(queued).map((e) => due.get(e) ?? 0);
         if (times.length === 0) return;
-        timer = setTimeout(() => void drain(), Math.max(0, Math.min(...times) - Date.now()));
+        timer = setTimeout(() => {
+            drain().catch((e: unknown) => deps.logger.error(`Shared with me: the upload queue stopped: ${String(e)}`));
+        }, Math.max(0, Math.min(...times) - Date.now()));
         timer.unref?.();
     }
 
     // An edit held under an alias (its file moved out of the way by an editor saving) waits for the new file
-    const queued = (e: Edit) => e.closed && e.kind !== 'local' && !e.orphaned && !writers.has(e.rel) && !aliases.has(e.rel);
+    const queued = (e: Edit) => e.closed && e.kind !== 'local' && !e.orphaned && !e.cutShort && !writers.has(e.id) && !aliases.has(e.rel);
 
     async function drain(): Promise<void> {
         if (draining) return;
@@ -316,7 +356,14 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
                 const now = Date.now();
                 const next = [...edits.values()].find((e) => queued(e) && (due.get(e) ?? 0) <= now);
                 if (!next) break;
-                await uploadOne(next);
+                try {
+                    await uploadOne(next);
+                } catch (e) {
+                    // Its store couldn't be written (a full disk, say): tried again later, the daemon running on
+                    next.attempts++;
+                    due.set(next, Date.now() + retryMs[retryMs.length - 1]!);
+                    deps.logger.error(`Shared with me: an upload couldn't be recorded: ${e instanceof Error ? e.message : String(e)}`);
+                }
             }
         } finally {
             draining = false;
@@ -350,15 +397,18 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
             let conflict = false;
             if (edit.kind === 'edit') {
                 const node = await deps.getNode(edit.nodeUid!);
-                if (!node?.parentUid) throw new Lasting('it is no longer in the shared folder, or no longer shared with you');
+                if (!node) throw new Lasting('it is no longer in the shared folder, or no longer shared with you');
                 if (node.activeRevision !== edit.baseRevision) {
-                    // Someone saved a newer version meanwhile: never replaced, ours goes beside it
+                    // Someone saved a newer version meanwhile: never replaced, ours goes beside it. A file shared on its
+                    // own has no folder to go beside it in
+                    if (!node.parentUid) throw new Lasting('someone else changed it while you edited it');
                     const copy = await uploadNew(snapshot, node.parentUid, name, true);
                     uploadedUid = copy.nodeUid;
                     conflict = true;
                     deps.notify('Saved as a copy', `${name} was changed by someone else while you edited it, so your version was saved beside it as ${copy.name}.`);
                 } else {
-                    const done = await deps.upload({ localPath: snapshot, parentUid: node.parentUid, name, existingNodeUid: edit.nodeUid });
+                    // A new version needs no folder: a file shared on its own has none
+                    const done = await deps.upload({ localPath: snapshot, parentUid: node.parentUid ?? '', name, existingNodeUid: edit.nodeUid });
                     if (done === 'taken') throw new Error('Proton Drive refused the new version');
                     uploadedUid = edit.nodeUid!;
                 }
@@ -367,11 +417,17 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
                 uploadedUid = (await uploadNew(snapshot, edit.parentUid, name)).nodeUid;
             }
             if (born !== epoch) return;
-            const revision = (await deps.getNode(uploadedUid).catch(() => null))?.activeRevision;
+            // The version it made, which the next save builds on: asked again after a blip, so a save never conflicts
+            // with its own last one
+            let revision: string | undefined;
+            for (let tries = 0; tries < 3 && !revision; tries++) {
+                if (tries > 0) await new Promise((resolve) => setTimeout(resolve, 500 * tries));
+                revision = (await deps.getNode(uploadedUid).catch(() => null))?.activeRevision;
+            }
             if (!conflict && revision) deps.drive.noteServed(uploadedUid, revision);
             deps.drive.invalidate();
             deps.uploaded?.(edit.rel);
-            if (changedDuring.has(edit) || writers.has(edit.rel) || !edit.closed) {
+            if (changedDuring.has(edit) || writers.has(edit.id) || !edit.closed) {
                 // Saved again while it uploaded: that goes up next, as a version of what just went up (a conflict
                 // keeps its old base, so it never replaces the sharer's version)
                 if (!conflict && revision) {
@@ -427,7 +483,7 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
     // A file made (or opened to write) where an editor moved the original out of the way: the original's next version,
     // empty. A save held under the alias becomes it, so the item uploads once, from the version the app opened. The
     // alias stays, showing Proton's version, until the editor removes it. Null when no alias moved an item from there
-    async function takeAliasedPlace(rel: string): Promise<{ path: string } | null> {
+    async function takeAliasedPlace(rel: string): Promise<Opened | null> {
         if (edits.has(rel)) return null;
         const movedTo = [...aliases.entries()].find(([, a]) => a.rel === rel);
         if (!movedTo) return null;
@@ -438,10 +494,7 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
             held.rel = rel;
             edits.set(rel, held);
             await truncate(fileOf(held), 0);
-            held.closed = false;
-            writers.set(rel, 1);
-            save();
-            return { path: fileOf(held) };
+            return opened(held);
         }
         const moved = movedTo[1];
         const edit: Edit = { id: newId(), rel, kind: 'edit', nodeUid: moved.nodeUid, closed: false, attempts: 0 };
@@ -468,11 +521,6 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
             if (!under) continue;
             const moved = to + edit.rel.slice(from.length);
             edits.delete(edit.rel);
-            const open = writers.get(edit.rel);
-            if (open !== undefined) {
-                writers.delete(edit.rel);
-                writers.set(moved, open);
-            }
             edit.rel = moved;
             edits.set(moved, edit);
         }
@@ -487,7 +535,7 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
 
     function queueIfClosed(edit: Edit): void {
         save();
-        if (!edit.closed || edit.kind === 'local' || writers.has(edit.rel)) return;
+        if (!edit.closed || edit.kind === 'local' || writers.has(edit.id)) return;
         due.set(edit, Date.now() + quietMs);
         schedule();
     }
@@ -497,9 +545,14 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
         const target = edits.get(to);
         if (target?.kind === 'edit') {
             await renameFile(fileOf(source), fileOf(target));
+            // The source's writers write to the target's file now: their closes count for it
+            const open = writers.get(source.id);
+            if (open) {
+                writers.set(target.id, (writers.get(target.id) ?? 0) + open);
+                foldedInto.set(source.id, target.id);
+            }
             forget(source);
-            writers.delete(source.rel);
-            target.closed = source.closed;
+            target.closed = source.closed && !open;
             if (target === inFlight) changedDuring.add(target);
             queueIfClosed(target);
             return;
@@ -519,9 +572,11 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
         queueIfClosed(source);
     }
 
-    async function rename(from: string, to: string): Promise<void> {
+    async function rename(from: string, to: string, opts: { noReplace?: boolean } = {}): Promise<void> {
         if (from === to) return;
         if (shareOf(from) !== shareOf(to)) throw new DriveOpError('EXDEV', 'Not in the same share');
+        // mv -n, and renameat2's RENAME_NOREPLACE: nothing there may be replaced
+        if (opts.noReplace && (edits.has(to) || aliases.has(to) || (await lookup(to)))) throw new DriveOpError('EEXIST', 'Already exists');
         const alias = aliases.get(from);
         if (alias) {
             // Back where it came from (an editor undoing its move): the alias goes
@@ -586,7 +641,6 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
             const edit = edits.get(rel);
             if (!edit || edit.kind === 'edit' || edit === inFlight) throw new DriveOpError('EROFS', "Shared with you: it can't be deleted from here");
             forget(edit);
-            writers.delete(rel);
             await rm(fileOf(edit), { force: true });
         },
 
@@ -605,18 +659,17 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
         async write(rel, { truncate: truncateIt }) {
             const edit = edits.get(rel);
             if (edit) {
-                opened(rel);
                 if (truncateIt) await truncate(fileOf(edit), 0);
-                return { path: fileOf(edit) };
+                return opened(edit);
             }
             const taken = await takeAliasedPlace(rel);
             if (taken) return taken;
             const running = making.get(rel);
             if (running) {
                 const made = await running;
-                opened(rel);
+                const edit = edits.get(rel);
                 if (truncateIt) await truncate(made.path, 0);
-                return made;
+                return edit ? opened(edit) : made;
             }
             const made = makeWorkingCopy(rel, truncateIt).finally(() => making.delete(rel));
             making.set(rel, made);
@@ -641,18 +694,28 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
             return add(edit);
         },
 
-        closed(rel) {
-            const left = (writers.get(rel) ?? 1) - 1;
+        closed(key, opts = {}) {
+            const id = foldedInto.get(key) ?? key;
+            const edit = [...edits.values()].find((e) => e.id === id) ?? edits.get(key);
+            if (!edit) return;
+            if (opts.refused && !edit.cutShort) {
+                edit.cutShort = true;
+                save();
+            }
+            const left = (writers.get(edit.id) ?? 1) - 1;
             if (left > 0) {
-                writers.set(rel, left);
+                writers.set(edit.id, left);
                 return;
             }
-            writers.delete(rel);
-            const edit = edits.get(rel);
-            if (!edit) return;
+            writers.delete(edit.id);
             edit.closed = true;
             save();
             if (edit.kind === 'local') return;
+            if (edit.cutShort) {
+                // Half written for lack of room: the user's to look at, never the sharer's next version
+                void rescue(edit, 'your disk was full while it was saved, so it may be incomplete');
+                return;
+            }
             due.set(edit, Date.now() + quietMs);
             schedule();
         },
@@ -750,6 +813,7 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
             if (kept.length === 0) {
                 edits.clear();
                 writers.clear();
+                foldedInto.clear();
                 due.clear();
                 await rm(workDir, { recursive: true, force: true });
             } else {

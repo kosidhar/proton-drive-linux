@@ -10,7 +10,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool as AtomicFlag, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -371,6 +371,14 @@ impl Listing {
     }
 }
 
+/// An app's open of a working copy (#635): the token its close names it by, and whether a write to it was refused for
+/// room (then it may be cut short, and never uploads)
+struct Working {
+    file: File,
+    token: Option<String>,
+    refused: AtomicFlag,
+}
+
 #[derive(Clone)]
 enum Handle {
     File(Arc<File>),
@@ -382,7 +390,7 @@ enum Handle {
     /// A file of the Shared with me folder, opened read-only from the daemon's cache, never the backing store (#629)
     Cached(Arc<File>),
     /// An edit of an item shared with Editor access: its working copy, read-write, never the backing store (#635)
-    Working(Arc<File>),
+    Working(Arc<Working>),
     /// A .trashinfo in the trash folder's info/
     TrashInfo(u64),
     /// The folder's rows as opendir saw them, so readdir's offsets stay valid while the folder changes.
@@ -1082,13 +1090,14 @@ impl State {
             .daemon
             .shared_write(rel_str, flags & libc::O_TRUNC != 0)
             .map_err(|err| self.refused(&format!("write {rel_str:?}"), err, SHARED_ERRNOS))?;
-        let file = self.open_working(answered.as_deref(), flags & libc::O_APPEND != 0).map_err(|why| {
+        let file = self.open_working(answered.path.as_deref(), flags & libc::O_APPEND != 0).map_err(|why| {
             log!("protondrive-vfs: won't write {rel:?}: {why}");
-            self.tell_closed(rel_str);
+            self.close_working(answered.token.clone(), rel_str, false);
             Errno::EIO
         })?;
         self.forget_listing(parent);
-        Ok(self.add_handle(ino, Handle::Working(Arc::new(file))))
+        let working = Working { file, token: answered.token, refused: AtomicFlag::new(false) };
+        Ok(self.add_handle(ino, Handle::Working(Arc::new(working))))
     }
 
     /// A new file in a folder shared with Editor access: the daemon's new working copy, opened read-write (#635).
@@ -1101,14 +1110,14 @@ impl State {
             .daemon
             .shared_create(rel_str)
             .map_err(|err| self.refused(&format!("create {rel_str:?}"), err, SHARED_ERRNOS))?;
-        let opened = self.open_working(answered.as_deref(), flags & libc::O_APPEND != 0).map_err(|why| {
+        let opened = self.open_working(answered.path.as_deref(), flags & libc::O_APPEND != 0).map_err(|why| {
             log!("protondrive-vfs: won't create {rel:?}: {why}");
             Errno::EIO
         });
         let (file, meta) = match opened.and_then(|file| file.metadata().map(|meta| (file, meta)).map_err(Errno::from)) {
             Ok(made) => made,
             Err(errno) => {
-                self.tell_closed(rel_str);
+                self.close_working(answered.token.clone(), rel_str, false);
                 return Err(errno);
             }
         };
@@ -1117,7 +1126,8 @@ impl State {
         }
         let ino = self.ino_of(rel);
         let attr = self.working_attr(ino, &meta);
-        Ok((self.add_handle(ino, Handle::Working(Arc::new(file))), attr))
+        let working = Working { file, token: answered.token, refused: AtomicFlag::new(false) };
+        Ok((self.add_handle(ino, Handle::Working(Arc::new(working))), attr))
     }
 
     /// A new folder in a folder shared with Editor access, made in Proton by the daemon (#635).
@@ -1149,13 +1159,13 @@ impl State {
         let answered =
             self.daemon.shared_write(rel_str, size == 0).map_err(|err| self.refused(&format!("truncate {rel_str:?}"), err, SHARED_ERRNOS))?;
         let changed = self
-            .open_working(answered.as_deref(), false)
+            .open_working(answered.path.as_deref(), false)
             .map_err(|why| {
                 log!("protondrive-vfs: won't truncate {rel:?}: {why}");
                 Errno::EIO
             })
             .and_then(|file| self.set_working_len(&file, size).and_then(|()| file.metadata()).map_err(Errno::from));
-        self.tell_closed(rel_str);
+        self.close_working(answered.token, rel_str, changed.as_ref().err() == Some(&Errno::ENOSPC));
         if let Some(parent) = rel.parent() {
             self.forget_listing(parent);
         }
@@ -1164,17 +1174,25 @@ impl State {
 
     /// The last of an app's hold on a working copy: the daemon queues its upload once every writer has let go (#635).
     fn shared_released(self: &Arc<Self>, ino: u64, handle: &Handle) {
-        if !matches!(handle, Handle::Working(_)) {
-            return;
-        }
-        let Some(rel) = self.path_of(INodeNo(ino)).and_then(|rel| rel.to_str().map(String::from)) else { return };
-        self.on_worker("shared closed", move |s| s.tell_closed(&rel));
+        let Handle::Working(working) = handle else { return };
+        let rel = self.path_of(INodeNo(ino)).and_then(|rel| rel.to_str().map(String::from)).unwrap_or_default();
+        self.close_working(working.token.clone(), &rel, working.refused.load(Ordering::SeqCst));
     }
 
-    fn tell_closed(&self, rel: &str) {
-        if self.daemon.shared_closed(rel).is_err() {
-            log!("protondrive-vfs: couldn't tell the daemon {rel:?} was closed");
+    /// Tells the daemon an app let go of a working copy, by its open's token, through the notices' queue: retried,
+    /// never dropped, never on the caller's thread
+    fn close_working(&self, token: Option<String>, rel: &str, refused: bool) {
+        self.notices.send(Notice::SharedClosed { token, path: rel.to_string(), refused });
+    }
+
+    /// A write to a working copy, through the disk guard; one it refuses marks the copy cut short (#635)
+    fn working_write(&self, fh: FileHandle, offset: u64, data: &[u8]) -> Result<(), Errno> {
+        let Some(Handle::Working(working)) = self.handle(fh) else { return Err(Errno::EBADF) };
+        let written = self.write_within_room(&working.file, offset, data);
+        if written == Err(Errno::ENOSPC) {
+            working.refused.store(true, Ordering::SeqCst);
         }
+        written
     }
 
     /// Whether a shared item is one the owner may change, from its folder's listing (#635)
@@ -1208,7 +1226,7 @@ impl State {
                 let meta = file.metadata().ok()?;
                 Some(self.cached_attr(ino, self.path_of(INodeNo(ino)).as_deref(), &meta))
             }
-            Handle::Working(file) => file.metadata().ok().map(|meta| self.working_attr(ino, &meta)),
+            Handle::Working(working) => working.file.metadata().ok().map(|meta| self.working_attr(ino, &meta)),
             _ => None,
         }
     }
@@ -2218,14 +2236,20 @@ impl Filesystem for DriveFs {
         match fh.map(|fh| (fh, s.handle(fh))) {
             Some((_, Some(Handle::File(file)))) => return s.reply_after_change(ino, Some(&file), &change, reply),
             // An edit's working copy (#635): its size, nothing else of it, is the app's to change
-            Some((_, Some(Handle::Working(file)))) => {
+            Some((_, Some(Handle::Working(working)))) => {
                 if mode.is_some() {
                     return reply.error(Errno::EROFS);
                 }
-                let changed = size.map_or(Ok(()), |size| s.set_working_len(&file, size)).and_then(|()| file.metadata());
+                let file = &working.file;
+                let changed = size.map_or(Ok(()), |size| s.set_working_len(file, size)).and_then(|()| file.metadata());
                 return match changed {
                     Ok(meta) => reply.attr(&TTL, &s.working_attr(ino.0, &meta)),
-                    Err(err) => reply.error(err.into()),
+                    Err(err) => {
+                        if err.raw_os_error() == Some(libc::ENOSPC) {
+                            working.refused.store(true, Ordering::SeqCst);
+                        }
+                        reply.error(err.into())
+                    }
                 };
             }
             Some((fh, Some(Handle::Deferred(deferred)))) => {
@@ -2242,18 +2266,24 @@ impl Filesystem for DriveFs {
         if s.is_shared_path(&rel) {
             // A size (truncate) of a file the owner may change goes through a working copy; times have nothing to keep,
             // and are answered as they are (#635)
-            if !s.shared_editing() || mode.is_some() || !s.shared_writable(&rel) {
+            if !s.shared_editing() || mode.is_some() {
                 return reply.error(Errno::EROFS);
             }
-            let Some(size) = size else {
-                return match s.resolve(&rel) {
-                    Some(node) => reply.attr(&TTL, &s.attr(ino.0, &node)),
-                    None => reply.error(Errno::ENOENT),
+            // Its listing may wait on Proton: never on the kernel's threads (#629)
+            return s.on_worker("shared setattr", move |s| {
+                if !s.shared_writable(&rel) {
+                    return reply.error(Errno::EROFS);
+                }
+                let Some(size) = size else {
+                    return match s.resolve(&rel) {
+                        Some(node) => reply.attr(&TTL, &s.attr(ino.0, &node)),
+                        None => reply.error(Errno::ENOENT),
+                    };
                 };
-            };
-            return s.on_worker("shared truncate", move |s| match s.shared_truncate(ino.0, &rel, size) {
-                Ok(attr) => reply.attr(&TTL, &attr),
-                Err(errno) => reply.error(errno),
+                match s.shared_truncate(ino.0, &rel, size) {
+                    Ok(attr) => reply.attr(&TTL, &attr),
+                    Err(errno) => reply.error(errno),
+                }
             });
         }
         if s.is_trash_path(&rel) {
@@ -2694,9 +2724,8 @@ impl Filesystem for DriveFs {
     ) {
         let s = &self.state;
         match s.handle(fh) {
-            Some(Handle::File(file)) | Some(Handle::Cached(file)) | Some(Handle::Working(file)) => {
-                reply_read(&file, offset, size, reply)
-            }
+            Some(Handle::File(file)) | Some(Handle::Cached(file)) => reply_read(&file, offset, size, reply),
+            Some(Handle::Working(working)) => reply_read(&working.file, offset, size, reply),
             Some(Handle::VolumeInfo) => reply.data(slice_of(VOLUME_INFO_CONTENT, offset, size)),
             Some(Handle::Placeholder(content)) => reply.data(slice_of(&content, offset, size)),
             Some(Handle::TrashInfo(id)) => reply.data(&s.trash.read_info(id, offset, size)),
@@ -2723,7 +2752,7 @@ impl Filesystem for DriveFs {
         match s.handle(fh) {
             Some(Handle::File(file)) => reply_write(s.write_at(ino.0, &file, offset, data), data.len(), reply),
             // A working copy grows on this computer's disk too: the guard keeps its room (#635)
-            Some(Handle::Working(file)) => reply_write(s.write_within_room(&file, offset, data), data.len(), reply),
+            Some(Handle::Working(_)) => reply_write(s.working_write(fh, offset, data), data.len(), reply),
             Some(Handle::TrashInfo(id)) => reply_write(s.trash.write_info(id, offset, data), data.len(), reply),
             Some(Handle::Deferred(deferred)) => {
                 let (tid, data) = (req.pid(), data.to_vec());
@@ -2742,7 +2771,11 @@ impl Filesystem for DriveFs {
 
     fn fsync(&self, _req: &Request, _ino: INodeNo, fh: FileHandle, datasync: bool, reply: ReplyEmpty) {
         match self.state.handle(fh) {
-            Some(Handle::File(file)) | Some(Handle::Working(file)) => match if datasync { file.sync_data() } else { file.sync_all() } {
+            Some(Handle::Working(working)) => match if datasync { working.file.sync_data() } else { working.file.sync_all() } {
+                Ok(()) => reply.ok(),
+                Err(err) => reply.error(err.into()),
+            },
+            Some(Handle::File(file)) => match if datasync { file.sync_data() } else { file.sync_all() } {
                 Ok(()) => reply.ok(),
                 Err(err) => reply.error(err.into()),
             },
@@ -3766,11 +3799,15 @@ mod tests {
 
     /// A drive whose daemon makes working copies for edits of shared items (#635), and remembers what was asked of it
     fn editing_drive(name: &str) -> (Gated, Arc<Mutex<Vec<String>>>) {
+        editing_drive_with_room(name, None)
+    }
+
+    fn editing_drive_with_room(name: &str, room: Option<LocalRoom>) -> (Gated, Arc<Mutex<Vec<String>>>) {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let log = asked.clone();
         let work = std::env::temp_dir().join(format!("protondrive-vfs-fs-{name}-{}", std::process::id())).join("shared-work");
         let made = work.join("abc");
-        let g = scripted(name, None, move |line, body| {
+        let g = scripted(name, room, move |line, body| {
             let entries = if line.starts_with("GET /vfs/children?path= ") {
                 r#"[{"name":"Shared with me","type":"folder","size":0,"mtimeMs":5,"shared":true}]"#
             } else if line.starts_with("GET /vfs/children?path=Shared%20with%20me ") {
@@ -3781,7 +3818,7 @@ mod tests {
             } else {
                 lock(&log).push(format!("{} {body}", line.split(' ').nth(1).unwrap_or("")));
                 if line.starts_with("POST /vfs/shared/write") || line.starts_with("POST /vfs/shared/create") {
-                    return (200, format!(r#"{{"ok":true,"path":{:?}}}"#, made.to_string_lossy()));
+                    return (200, format!(r#"{{"ok":true,"path":{:?},"token":"tok-1"}}"#, made.to_string_lossy()));
                 }
                 return (200, r#"{"ok":true}"#.into());
             };
@@ -3792,14 +3829,16 @@ mod tests {
         (g, asked)
     }
 
-    fn heard(asked: &Mutex<Vec<String>>, route: &str) -> bool {
+    /// The close of a working copy, as the notices' queue sent it
+    fn shared_closes(g: &Gated) -> Vec<Notice> {
         for _ in 0..200 {
-            if lock(asked).iter().any(|l| l.starts_with(route)) {
-                return true;
+            let sent: Vec<Notice> = lock(&g.notices).iter().filter(|n| matches!(n, Notice::SharedClosed { .. })).cloned().collect();
+            if !sent.is_empty() {
+                return sent;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        false
+        Vec::new()
     }
 
     #[test]
@@ -3812,18 +3851,41 @@ mod tests {
         let rel = Path::new("Shared with me/w.txt");
         let ino = s.ino_of(rel);
         let fh = s.shared_open(ino, 0, rel, libc::O_WRONLY | libc::O_TRUNC).unwrap();
-        let Some(Handle::Working(file)) = s.handle(fh) else { panic!("not a working copy's handle") };
-        file.set_len(0).unwrap();
-        (&*file).write_all(b"new").unwrap();
+        let Some(Handle::Working(working)) = s.handle(fh) else { panic!("not a working copy's handle") };
+        working.file.set_len(0).unwrap();
+        (&working.file).write_all(b"new").unwrap();
         assert_eq!(std::fs::read(g.root.join("shared-work/abc")).unwrap(), b"new");
         let attr = s.open_attr(ino, fh).unwrap();
         assert_eq!((attr.size, attr.perm), (3, 0o644));
         release(s, fh);
-        assert!(heard(&asked, "/vfs/shared/closed"), "{:?}", lock(&asked));
+        let closes = shared_closes(&g);
+        assert_eq!(
+            closes,
+            [Notice::SharedClosed { token: Some("tok-1".into()), path: "Shared with me/w.txt".into(), refused: false }]
+        );
         let asked = lock(&asked).clone();
         assert!(asked[0].starts_with("/vfs/shared/write") && asked[0].contains(r#""truncate":true"#), "{asked:?}");
-        assert!(asked[1].contains("Shared with me/w.txt"), "{asked:?}");
         assert!(backing_is_empty(&g));
+    }
+
+    #[test]
+    fn a_working_copy_cut_short_by_the_disk_says_so_when_closed_by_its_token() {
+        let (room, _) = room_of(0);
+        let (g, asked) = editing_drive_with_room("shared-edit-full", Some(room));
+        let s = &g.drive.state;
+        s.shared_work.set(g.root.join("shared-work")).unwrap();
+        s.listing(Path::new(""));
+        s.listing(Path::new("Shared with me"));
+        let rel = Path::new("Shared with me/w.txt");
+        let fh = s.shared_open(s.ino_of(rel), 0, rel, libc::O_WRONLY | libc::O_TRUNC).unwrap();
+        assert_eq!(s.working_write(fh, 0, &[b'x'; 4096]), Err(Errno::ENOSPC));
+        release(s, fh);
+        let closes = shared_closes(&g);
+        assert_eq!(
+            closes,
+            [Notice::SharedClosed { token: Some("tok-1".into()), path: "Shared with me/w.txt".into(), refused: true }]
+        );
+        assert!(lock(&asked).iter().all(|l| !l.starts_with("/vfs/shared/closed")), "sent by the queue, not by hand");
     }
 
     #[test]

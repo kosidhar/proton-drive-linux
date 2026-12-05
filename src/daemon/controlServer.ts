@@ -290,7 +290,7 @@ async function driveRoute(req: Request, route: string, opts: ControlServerOption
                     if (opts.sharedEdits && (from || to)) {
                         // Between My files and the folder: EXDEV, so apps copy instead (#635)
                         if (!from || !to) throw new DriveOpError('EXDEV', 'Not on the same drive as an item shared with you');
-                        await opts.sharedEdits.rename(from.rel, to.rel);
+                        await opts.sharedEdits.rename(from.rel, to.rel, { noReplace: body.noReplace === true });
                         break;
                     }
                 }
@@ -323,13 +323,18 @@ async function driveRoute(req: Request, route: string, opts: ControlServerOption
             case '/vfs/shared/create':
             case '/vfs/shared/closed':
             case '/vfs/shared/mkdir': {
+                // A close names its open's token, whatever became of the path since (#635)
+                if (route === '/vfs/shared/closed' && typeof body.token === 'string') {
+                    opts.sharedEdits?.closed(body.token, { refused: body.refused === true });
+                    break;
+                }
                 if (typeof body.path !== 'string') return driveError(new Error('Missing path'));
                 const shared = sharedPath(body.path, opts);
                 const edits = opts.sharedEdits;
                 if (!shared || !edits) throw new DriveOpError('EROFS', "Not an item shared with you that can be changed");
                 if (route === '/vfs/shared/write') return Response.json({ ok: true, ...(await edits.write(shared.rel, { truncate: body.truncate === true })) });
                 if (route === '/vfs/shared/create') return Response.json({ ok: true, ...(await edits.create(shared.rel)) });
-                if (route === '/vfs/shared/closed') edits.closed(shared.rel);
+                if (route === '/vfs/shared/closed') edits.closed(shared.rel, { refused: body.refused === true });
                 else await edits.mkdir(shared.rel);
                 break;
             }

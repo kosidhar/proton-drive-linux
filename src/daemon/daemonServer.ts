@@ -25,7 +25,7 @@ import { backingDirFor, virtualDriveWanted } from '../sync/driveMode';
 import { drivePathOrNull, ProtonDriveSyncEngine } from '../sync/syncEngine';
 import { SyncStateDatabase } from '../sync/syncStateDb';
 import { APP_PACKAGE_VERSION } from '../version';
-import { NodeWithSameNameExistsValidationError, ValidationError, type Logger, type NodeEntity } from '@protontech/drive-sdk';
+import { NodeWithSameNameExistsValidationError, type Logger, type NodeEntity } from '@protontech/drive-sdk';
 import { defaultControlSocketPath, startControlServer } from './controlServer';
 import { controlServerOptions } from './controlWiring';
 import { resolveDownloadsDir } from './downloadsDir';
@@ -34,7 +34,7 @@ import { pauseRoute } from './pauseRoute';
 import { withAvailability } from './remoteListing';
 import { isTrustedLocalRequest } from './requestGuard';
 import { createSharedDrive, refreshingShared, sharedCacheDir, sharedRootName, sharedWorkDir, sweepAndTell, withDrivePaths } from './sharedDrive';
-import { createSharedEdits, withPendingEdits } from './sharedEdits';
+import { createSharedEdits, currentNode, withPendingEdits } from './sharedEdits';
 import { createSharedWithMeService, redactingLogger } from './sharedWithMe';
 import { createShareService, ShareError } from './shareService';
 import { refuseOnTcp } from './tcpRefusals';
@@ -251,15 +251,8 @@ export async function startSyncDaemon(options: {
             if (!nodeUid) throw new Error('Proton Drive named no item for the upload');
             return { nodeUid };
         },
-        getNode: async (uid) => {
-            try {
-                const node = await runtime.sdk.getNode(uid);
-                return node.trashTime ? null : { parentUid: node.parentUid, activeRevision: node.activeRevision?.uid };
-            } catch (e) {
-                if (e instanceof ValidationError) return null; // gone, or no longer shared with this account
-                throw e;
-            }
-        },
+        // The active version asked of Proton, not the SDK's own copy, which nothing refreshes for a sharer's drive
+        getNode: (uid) => currentNode(runtime.sdk, uid),
         renameNode: (uid, name) => named(async () => void (await runtime.sdk.renameNode(uid, name))),
         moveNode: (uid, parentUid) =>
             named(async () => {
@@ -422,9 +415,11 @@ export async function startSyncDaemon(options: {
             .then(async () => {
                 // Signed in, maybe to another account than the engine knew: what it knew of the last one (its root, that
                 // it was checked) goes before anything runs under this session, and start() checks it afresh (#35)
+                // Unsent edits of the account before go to Downloads first, before anything else can upload them
+                // under this session (#635)
+                await rescueEdits();
                 await engine.stop();
                 // What was shared with the account before goes too, listings and files (#630)
-                await rescueEdits();
                 await sharedDrive.clearCache().catch((e: unknown) => runtime.logger.warn(`Shared with me: emptying the cache failed: ${String(e)}`));
                 await runtime.eventsManager.startSubscriptions();
                 stateDb.logActivity({
