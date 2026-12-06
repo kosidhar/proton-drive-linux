@@ -15,6 +15,7 @@ pre-release.
 
 ### Fixed
 
+- A new file coming down from Proton Drive no longer replaces a file you saved at the same path while it downloaded: yours stays, and the next pass keeps both (#575).
 - The Arch package keeps the compiled CLI intact: `makepkg` stripped the script out of Bun's standalone binary, leaving only the Bun runtime, so the app showed "Can't reach the Proton Drive background service" and the daemon could not start (#627).
 
 ## [0.1.4] - 2026-12-02
