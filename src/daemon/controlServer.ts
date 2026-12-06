@@ -308,7 +308,8 @@ async function driveRoute(req: Request, route: string, opts: ControlServerOption
                 {
                     const shared = sharedPath(body.path, opts);
                     if (shared && opts.sharedEdits) {
-                        await opts.sharedEdits.remove(shared.rel);
+                        // To the sharer's trash, for an item the owner may change (#654)
+                        await opts.sharedEdits.remove(shared.rel, { onlyIfEmpty: body.onlyIfEmpty === true, trash: body.trash === true });
                         break;
                     }
                 }

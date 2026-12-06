@@ -112,6 +112,8 @@ export interface SharedEditsDeps {
     renameNode(uid: string, name: string): Promise<void>;
     moveNode(uid: string, parentUid: string): Promise<void>;
     createFolder(parentUid: string, name: string): Promise<{ nodeUid: string }>;
+    // Moves a node to its owner's trash in Proton, from which they can restore it (#654)
+    trashNode(uid: string): Promise<void>;
     downloadsDir(): Promise<string>;
     notify(title: string, body: string): void;
     // An edit was uploaded (the drive's listings and file managers catch up)
@@ -120,6 +122,8 @@ export interface SharedEditsDeps {
     quietMs?: number;
     // The waits between tries of an upload that failed for now; the last repeats
     retryMs?: number[];
+    // How long deletes are gathered into one notice
+    noticeMs?: number;
     lasting?: (e: unknown) => boolean;
 }
 
@@ -154,8 +158,10 @@ export interface SharedEdits {
     rescueAll(): Promise<void>;
     // A rename or move in the folder (both paths in it): a save by rename, an alias, or Proton's rename or move
     rename(from: string, to: string, opts?: { noReplace?: boolean }): Promise<void>;
-    // Removes what exists only on this computer; anything Proton has is EROFS
-    remove(rel: string): Promise<void>;
+    // Removes what exists only on this computer, and moves to the sharer's trash an item the owner may change (#654):
+    // unlink a file, rmdir (onlyIfEmpty) an empty folder, Move to Trash (trash) either, whole. EROFS at the top and for
+    // what the owner may only view, EBUSY while an edit of it waits to upload. Never queued: offline it fails
+    remove(rel: string, opts?: { onlyIfEmpty?: boolean; trash?: boolean }): Promise<void>;
     // A new folder in a folder the owner may change
     mkdir(rel: string): Promise<void>;
     // The item an alias shows (a local-only name an app gave it), for an open that reads it; null for no alias
@@ -234,6 +240,9 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
     // on this computer only, by its alias. Proton's item keeps its name, hidden here until a file is made there
     const aliases = new Map<string, { rel: string; nodeUid: string; baseRevision?: string }>();
     const aliased = (rel: string) => !edits.has(rel) && [...aliases.values()].some((a) => a.rel === rel);
+    // What went to the sharers' trash lately, by name and share, for one notice (#654)
+    let trashedLately: Array<{ name: string; share: string }> = [];
+    let trashNotice: ReturnType<typeof setTimeout> | null = null;
 
     for (const edit of load()) {
         if (edit.orphaned) orphans.set(edit.id, edit);
@@ -642,13 +651,65 @@ export function createSharedEdits(deps: SharedEditsDeps): SharedEdits {
         deps.drive.invalidate();
     }
 
+    function noteTrashed(rel: string): void {
+        trashedLately.push({ name: path.posix.basename(rel), share: shareOf(rel) });
+        trashNotice ??= setTimeout(() => {
+            const told = trashedLately;
+            trashedLately = [];
+            trashNotice = null;
+            const who = new Set(told.map((t) => t.share)).size > 1 ? 'the people' : 'the person';
+            deps.notify(
+                "Moved to the sharer's trash",
+                told.length === 1
+                    ? `${told[0]!.name} is in the Proton Drive trash of ${who} who shared it with you. They can restore it from there.`
+                    : `${told.length} items are in the Proton Drive trash of ${who} who shared them with you. They can restore them from there.`,
+            );
+        }, deps.noticeMs ?? 2000);
+    }
+
+    // An item Proton has, to its owner's trash: never deleted for good, never from the top, and never with an edit in it
+    // still to upload. Online only: nothing is kept to delete later (#654)
+    async function trashItem(rel: string, opts: { onlyIfEmpty?: boolean; trash?: boolean }): Promise<void> {
+        if (!rel.includes('/')) throw new DriveOpError('EROFS', "The top of Shared with me is the sharers' items");
+        const item = await lookup(rel);
+        if (!item) throw new DriveOpError('ENOENT', 'Not in Shared with me');
+        if (!item.entry.writable) throw new DriveOpError('EROFS', 'Shared with you to view only');
+        const folder = item.entry.type === 'folder';
+        if (folder && !opts.onlyIfEmpty && !opts.trash) throw new DriveOpError('EISDIR', 'Is a folder');
+        if (!folder && opts.onlyIfEmpty) throw new DriveOpError('ENOTDIR', 'Not a folder');
+        const under = (r: string) => r.startsWith(`${rel}/`);
+        if (opts.onlyIfEmpty) {
+            const here = [...edits.keys(), ...aliases.keys()].some(under);
+            if (here || (await deps.drive.children(rel, { fresh: true })).length > 0) throw new DriveOpError('ENOTEMPTY', 'Not empty');
+        }
+        if ([...edits.values()].some((e) => under(e.rel) && e.kind !== 'local')) {
+            throw new DriveOpError('EBUSY', 'Something in it is waiting to upload');
+        }
+        try {
+            await deps.trashNode(item.node.uid);
+        } catch (e) {
+            if (e instanceof ValidationError) throw new DriveOpError('EACCES', `Proton Drive refused: ${e.message}`);
+            throw e;
+        }
+        // An app's lock files in a folder that went go with it
+        for (const edit of [...edits.values()].filter((e) => under(e.rel))) {
+            forget(edit);
+            await rm(fileOf(edit), { force: true });
+        }
+        for (const alias of [...aliases.keys()].filter(under)) aliases.delete(alias);
+        deps.drive.invalidate();
+        deps.logger.info(`Shared with me: moved a ${folder ? 'folder' : 'file'} to its owner's trash`);
+        noteTrashed(rel);
+    }
+
     return {
         rename,
 
-        async remove(rel) {
+        async remove(rel, opts = {}) {
             if (aliases.delete(rel)) return;
             const edit = edits.get(rel);
-            if (!edit || edit.kind === 'edit' || edit === inFlight) throw new DriveOpError('EROFS', "Shared with you: it can't be deleted from here");
+            if (!edit) return trashItem(rel, opts);
+            if (edit.kind === 'edit' || edit === inFlight) throw new DriveOpError('EBUSY', 'It is waiting to upload');
             forget(edit);
             await rm(fileOf(edit), { force: true });
         },
