@@ -196,6 +196,16 @@ class AppIdTest(unittest.TestCase):
             tray.notify("t", "b")
         self.assertIn("--icon=io.github.kosidhar.ProtonDrive", spawn.call_args.args[0])
 
+    # #601: "--" before the title and body, so an error that starts with "-" is text, and the body's markup escaped (the
+    # title is plain text, which the desktop escapes itself, #606)
+    def test_notify_send_gets_dashdash_and_only_the_body_is_markup_escaped(self):
+        with mock.patch.object(tray, "spawn_detached") as spawn:
+            tray.notify("Tom & Jerry <b>", "-h & <i>x</i>")
+        argv = spawn.call_args.args[0]
+        self.assertEqual(argv[0], "notify-send")
+        self.assertEqual(argv[-3:], ["--", "Tom & Jerry <b>", "-h &amp; &lt;i&gt;x&lt;/i&gt;"])
+        self.assertEqual(argv.index("--"), len(argv) - 3)
+
     def test_the_indicator_is_named_for_the_app(self):
         tray.AppIndicator.Indicator.new.reset_mock()
         with mock.patch.object(tray.ProtonDriveTrayIndicator, "poll_status"):
