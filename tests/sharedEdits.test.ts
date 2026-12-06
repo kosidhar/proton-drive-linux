@@ -538,3 +538,23 @@ test('an expired session waits to be signed in again; no access is for good (#63
     expect(uploadFailureLasts(status(403))).toBe(true);
     expect(uploadFailureLasts(status(404))).toBe(true);
 });
+
+describe('the disk reserve for edits of shared items (#656)', () => {
+    test("an upload waits while the disk has no room for its snapshot, and the edit stays", async () => {
+        const room = { free: Number.MAX_SAFE_INTEGER };
+        const e = editing({ freeBytes: async () => room.free, retryMs: [10_000] });
+        await save(e, Q1, 'kept');
+        room.free = LOCAL_RESERVE_BYTES; // full by the time it uploads
+        await until(() => e.edits.all()[0]?.attempts === 1);
+        expect(e.uploads).toEqual([]);
+        expect(e.edits.pending()).toHaveLength(1);
+    });
+
+    test('a working copy made from a download keeps the reserve too', async () => {
+        let asked = 0;
+        // Room before the download, none after it
+        const e = editing({ freeBytes: async () => (++asked === 1 ? Number.MAX_SAFE_INTEGER : LOCAL_RESERVE_BYTES) });
+        await expect(e.edits.write(Q1, { truncate: false })).rejects.toMatchObject({ code: 'ENOSPC' });
+        expect(e.edits.pending()).toEqual([]);
+    });
+});
