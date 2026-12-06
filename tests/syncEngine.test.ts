@@ -19099,6 +19099,72 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
         });
     });
 
+    // #591: a listing can show an item where it no longer is (moved on the web since): the pass neither trashes it for a
+    // delete here nor moves its local copy back from it
+    describe('an item moved on the web since its folder was listed (#591)', () => {
+        const synced = async () => {
+            const d = makeMockDrive();
+            const engine = new ProtonDriveSyncEngine(d.sdk, d.eventsManager, { isLoggedIn: () => true }, stateDb, d.logger, {
+                settle: { quietMs: 0 },
+            });
+            engine.availability.setPin(d.root.uid, 'pinned', false);
+            d.add('A');
+            d.add('B');
+            d.add('A/x.txt', 'x');
+            await engine.reconcileNow();
+            const local = (rel: string) => path.join(engine.localRoot(), rel);
+            const here = (rel: string) => stat(local(rel)).then(() => true, () => false);
+            const uid = 'vol~A/x.txt';
+            const moveOnWeb = () => d.nodes.set(uid, { ...d.nodes.get(uid)!, parentUid: 'vol~B' } as any);
+            // A's listing still shows it there, as it was before the move
+            const staleListingOfA = () => {
+                const before = { ...d.nodes.get(uid)!, parentUid: 'vol~A' };
+                const list = d.sdk.iterateFolderChildren;
+                d.sdk.iterateFolderChildren = async function* (parent: any) {
+                    const parentUid = typeof parent === 'string' ? parent : parent.uid;
+                    for await (const node of list(parent)) yield node;
+                    if (parentUid === 'vol~A' && d.nodes.get(uid)?.parentUid !== 'vol~A') yield before as any;
+                };
+            };
+            return { d, engine, local, here, moveOnWeb, staleListingOfA };
+        };
+
+        test('deleted here, it is not trashed from the listing', async () => {
+            const t = await synced();
+            await rm(t.local('A/x.txt'));
+            t.staleListingOfA();
+            t.moveOnWeb();
+            await t.engine.reconcileNow();
+            expect(t.d.calls.trashed.flat()).toEqual([]);
+        });
+
+        test("deleted here, it is not trashed while Proton Drive can't say where it is", async () => {
+            const u = await synced();
+            await rm(u.local('A/x.txt'));
+            const getNode = u.d.sdk.getNode.bind(u.d.sdk);
+            (u.d.sdk as any).getNode = async (uid: string) => {
+                if (uid === 'vol~A/x.txt') throw new ConnectionError('Network unreachable');
+                return getNode(uid);
+            };
+            await u.engine.reconcileNow();
+            expect(u.d.calls.trashed.flat()).toEqual([]);
+        });
+
+        test('its local copy, already moved to where it is now, is not moved back', async () => {
+            const t = await synced();
+            t.moveOnWeb();
+            await t.engine.reconcileNow();
+            expect([await t.here('A/x.txt'), await t.here('B/x.txt')]).toEqual([false, true]);
+            const follows = () => stateDb.listActivity(500).filter((a) => a.details?.startsWith('Moved locally to follow')).length;
+            const before = follows();
+            t.staleListingOfA();
+            await t.engine.reconcileNow();
+            expect([await t.here('A/x.txt'), await t.here('B/x.txt')]).toEqual([false, true]);
+            expect(stateDb.getItemByPath('B/x.txt')?.nodeUid).toBe('vol~A/x.txt');
+            expect(follows()).toBe(before); // never moved back to A, and on again to B
+        });
+    });
+
     // #574: a new folder from Proton Drive is made here only while it is still there: the listing it came from may
     // predate its trash
     describe('a folder trashed in Proton Drive after the listing is never made here (#574)', () => {

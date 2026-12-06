@@ -15,6 +15,7 @@ pre-release.
 
 ### Fixed
 
+- A sync pass checks where an item is now before acting on its folder's listing: a file deleted here that was moved on the web meanwhile is no longer trashed from where it was, and a copy already moved to follow a web move is no longer moved back (#591).
 - A folder trashed on the web just as a sync pass listed its parent is no longer made again on this computer and recorded as synced (#574).
 - A new file coming down from Proton Drive no longer replaces a file you saved at the same path while it downloaded: yours stays, and the next pass keeps both (#575).
 - The Arch package keeps the compiled CLI intact: `makepkg` stripped the script out of Bun's standalone binary, leaving only the Bun runtime, so the app showed "Can't reach the Proton Drive background service" and the daemon could not start (#627).

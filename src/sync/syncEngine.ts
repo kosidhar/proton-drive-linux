@@ -2009,8 +2009,9 @@ export class ProtonDriveSyncEngine {
                     () => true,
                     () => false,
                 );
-                // Not after a hold, until a pass has looked at what is missing (#46): it may not be back yet
-                if (stillTracked && !backLocally && !this.heldBack(relPath)) {
+                // Not after a hold, until a pass has looked at what is missing (#46): it may not be back yet. Nor when it
+                // has moved on the web since the listing (#591): the next pass finds it where it is
+                if (stillTracked && !backLocally && !this.heldBack(relPath) && (await this.stillWhereListed(remoteNode)) === true) {
                     await this.trashForDeletedLocal(relPath, remoteNode);
                 }
                 return;
@@ -2024,12 +2025,16 @@ export class ProtonDriveSyncEngine {
             if (recorded && this.isResolving(recorded.localRelPath)) {
                 return; // Moved in Proton Drive while its conflict is being resolved: the next pass follows it (#104, #140)
             }
-            if (
-                recorded &&
-                (await this.existsLocally(recorded.localRelPath)) &&
-                (await this.followRemoteMove(remoteNode.uid, recorded.localRelPath, relPath))
-            ) {
-                return;
+            if (recorded && (await this.existsLocally(recorded.localRelPath))) {
+                // Moved again on the web since the listing (#591): its copy isn't moved to where it no longer is, nor
+                // downloaded there; the next pass finds it where it is. When Proton Drive can't say, the listing's word is
+                // taken, as before: a wrong follow is undone by the next pass
+                if ((await this.stillWhereListed(remoteNode)) === false) {
+                    return;
+                }
+                if (await this.followRemoteMove(remoteNode.uid, recorded.localRelPath, relPath)) {
+                    return;
+                }
             }
             if (hiding) {
                 return;
@@ -3042,6 +3047,19 @@ export class ProtonDriveSyncEngine {
                 return null;
             }
         }
+    }
+
+    // Whether a node from a listing is still where it showed it: in that folder, by that name, and not in the trash. A
+    // listing can be older than a move on the web (#591). Null when Proton Drive can't be asked: the caller decides
+    private async stillWhereListed(listed: NodeEntity): Promise<boolean | null> {
+        const now = await this.liveNode(listed.uid).then(
+            (node) => ({ node }),
+            () => null,
+        );
+        if (now === null) {
+            return null;
+        }
+        return now.node !== null && now.node.parentUid === listed.parentUid && getName(now.node) === getName(listed);
     }
 
     // A node as Proton Drive has it now; null when it is gone or in its trash. A network failure isn't an answer: it
