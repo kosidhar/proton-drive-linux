@@ -15,6 +15,7 @@ pre-release.
 
 ### Fixed
 
+- A folder trashed on the web just as a sync pass listed its parent is no longer made again on this computer and recorded as synced (#574).
 - A new file coming down from Proton Drive no longer replaces a file you saved at the same path while it downloaded: yours stays, and the next pass keeps both (#575).
 - The Arch package keeps the compiled CLI intact: `makepkg` stripped the script out of Bun's standalone binary, leaving only the Bun runtime, so the app showed "Can't reach the Proton Drive background service" and the daemon could not start (#627).
 
