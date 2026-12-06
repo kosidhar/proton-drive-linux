@@ -2041,6 +2041,11 @@ export class ProtonDriveSyncEngine {
                 if (!this.policy.isPinned(relPath) && !this.policy.hasPinnedBelow(relPath)) {
                     return;
                 }
+                // As for a file below: never one deleted or renamed through the drive since this work began, nor one in
+                // the Proton Drive trash now, as the listing it came from may predate that (#574)
+                if (this.driveTouched(relPath, since) || !(await this.liveNode(remoteNode.uid))) {
+                    return;
+                }
                 this.watcher.suppressPath(relPath);
                 await ensureNoSymlinkDir(this.localRoot(), relPath);
                 const st = await lstat(localFullPath);
