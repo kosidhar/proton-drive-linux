@@ -136,7 +136,10 @@ Files downloads more than 20 files in a minute, for example a code indexer or `r
   computer while you're offline; the page shows how many are waiting. If the sharer saved a newer version meanwhile,
   yours goes beside it as a conflict copy, never over theirs. A save that can't be uploaded (you lost access, or
   signed out first) is put in your Downloads folder, with a notification. App lock and backup files stay on this
-  computer. Nothing there can be deleted from your computer, or kept on this device, freed or hidden. Opened files are
+  computer. Deleting one of those items, or moving it to the Trash in Files, moves it to the sharer's Proton Drive
+  trash, never deletes it for good, and a notification says so; the sharer can restore it from there. That needs a
+  connection, and isn't possible for the items at the top of the folder, or while a save of it waits to upload. Nothing
+  there can be kept on this device, freed or hidden. Opened files are
   kept in `~/.local/share/proton-drive-ubuntu/shared-cache/`, never in your own files, until you sign out or don't
   open them for 30 days; Files and Dolphin mark which are downloaded, as they do yours. Docs and Sheets open in the
   browser, as yours do. On the page, an item's **⋯** menu has **Show in Files**, which opens the folder with the item

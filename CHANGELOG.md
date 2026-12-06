@@ -11,10 +11,13 @@ pre-release.
 - Settings has an **About & help** card: the app's, the background service's and the drive helper's versions, with a warning when they differ (a sign of two installs mixed), **Open logs folder**, **Copy diagnostics** for a bug report (no file names or email; the last error only if you tick it) and **Report a problem**. Clicking the version in the sidebar opens it (#96).
 - The virtual drive has a read-only **Shared with me** folder at its top, with what others share with you, listed live from Proton Drive. A file you open there is downloaded into a cache of its own, never into your files (#629). Settings can hide it (#638), the Shared with me page's **⋯** menu shows an item there in Files (#636), Files and Dolphin mark its downloaded files (#637), and Files shows it with the Public folder's icon (#651).
 - Items shared with you as Editor or Admin can be changed in the drive's **Shared with me** folder: saves upload as new versions, new files and folders are added, and renames and moves stay within the share. A save that would replace a newer version is kept beside it, and one that can't be uploaded goes to Downloads (#635).
+- Items shared with you as Editor or Admin can be deleted in the drive's **Shared with me** folder, with `rm`, `rmdir` or Files' **Move to Trash**: they go to the sharer's Proton Drive trash, never deleted for good, and a notification says the sharer can restore them (#654).
 
 ### Fixed
 
 - A sync pass checks where an item is now before acting on its folder's listing: a file deleted here that was moved on the web meanwhile is no longer trashed from where it was, and a copy already moved to follow a web move is no longer moved back (#591).
+- A folder trashed on the web just as a sync pass listed its parent is no longer made again on this computer and recorded as synced (#574).
+- A new file coming down from Proton Drive no longer replaces a file you saved at the same path while it downloaded: yours stays, and the next pass keeps both (#575).
 - The Arch package keeps the compiled CLI intact: `makepkg` stripped the script out of Bun's standalone binary, leaving only the Bun runtime, so the app showed "Can't reach the Proton Drive background service" and the daemon could not start (#627).
 
 ## [0.1.4] - 2026-12-02
