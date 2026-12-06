@@ -497,6 +497,19 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
             await engine.stop();
         });
 
+        test("events of a tree that isn't My files (a sharer's, followed for Shared with me) change nothing here (#655)", async () => {
+            const { engine, remoteNodes, archive, fire } = setup();
+            addDoc(remoteNodes, 'vol~plan', archive.uid, 'Plan');
+            await engine.start();
+            addDoc(remoteNodes, 'vol~plan', archive.uid, 'Plan v2');
+            await fire({ type: DriveEventType.NodeUpdated, nodeUid: 'vol~plan', parentNodeUid: archive.uid, isTrashed: false, isShared: false, treeEventScopeId: 'scope-sharer', eventId: 'evt-1' } as DriveEvent);
+            expect(engine.docNodes.listChildren(archive.uid).map((d) => d.name)).toEqual(['Plan']);
+            // My files' own events still count
+            await fire({ type: DriveEventType.NodeUpdated, nodeUid: 'vol~plan', parentNodeUid: archive.uid, isTrashed: false, isShared: false, treeEventScopeId: 'scope-main', eventId: 'evt-2' } as DriveEvent);
+            expect(engine.docNodes.listChildren(archive.uid).map((d) => d.name)).toEqual(['Plan v2']);
+            await engine.stop();
+        });
+
         test('a document moved by an event leaves its old folder even when only the new parent is listed', async () => {
             const { engine, remoteNodes, archive, rootNode, fire } = setup();
             addDoc(remoteNodes, 'vol~plan', archive.uid, 'Plan');

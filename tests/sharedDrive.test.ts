@@ -67,6 +67,16 @@ describe('the Shared with me folder: names and listings (#629)', () => {
         expect((await drive.item('Team/Plans/q1.txt', false))?.role).toBeNull();
     });
 
+    test("each share's tree is followed, so the SDK hears of the sharer's changes (#655)", async () => {
+        const proton = fakeProton();
+        proton.top.find((n) => n.uid === 'team').treeEventScopeId = 'vol-ann';
+        proton.top.find((n) => n.uid === 'a').treeEventScopeId = 'vol-bob';
+        const watched: string[] = [];
+        const { drive } = makeDrive({ watchScope: (scope) => void watched.push(scope) }, proton);
+        await drive.children('');
+        expect(watched.sort()).toEqual(['vol-ann', 'vol-bob']);
+    });
+
     test('a folder lists its children, files with size and time, every entry marked shared', async () => {
         const { drive } = makeDrive();
         const entries = await drive.children('Team/Plans');
@@ -223,6 +233,21 @@ describe('the Shared with me folder: opening files (#629)', () => {
         expect(drive.servedRevision('uid-q1')).toBe('rev-1');
         await drive.clearCache();
         expect(drive.servedRevision('uid-q1')).toBeUndefined();
+    });
+
+    test('an open downloads the version Proton has now, even when the listing is old (#655)', async () => {
+        const fetched: unknown[] = [];
+        const { drive, cacheDir } = withCache({
+            currentRevision: async () => ({ uid: 'rev-9', claimedSize: 12 }) as never,
+            fetchFile: async (_node, toPath, revision) => {
+                fetched.push(revision?.uid);
+                await writeFile(toPath, 'hello world\n', { flag: 'wx' });
+            },
+        });
+        const { path } = await drive.hydrate('Team/Plans/q1.txt');
+        expect(path).toBe(join(cacheDir, cacheFileName('uid-q1', 'rev-9')));
+        expect(fetched).toEqual(['rev-9']);
+        expect(drive.servedRevision('uid-q1')).toBe('rev-9');
     });
 
     test('two opens at once download once', async () => {

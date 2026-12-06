@@ -25,7 +25,7 @@ import { backingDirFor, virtualDriveWanted } from '../sync/driveMode';
 import { drivePathOrNull, ProtonDriveSyncEngine } from '../sync/syncEngine';
 import { SyncStateDatabase } from '../sync/syncStateDb';
 import { APP_PACKAGE_VERSION } from '../version';
-import { NodeWithSameNameExistsValidationError, type Logger, type NodeEntity } from '@protontech/drive-sdk';
+import { NodeWithSameNameExistsValidationError, RevisionState, type Logger, type NodeEntity, type Revision } from '@protontech/drive-sdk';
 import { defaultControlSocketPath, startControlServer } from './controlServer';
 import { controlServerOptions } from './controlWiring';
 import { resolveDownloadsDir } from './downloadsDir';
@@ -163,10 +163,12 @@ export async function startSyncDaemon(options: {
         const fs = await statfs(dir);
         return Number(fs.bavail) * Number(fs.bsize);
     };
-    const fetchSharedFile = async (node: NodeEntity, toPath: string) => {
-        const result = await downloadDriveNodeToLocal({ sdk: runtime.sdk, logger: redactingLogger(runtime.logger), remoteNode: node, localPath: toPath });
+    const fetchSharedFile = async (node: NodeEntity, toPath: string, revision?: Revision) => {
+        const result = await downloadDriveNodeToLocal({ sdk: runtime.sdk, logger: redactingLogger(runtime.logger), remoteNode: node, localPath: toPath, revision });
         if (result.status !== 'downloaded') throw new ShareError('This file can only be opened on drive.proton.me');
     };
+    // The shares' trees the daemon follows, so the SDK hears of sharers' changes (#655)
+    const sharedScopes = new Set<string>();
     const sharedDrive = createSharedDrive({
         sdk: runtime.sdk,
         now: Date.now,
@@ -176,6 +178,18 @@ export async function startSyncDaemon(options: {
         blockedApps: () => stateDb.getSettings().blockedApps,
         downloadStarted: (opener) => engine.countDownload(opener),
         logger: redactingLogger(runtime.logger),
+        // Asked of Proton at each open: the SDK's copy of a sharer's node may be old (#655)
+        currentRevision: async (uid) => {
+            let active: Revision | null = null;
+            for await (const revision of runtime.sdk.iterateRevisions(uid)) {
+                if (revision.state === RevisionState.Active) active = revision;
+            }
+            return active;
+        },
+        watchScope: (scope) => {
+            sharedScopes.add(scope);
+            void runtime.eventsManager.subscribeDriveScope(scope).catch((e: unknown) => runtime.logger.warn(`Shared with me: a share's changes can't be followed: ${String(e)}`));
+        },
     });
     // The names at the top of the backing store: one only here keeps its name against the folder too
     const localTopNames = () => {
@@ -208,6 +222,16 @@ export async function startSyncDaemon(options: {
         }
     };
     engine.onSharedWithMeUpdated = refreshShared;
+    // A sharer changed something: the folder lists again, at most once a second (#655)
+    let sharedChanged: ReturnType<typeof setTimeout> | null = null;
+    runtime.eventsManager.addEventListener((context, event) => {
+        if (context !== 'drive' || !sharedScopes.has(event.treeEventScopeId) || sharedChanged) return;
+        sharedChanged = setTimeout(() => {
+            sharedChanged = null;
+            refreshShared();
+        }, 1000);
+        sharedChanged.unref?.();
+    });
     // Files it removed go back to online-only in the file managers (#637)
     const sweepShared = () =>
         void sweepAndTell(
