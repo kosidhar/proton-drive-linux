@@ -907,20 +907,21 @@ def _lookup_file(path):
 
 
 def markup_escape(text: str) -> str:
-    """notify-send reads markup in a title and body: & < > in a file name would be taken as tags."""
+    """A notification body is markup: & < > in a file name would be taken as tags. The title is plain text (#606)."""
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def _notify(title: str, body: str) -> None:
     try:
-        # "--" ends notify-send's options, so a name that starts with "-" (a file named -h) is text
+        # "--" ends notify-send's options, so a name that starts with "-" (a file named -h) is text. Only the body
+        # may carry markup: the title is plain text, which the desktop escapes itself (#606)
         _spawn_detached(
             [
                 "notify-send",
                 "--app-name=Proton Drive",
                 "--icon=io.github.kosidhar.ProtonDrive",
                 "--",
-                markup_escape(title),
+                title,
                 markup_escape(body),
             ]
         )

@@ -31,7 +31,8 @@ export type DriveOpErrorCode =
     | 'EPERM'
     | 'EISDIR'
     | 'ENOTDIR'
-    | 'EROFS';
+    | 'EROFS'
+    | 'EBUSY';
 
 export class DriveOpError extends Error {
     constructor(

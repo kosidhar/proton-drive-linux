@@ -34,7 +34,10 @@ export function ensureSystemTrayIndicator(): void {
     }
 }
 
-/** notify-send reads Pango markup in a title and body: `&`, `<` and `>` in a file name would be taken as tags. */
+/**
+ * A notification's body is Pango markup: `&`, `<` and `>` in a file name would be taken as tags. Its title is plain text,
+ * which the desktop escapes itself, so never this (#606).
+ */
 export function escapeMarkup(text: string): string {
     return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
