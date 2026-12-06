@@ -2009,8 +2009,9 @@ export class ProtonDriveSyncEngine {
                     () => true,
                     () => false,
                 );
-                // Not after a hold, until a pass has looked at what is missing (#46): it may not be back yet
-                if (stillTracked && !backLocally && !this.heldBack(relPath)) {
+                // Not after a hold, until a pass has looked at what is missing (#46): it may not be back yet. Nor when it
+                // has moved on the web since the listing (#591): the next pass finds it where it is
+                if (stillTracked && !backLocally && !this.heldBack(relPath) && (await this.stillWhereListed(remoteNode)) === true) {
                     await this.trashForDeletedLocal(relPath, remoteNode);
                 }
                 return;
@@ -2024,12 +2025,16 @@ export class ProtonDriveSyncEngine {
             if (recorded && this.isResolving(recorded.localRelPath)) {
                 return; // Moved in Proton Drive while its conflict is being resolved: the next pass follows it (#104, #140)
             }
-            if (
-                recorded &&
-                (await this.existsLocally(recorded.localRelPath)) &&
-                (await this.followRemoteMove(remoteNode.uid, recorded.localRelPath, relPath))
-            ) {
-                return;
+            if (recorded && (await this.existsLocally(recorded.localRelPath))) {
+                // Moved again on the web since the listing (#591): its copy isn't moved to where it no longer is, nor
+                // downloaded there; the next pass finds it where it is. When Proton Drive can't say, the listing's word is
+                // taken, as before: a wrong follow is undone by the next pass
+                if ((await this.stillWhereListed(remoteNode)) === false) {
+                    return;
+                }
+                if (await this.followRemoteMove(remoteNode.uid, recorded.localRelPath, relPath)) {
+                    return;
+                }
             }
             if (hiding) {
                 return;
@@ -2039,6 +2044,11 @@ export class ProtonDriveSyncEngine {
             // be true below a hidden folder).
             if (remoteNode.type === NodeType.Folder) {
                 if (!this.policy.isPinned(relPath) && !this.policy.hasPinnedBelow(relPath)) {
+                    return;
+                }
+                // As for a file below: never one deleted or renamed through the drive since this work began, nor one in
+                // the Proton Drive trash now, as the listing it came from may predate that (#574)
+                if (this.driveTouched(relPath, since) || !(await this.liveNode(remoteNode.uid))) {
                     return;
                 }
                 this.watcher.suppressPath(relPath);
@@ -2085,7 +2095,8 @@ export class ProtonDriveSyncEngine {
                 // And again once its bytes are in, before it is put in place: deleted while it downloaded, it stays gone
                 const stillWanted = async () =>
                     !this.driveTouched(relPath, since) && (await this.liveNode(live.uid).catch(() => live)) !== null;
-                await this.downloadRemoteToLocal(relPath, live, localFullPath, since, stillWanted);
+                // Placed only where nothing is: a file saved at its path meanwhile stays, and the next pass keeps both
+                await this.downloadRemoteToLocal(relPath, live, localFullPath, since, stillWanted, { noReplace: true });
             }
             return;
         }
@@ -2803,6 +2814,8 @@ export class ProtonDriveSyncEngine {
         localFullPath: string,
         since: number,
         beforePlacing?: () => Promise<boolean>,
+        // A new file: placed only where nothing is (#575)
+        opts: { noReplace?: boolean } = {},
     ): Promise<boolean> {
         const root = this.localRoot();
         const symlinkRel = findSymlinkInPath(root, relPath);
@@ -2839,6 +2852,7 @@ export class ProtonDriveSyncEngine {
                     }
                 },
                 beforePlacing,
+                noReplace: opts.noReplace,
             });
             if (result.status === 'skipped-changed') {
                 return false;
@@ -3033,6 +3047,19 @@ export class ProtonDriveSyncEngine {
                 return null;
             }
         }
+    }
+
+    // Whether a node from a listing is still where it showed it: in that folder, by that name, and not in the trash. A
+    // listing can be older than a move on the web (#591). Null when Proton Drive can't be asked: the caller decides
+    private async stillWhereListed(listed: NodeEntity): Promise<boolean | null> {
+        const now = await this.liveNode(listed.uid).then(
+            (node) => ({ node }),
+            () => null,
+        );
+        if (now === null) {
+            return null;
+        }
+        return now.node !== null && now.node.parentUid === listed.parentUid && getName(now.node) === getName(listed);
     }
 
     // A node as Proton Drive has it now; null when it is gone or in its trash. A network failure isn't an answer: it

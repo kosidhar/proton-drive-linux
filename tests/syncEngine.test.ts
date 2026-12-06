@@ -19098,4 +19098,128 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
             expect(logged.filter(([action]) => action === 'delete-local')).toEqual([]);
         });
     });
+
+    // #591: a listing can show an item where it no longer is (moved on the web since): the pass neither trashes it for a
+    // delete here nor moves its local copy back from it
+    describe('an item moved on the web since its folder was listed (#591)', () => {
+        const synced = async () => {
+            const d = makeMockDrive();
+            const engine = new ProtonDriveSyncEngine(d.sdk, d.eventsManager, { isLoggedIn: () => true }, stateDb, d.logger, {
+                settle: { quietMs: 0 },
+            });
+            engine.availability.setPin(d.root.uid, 'pinned', false);
+            d.add('A');
+            d.add('B');
+            d.add('A/x.txt', 'x');
+            await engine.reconcileNow();
+            const local = (rel: string) => path.join(engine.localRoot(), rel);
+            const here = (rel: string) => stat(local(rel)).then(() => true, () => false);
+            const uid = 'vol~A/x.txt';
+            const moveOnWeb = () => d.nodes.set(uid, { ...d.nodes.get(uid)!, parentUid: 'vol~B' } as any);
+            // A's listing still shows it there, as it was before the move
+            const staleListingOfA = () => {
+                const before = { ...d.nodes.get(uid)!, parentUid: 'vol~A' };
+                const list = d.sdk.iterateFolderChildren;
+                d.sdk.iterateFolderChildren = async function* (parent: any) {
+                    const parentUid = typeof parent === 'string' ? parent : parent.uid;
+                    for await (const node of list(parent)) yield node;
+                    if (parentUid === 'vol~A' && d.nodes.get(uid)?.parentUid !== 'vol~A') yield before as any;
+                };
+            };
+            return { d, engine, local, here, moveOnWeb, staleListingOfA };
+        };
+
+        test('deleted here, it is not trashed from the listing', async () => {
+            const t = await synced();
+            await rm(t.local('A/x.txt'));
+            t.staleListingOfA();
+            t.moveOnWeb();
+            await t.engine.reconcileNow();
+            expect(t.d.calls.trashed.flat()).toEqual([]);
+        });
+
+        test("deleted here, it is not trashed while Proton Drive can't say where it is", async () => {
+            const u = await synced();
+            await rm(u.local('A/x.txt'));
+            const getNode = u.d.sdk.getNode.bind(u.d.sdk);
+            (u.d.sdk as any).getNode = async (uid: string) => {
+                if (uid === 'vol~A/x.txt') throw new ConnectionError('Network unreachable');
+                return getNode(uid);
+            };
+            await u.engine.reconcileNow();
+            expect(u.d.calls.trashed.flat()).toEqual([]);
+        });
+
+        test('its local copy, already moved to where it is now, is not moved back', async () => {
+            const t = await synced();
+            t.moveOnWeb();
+            await t.engine.reconcileNow();
+            expect([await t.here('A/x.txt'), await t.here('B/x.txt')]).toEqual([false, true]);
+            const follows = () => stateDb.listActivity(500).filter((a) => a.details?.startsWith('Moved locally to follow')).length;
+            const before = follows();
+            t.staleListingOfA();
+            await t.engine.reconcileNow();
+            expect([await t.here('A/x.txt'), await t.here('B/x.txt')]).toEqual([false, true]);
+            expect(stateDb.getItemByPath('B/x.txt')?.nodeUid).toBe('vol~A/x.txt');
+            expect(follows()).toBe(before); // never moved back to A, and on again to B
+        });
+    });
+
+    // #574: a new folder from Proton Drive is made here only while it is still there: the listing it came from may
+    // predate its trash
+    describe('a folder trashed in Proton Drive after the listing is never made here (#574)', () => {
+        test('nothing is made or recorded, and nothing in it comes down', async () => {
+            const d = makeMockDrive();
+            const engine = new ProtonDriveSyncEngine(d.sdk, d.eventsManager, { isLoggedIn: () => true }, stateDb, d.logger, {
+                settle: { quietMs: 0 },
+            });
+            engine.availability.setPin(d.root.uid, 'pinned', false);
+            await engine.reconcileNow();
+            d.add('Gone');
+            d.add('Gone/in.txt', 'x');
+            const list = d.sdk.iterateFolderChildren;
+            // Listed, then trashed on the web
+            d.sdk.iterateFolderChildren = async function* (parent: any) {
+                yield* list(parent);
+                const uid = typeof parent === 'string' ? parent : parent.uid;
+                if (uid === d.root.uid) d.nodes.set('vol~Gone', { ...d.nodes.get('vol~Gone')!, trashTime: new Date() } as any);
+            };
+            await engine.reconcileNow();
+            expect(await stat(path.join(engine.localRoot(), 'Gone')).then(() => true, () => false)).toBe(false);
+            expect(stateDb.getItemByPath('Gone')).toBeNull();
+            expect(stateDb.getItemByPath('Gone/in.txt')).toBeNull();
+        });
+    });
+
+    // #575: a new file from Proton Drive is placed only where nothing is, never over a file saved at its path while it
+    // downloaded
+    describe('a new file from Proton Drive never replaces a save made at its path as it downloads (#575)', () => {
+        test('the save stays, and the next pass keeps both', async () => {
+            const d = makeMockDrive();
+            const engine = new ProtonDriveSyncEngine(d.sdk, d.eventsManager, { isLoggedIn: () => true }, stateDb, d.logger, {
+                settle: { quietMs: 0 },
+            });
+            engine.availability.setPin(d.root.uid, 'pinned', false);
+            await engine.reconcileNow();
+            d.add('new.txt', 'from the cloud');
+            const local = path.join(engine.localRoot(), 'new.txt');
+            const real = fsPromises.utimes;
+            // Just before it is placed: the user saves a file at its path
+            const spy = spyOn(fsPromises, 'utimes').mockImplementation(async (p: any, a: any, m: any) => {
+                if (String(p).includes('.proton-drive-tmp-')) await writeFile(local, 'saved meanwhile');
+                return real(p, a, m);
+            });
+            try {
+                await engine.reconcileNow();
+            } finally {
+                spy.mockRestore();
+            }
+            expect(await readFile(local, 'utf8')).toBe('saved meanwhile');
+            expect(stateDb.getItemByPath('new.txt')?.syncStatus ?? null).not.toBe('synced');
+            await engine.reconcileNow();
+            const here = await Promise.all((await readdir(engine.localRoot())).filter((n) => n.startsWith('new')).map((n) => readFile(path.join(engine.localRoot(), n), 'utf8')));
+            expect(here).toContain('saved meanwhile');
+            expect([...d.nodes.values()].map((n: any) => n.content)).toContain('from the cloud');
+        });
+    });
 });

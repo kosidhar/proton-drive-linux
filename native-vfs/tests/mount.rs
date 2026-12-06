@@ -2279,6 +2279,50 @@ fn an_editor_save_in_place_writes_the_working_copy_and_the_close_is_told() {
     assert!(!h.backing.join("Shared with me").exists(), "nothing shared reaches the backing store");
 }
 
+// #654: rm, rmdir and Files' Move to Trash of items shared with Editor access go to the daemon, which moves them to
+// the sharer's trash; nothing stays in the drive's own trash
+#[test]
+fn deletes_in_the_shared_folder_reach_the_daemon_as_unlink_rmdir_and_trash() {
+    if !enabled() {
+        return;
+    }
+    let shared = |mut entry: Value| {
+        entry["shared"] = json!(true);
+        entry["writable"] = json!(true);
+        entry
+    };
+    let mut h = Harness::new();
+    h.editing = true;
+    h.start_daemon(HashMap::from([
+        ("", vec![shared(folder("Shared with me"))]),
+        ("Shared with me", vec![shared(file("w.txt", 3)), shared(file("x.txt", 3)), shared(folder("Team"))]),
+        ("Shared with me/Team", vec![]),
+    ]));
+    h.mount();
+    let dir = h.mountpoint.join("Shared with me");
+    std::fs::remove_file(dir.join("w.txt")).unwrap();
+    std::fs::remove_dir(dir.join("Team")).unwrap();
+    let trashed = run(Command::new("gio")
+        .arg("trash")
+        .arg(dir.join("x.txt"))
+        .env("GIO_USE_VFS", "local")
+        .env_remove("GTK_USE_PORTAL")
+        .env_remove("GIO_USE_PORTALS"));
+    assert_ok(&trashed, "gio trash");
+    assert_eq!(
+        h.daemon().deletes(),
+        [
+            json!({ "path": "Shared with me/w.txt" }),
+            json!({ "path": "Shared with me/Team", "onlyIfEmpty": true }),
+            json!({ "path": "Shared with me/x.txt", "trash": true }),
+        ]
+    );
+    let trash = h.path(&trash_name());
+    assert_eq!(ls(&trash.join("files")), Vec::<String>::new());
+    assert_eq!(ls(&trash.join("info")), Vec::<String>::new());
+    assert!(!h.backing.join("Shared with me").exists(), "nothing shared reaches the backing store");
+}
+
 // The guard keeps the disk from filling through a working copy as through the backing store (#295, #635)
 #[test]
 fn a_shared_write_that_would_fill_the_disk_is_refused() {

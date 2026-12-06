@@ -481,6 +481,18 @@ impl Failure {
 const UNLINK_ERRNOS: &[i32] = &[libc::ENOENT, libc::EACCES, libc::EPERM, libc::EROFS, libc::EISDIR, libc::EIO];
 const RMDIR_ERRNOS: &[i32] = &[libc::ENOENT, libc::EACCES, libc::ENOTEMPTY, libc::EPERM, libc::EROFS, libc::EIO];
 const TRASH_ERRNOS: &[i32] = &[libc::ENOENT, libc::EACCES, libc::EPERM, libc::EROFS, libc::EIO];
+// What the daemon may answer a delete in the Shared with me folder with: also EBUSY, for an edit still to upload (#654)
+const SHARED_DELETE_ERRNOS: &[i32] = &[
+    libc::ENOENT,
+    libc::EACCES,
+    libc::EPERM,
+    libc::EROFS,
+    libc::EISDIR,
+    libc::ENOTDIR,
+    libc::ENOTEMPTY,
+    libc::EBUSY,
+    libc::EIO,
+];
 // What the daemon may answer a change in the Shared with me folder with (#635)
 const SHARED_ERRNOS: &[i32] = &[
     libc::ENOENT,
@@ -1924,10 +1936,20 @@ impl State {
                 reply.ok()
             }
             Err(err) => {
-                let allowed = if removal == Removal::Rmdir { RMDIR_ERRNOS } else { UNLINK_ERRNOS };
+                let allowed = match removal {
+                    _ if s.is_shared_path(&rel) => SHARED_DELETE_ERRNOS,
+                    Removal::Rmdir => RMDIR_ERRNOS,
+                    _ => UNLINK_ERRNOS,
+                };
                 s.reply_refused(reply, &format!("delete {rel_str:?}"), err, allowed)
             }
         });
+    }
+
+    /// What the daemon may answer a delete of `rel` with, for the app to hear: in the Shared with me folder, its own
+    /// refusals (#654), elsewhere a trash's.
+    fn delete_errnos(&self, rel: &Path) -> &'static [i32] {
+        if self.is_shared_path(rel) { SHARED_DELETE_ERRNOS } else { TRASH_ERRNOS }
     }
 
     /// GIO's Move to Trash: the item it moves into the trash folder's files/ is deleted through the daemon, which
@@ -1947,7 +1969,8 @@ impl State {
                 }
             }
             Err(err) => {
-                s.reply_refused(reply, &format!("move {from_str:?} to the trash"), err, TRASH_ERRNOS)
+                let allowed = s.delete_errnos(&from);
+                s.reply_refused(reply, &format!("move {from_str:?} to the trash"), err, allowed)
             }
         });
     }
@@ -2015,10 +2038,10 @@ impl State {
         if self.is_unlinker(pid) {
             return Some(if self.take_announced_gone_if_absent(rel) { Ok(()) } else { Err(Errno::EPERM) });
         }
-        // Read-only, a Doc there included (#629, #633). With editing, an unlink is the daemon's to allow: only what
-        // exists on this computer alone (#635)
+        // Read-only, a Doc there included (#629, #633). With editing, an unlink or rmdir is the daemon's to allow: what
+        // exists on this computer alone (#635), or to the sharer's trash, what the owner may change (#654)
         if self.is_shared_path(rel) {
-            return if self.shared_editing() && removal == Removal::Unlink { None } else { Some(Err(Errno::EROFS)) };
+            return if self.shared_editing() { None } else { Some(Err(Errno::EROFS)) };
         }
         // A document is only ever removed in the cloud, by its owner there (#430)
         if self.is_cached_placeholder(rel) {
@@ -2478,8 +2501,12 @@ impl Filesystem for DriveFs {
             return reply.error(Errno::EPERM); // the daemon's own names
         }
         // Into, out of or within the read-only Shared with me folder, to the trash included (#629). With editing, the
-        // daemon decides: a save by rename, a rename or move within a share, EXDEV across, EROFS for the rest (#635)
+        // daemon decides: a save by rename, a rename or move within a share, EXDEV across, EROFS for the rest (#635),
+        // and Files' Move to Trash, which goes to the sharer's trash (#654)
         if s.is_shared_path(&from) || s.is_shared_path(&to) {
+            if s.shared_editing() && s.is_shared_path(&from) && s.trash.trashed_source(&to.to_string_lossy()) {
+                return s.trash_item(from, newparent.0, newname.to_os_string(), reply);
+            }
             if !s.shared_editing() || s.is_trash_path(&from) || s.is_trash_path(&to) {
                 return reply.error(Errno::EROFS);
             }
@@ -3914,6 +3941,24 @@ mod tests {
         let rel = Path::new("Shared with me/a.txt");
         assert_eq!(s.shared_open(s.ino_of(rel), 0, rel, libc::O_WRONLY).err(), Some(Errno::EROFS));
         assert!(lock(&asked).is_empty());
+    }
+
+    // #654: with editing, unlink and rmdir are the daemon's to decide (the sharer's trash, or EROFS), and its EBUSY and
+    // ENOTEMPTY reach the app
+    #[test]
+    fn with_editing_a_shared_delete_goes_to_the_daemon_and_its_refusals_reach_the_app() {
+        let (g, _asked) = editing_drive("shared-edit-delete");
+        let s = &g.drive.state;
+        s.shared_work.set(g.root.join("shared-work")).unwrap();
+        s.listing(Path::new(""));
+        s.listing(Path::new("Shared with me"));
+        for removal in [Removal::Unlink, Removal::Rmdir] {
+            assert_eq!(s.remove_here(Path::new("Shared with me/w.txt"), removal, 0), None, "{removal:?}");
+        }
+        for errno in [libc::EBUSY, libc::ENOTEMPTY, libc::EROFS, libc::EISDIR, libc::EACCES] {
+            let err = DaemonError { errno, message: String::new(), stuck: false, status: None };
+            assert_eq!(refusal("delete", err, s.delete_errnos(Path::new("Shared with me/w.txt"))).errno, Errno::from_i32(errno));
+        }
     }
 
     #[test]
