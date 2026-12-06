@@ -14,6 +14,7 @@ pre-release.
 
 ### Fixed
 
+- Notification titles from the file manager menus show `&`, `<` and `>` in a file name as they are, not as `&amp;`, `&lt;` and `&gt;` (#606).
 - The Arch package keeps the compiled CLI intact: `makepkg` stripped the script out of Bun's standalone binary, leaving only the Bun runtime, so the app showed "Can't reach the Proton Drive background service" and the daemon could not start (#627).
 
 ## [0.1.4] - 2026-12-02
