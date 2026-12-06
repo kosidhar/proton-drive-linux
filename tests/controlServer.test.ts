@@ -1093,8 +1093,8 @@ describe('the Shared with me folder in the drive (#629)', () => {
             async rename(from: string, to: string) {
                 calls.push(['rename', from, to]);
             },
-            async remove(rel: string) {
-                calls.push(['remove', rel]);
+            async remove(rel: string, opts?: unknown) {
+                calls.push(['remove', rel, opts]);
             },
             readPath: (rel: string) => (rel === 'Team/edited.txt' ? '/work/edited' : null),
             aliasOf: (rel: string) => (rel === 'Team/a.txt~' ? 'Team/a.txt' : null),
@@ -1130,9 +1130,14 @@ describe('the Shared with me folder in the drive (#629)', () => {
         const { socketPath, engine } = await startWith({ edits });
         expect((await post(socketPath, '/vfs/rename', { from: 'Shared with me/Team/a.txt', to: 'Shared with me/Team/b.txt' })).status).toBe(200);
         expect((await post(socketPath, '/vfs/delete', { path: 'Shared with me/Team/.~lock.a#' })).status).toBe(200);
+        // An rmdir and a Move to Trash keep what they are: an empty folder only, or the item whole (#654)
+        expect((await post(socketPath, '/vfs/delete', { path: 'Shared with me/Team/Q2', onlyIfEmpty: true })).status).toBe(200);
+        expect((await post(socketPath, '/vfs/delete', { path: 'Shared with me/Team/Q3', trash: true })).status).toBe(200);
         expect(calls).toEqual([
             ['rename', 'Team/a.txt', 'Team/b.txt'],
-            ['remove', 'Team/.~lock.a#'],
+            ['remove', 'Team/.~lock.a#', { onlyIfEmpty: false, trash: false }],
+            ['remove', 'Team/Q2', { onlyIfEmpty: true, trash: false }],
+            ['remove', 'Team/Q3', { onlyIfEmpty: false, trash: true }],
         ]);
         for (const [from, to] of [
             ['a.txt', 'Shared with me/Team/a.txt'],

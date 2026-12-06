@@ -378,6 +378,8 @@ fn errno_of_code(code: Option<&str>) -> i32 {
         // The read-only Shared with me folder, and a file on the way to a path in it (#629)
         Some("EROFS") => libc::EROFS,
         Some("ENOTDIR") => libc::ENOTDIR,
+        // A delete of a shared item whose edit is still to upload (#654)
+        Some("EBUSY") => libc::EBUSY,
         _ => libc::EIO,
     }
 }
@@ -692,6 +694,8 @@ mod tests {
         // A change in the read-only Shared with me folder, and a file on the way to a path in it (#629)
         assert_eq!(errno_of_code(Some("EROFS")), libc::EROFS);
         assert_eq!(errno_of_code(Some("ENOTDIR")), libc::ENOTDIR);
+        // A delete of a shared item whose edit is still to upload (#654)
+        assert_eq!(errno_of_code(Some("EBUSY")), libc::EBUSY);
         assert_eq!(errno_of_code(Some("EWHAT")), libc::EIO);
         assert_eq!(errno_of_code(None), libc::EIO);
     }

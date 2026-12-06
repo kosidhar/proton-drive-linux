@@ -136,8 +136,9 @@ export interface SharedDriveDeps {
 
 export interface SharedDrive {
     // A folder's entries; rel is relative to the shared folder, '' its top. Rejects with a DriveOpError: ENOENT for a
-    // path that isn't there, ENOTDIR for a file on the way, EIO when Proton can't be asked and nothing was listed before
-    children(rel: string): Promise<SharedEntry[]>;
+    // path that isn't there, ENOTDIR for a file on the way, EIO when Proton can't be asked and nothing was listed before.
+    // fresh: the folder's own listing asked of Proton now, never a kept one (an rmdir's check that it is empty, #654)
+    children(rel: string, opts?: { fresh?: boolean }): Promise<SharedEntry[]>;
     // Downloads a file into the cache, unless the cache holds its current revision, and answers the cached file's path
     hydrate(rel: string, opener?: string): Promise<{ path: string }>;
     // Forgets every listing: the next ask goes to Proton
@@ -402,10 +403,11 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
     }
 
     return {
-        async children(rel) {
+        async children(rel, opts) {
             const item = await itemAt(partsOf(rel), false);
             if (item && item.entry.type !== 'folder') throw new DriveOpError('ENOTDIR', 'Not a folder');
-            const items = await itemsOf(item ? item.node.uid : TOP, false);
+            const uid = item ? item.node.uid : TOP;
+            const items = opts?.fresh ? await refresh(uid) : await itemsOf(uid, false);
             return [...items.values()].map((i) => i.entry).sort(byName);
         },
 

@@ -285,6 +285,11 @@ export async function startSyncDaemon(options: {
                 }
             }),
         createFolder: (parentUid, name) => named(async () => ({ nodeUid: (await runtime.sdk.createFolder(parentUid, name)).uid })),
+        trashNode: async (uid) => {
+            for await (const result of runtime.sdk.trashNodes([uid])) {
+                if (!result.ok) throw result.error;
+            }
+        },
         downloadsDir: () => resolveDownloadsDir(),
         notify: (title, body) => sendDesktopNotification({ title, body, enabled: stateDb.getSettings().notificationsEnabled }),
         uploaded: (rel) => {
