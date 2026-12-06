@@ -260,13 +260,13 @@ describe('notifications from the menus (#553 review)', () => {
         expect(args.indexOf('--')).toBe(args.length - 3);
     });
 
-    test('markup in names is escaped: & < >', () => {
+    test("markup in names is escaped in the body: & < >; the title is plain text, which the desktop escapes itself (#606)", () => {
         expect(escapeMarkup('a<b>&c')).toBe('a&lt;b&gt;&amp;c');
         const sent: Array<{ title: string; body: string }> = [];
         const log = spyOn(console, 'log').mockImplementation(() => {});
         cleanups.push(() => log.mockRestore());
-        desktopNotifier((n) => void sent.push({ title: n.title, body: n.body }))("Can't hide <&>", 'a<b>&c');
-        expect(sent).toEqual([{ title: "Can't hide &lt;&amp;&gt;", body: 'a&lt;b&gt;&amp;c' }]);
+        desktopNotifier((n) => void sent.push({ title: n.title, body: n.body }))("Can't hide Tom & Jerry <b>", 'a<b>&c');
+        expect(sent).toEqual([{ title: "Can't hide Tom & Jerry <b>", body: 'a&lt;b&gt;&amp;c' }]);
     });
 
     test('a refusal names the action asked for', async () => {

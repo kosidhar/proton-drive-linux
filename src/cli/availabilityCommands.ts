@@ -277,7 +277,8 @@ export function parseAvailabilityArgs(rest: string[]): { notify: boolean; target
 export function desktopNotifier(send: typeof sendDesktopNotification = sendDesktopNotification): Notify {
     return (title, body) => {
         console.log(`${title}: ${body}`);
-        send({ title: escapeMarkup(title), body: escapeMarkup(body) });
+        // Only the body may carry markup: the title is plain text, which the desktop escapes itself (#606)
+        send({ title, body: escapeMarkup(body) });
     };
 }
 
