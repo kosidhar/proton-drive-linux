@@ -2090,7 +2090,8 @@ export class ProtonDriveSyncEngine {
                 // And again once its bytes are in, before it is put in place: deleted while it downloaded, it stays gone
                 const stillWanted = async () =>
                     !this.driveTouched(relPath, since) && (await this.liveNode(live.uid).catch(() => live)) !== null;
-                await this.downloadRemoteToLocal(relPath, live, localFullPath, since, stillWanted);
+                // Placed only where nothing is: a file saved at its path meanwhile stays, and the next pass keeps both
+                await this.downloadRemoteToLocal(relPath, live, localFullPath, since, stillWanted, { noReplace: true });
             }
             return;
         }
@@ -2808,6 +2809,8 @@ export class ProtonDriveSyncEngine {
         localFullPath: string,
         since: number,
         beforePlacing?: () => Promise<boolean>,
+        // A new file: placed only where nothing is (#575)
+        opts: { noReplace?: boolean } = {},
     ): Promise<boolean> {
         const root = this.localRoot();
         const symlinkRel = findSymlinkInPath(root, relPath);
@@ -2844,6 +2847,7 @@ export class ProtonDriveSyncEngine {
                     }
                 },
                 beforePlacing,
+                noReplace: opts.noReplace,
             });
             if (result.status === 'skipped-changed') {
                 return false;

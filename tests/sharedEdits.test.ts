@@ -50,8 +50,12 @@ function fakeUploads(cache: ReturnType<typeof withCache>) {
             changes.push(['mkdir', parentUid, name]);
             return { nodeUid: `folder-${name}` };
         },
+        async trashNode(uid: string) {
+            changes.push(['trash', uid]);
+        },
         downloadsDir: async () => join(dirname(cache.cacheDir), 'Downloads'),
         quietMs: 5,
+        noticeMs: 5,
         retryMs: [10, 20],
         lasting: () => control.lasting,
     } satisfies Partial<SharedEditsDeps>;
@@ -401,16 +405,15 @@ describe('renames, folders, deletes and the top, in shared items (#635)', () => 
         await expect(e.edits.rename(Q1, 'Team/Notes.protondoc')).rejects.toMatchObject({ code: 'EROFS' }); // a Proton item over another
     });
 
-    test('a delete of anything Proton has is EROFS; of a lock file or a new file never uploaded it is fine', async () => {
+    test('a delete of a lock file or a new file never uploaded touches nothing in Proton', async () => {
         const e = editing({ quietMs: 10_000 });
-        await expect(e.edits.remove(Q1)).rejects.toMatchObject({ code: 'EROFS' });
-        await expect(e.edits.remove('Team/Plans')).rejects.toMatchObject({ code: 'EROFS' });
         await e.edits.create('Team/Plans/.~lock.q1.txt#');
         await e.edits.create('Team/Plans/draft.txt');
         await e.edits.remove('Team/Plans/.~lock.q1.txt#');
         await e.edits.remove('Team/Plans/draft.txt');
         expect(e.edits.all()).toEqual([]);
         expect(readdirSync(e.workDir).filter((n) => n !== 'edits.json')).toEqual([]);
+        expect(e.changes).toEqual([]);
     });
 
     test('a photo dropped at the top goes to Downloads with a notice; a save over a top file works', async () => {
@@ -556,5 +559,137 @@ describe('the disk reserve for edits of shared items (#656)', () => {
         const e = editing({ freeBytes: async () => (++asked === 1 ? Number.MAX_SAFE_INTEGER : LOCAL_RESERVE_BYTES) });
         await expect(e.edits.write(Q1, { truncate: false })).rejects.toMatchObject({ code: 'ENOSPC' });
         expect(e.edits.pending()).toEqual([]);
+    });
+});
+
+// Deleting items shared with Editor access (#654): to the sharer's trash, never for good, online only, and said
+describe('deleting items shared with Editor access (#654)', () => {
+    // Proton's trash takes an item out of its folder's listing
+    function trashing() {
+        const proton = editorProton();
+        const e = editing({}, withCache({}, proton));
+        const trashed: string[] = [];
+        return { e, proton, trashed, edits: createWith(e, proton, trashed) };
+    }
+    function createWith(e: ReturnType<typeof editing>, proton: ReturnType<typeof editorProton>, trashed: string[], over: Partial<SharedEditsDeps> = {}) {
+        return createSharedEdits({
+            drive: e.drive,
+            workDir: e.workDir,
+            now: () => e.clock.now,
+            freeBytes: async () => Number.MAX_SAFE_INTEGER,
+            logger: quiet,
+            notify: (title, body) => void e.notices.push(`${title}: ${body}`),
+            ...e.deps,
+            async trashNode(uid: string) {
+                trashed.push(uid);
+                for (const k of Object.keys(proton.children)) proton.children[k] = proton.children[k]!.filter((n) => n.uid !== uid);
+            },
+            ...over,
+        });
+    }
+
+    test("a deleted file goes to the sharer's trash, leaves the listing, and the notice says they can restore it", async () => {
+        const { e, trashed, edits } = trashing();
+        await e.drive.children('Team/Plans');
+        await edits.remove(Q1);
+        expect(trashed).toEqual(['uid-q1']);
+        expect((await e.drive.children('Team/Plans')).map((x) => x.name)).toEqual([]);
+        await until(() => e.notices.length === 1);
+        expect(e.notices[0]).toBe(
+            "Moved to the sharer's trash: q1.txt is in the Proton Drive trash of the person who shared it with you. They can restore it from there.",
+        );
+    });
+
+    test('several deletes at once make one notice', async () => {
+        const { e, trashed, edits } = trashing();
+        await edits.remove(Q1);
+        await edits.remove('Team/Plans', { onlyIfEmpty: true });
+        await expect(edits.remove('Team/Notes.protondoc', { trash: true })).rejects.toMatchObject({ code: 'EROFS' }); // a Doc
+        expect(trashed).toEqual(['uid-q1', 'plans']);
+        await until(() => e.notices.length === 1);
+        await Bun.sleep(30);
+        expect(e.notices).toEqual([
+            "Moved to the sharer's trash: 2 items are in the Proton Drive trash of the person who shared them with you. They can restore them from there.",
+        ]);
+    });
+
+    test('rmdir trashes an empty folder only: one with anything in it, on Proton or only here, is ENOTEMPTY', async () => {
+        const { e, proton, trashed, edits } = trashing();
+        await expect(edits.remove('Team/Plans', { onlyIfEmpty: true })).rejects.toMatchObject({ code: 'ENOTEMPTY' });
+        // Listed empty here, but the sharer has added a file since: Proton is asked, and the folder stays
+        const q1 = proton.children.plans!;
+        proton.children.plans = [];
+        e.drive.invalidate();
+        expect(await e.drive.children('Team/Plans')).toEqual([]);
+        proton.children.plans = q1;
+        await expect(edits.remove('Team/Plans', { onlyIfEmpty: true })).rejects.toMatchObject({ code: 'ENOTEMPTY' });
+        await edits.remove(Q1);
+        await edits.create('Team/Plans/draft.txt');
+        await expect(edits.remove('Team/Plans', { onlyIfEmpty: true })).rejects.toMatchObject({ code: 'ENOTEMPTY' });
+        await edits.remove('Team/Plans/draft.txt');
+        await edits.remove('Team/Plans', { onlyIfEmpty: true });
+        expect(trashed).toEqual(['uid-q1', 'plans']);
+        await expect(edits.remove('Team/Plans', { onlyIfEmpty: true })).rejects.toMatchObject({ code: 'ENOENT' });
+        expect(e.changes).toEqual([]);
+    });
+
+    test("Move to Trash takes a folder whole; an unlink of a folder is EISDIR", async () => {
+        const { trashed, edits } = trashing();
+        await expect(edits.remove('Team/Plans')).rejects.toMatchObject({ code: 'EISDIR' });
+        await edits.create('Team/Plans/.~lock.q1.txt#'); // an app's lock file goes with it
+        await edits.remove('Team/Plans', { trash: true });
+        expect(trashed).toEqual(['plans']);
+        expect(edits.all()).toEqual([]);
+    });
+
+    test('an item with an edit waiting to upload, or a folder holding one, is EBUSY until it is uploaded', async () => {
+        const { e, proton, trashed } = trashing();
+        const edits = createWith(e, proton, trashed, { quietMs: 10_000 });
+        await e.drive.hydrate(Q1);
+        await save(e, Q1, 'v2', edits);
+        await expect(edits.remove(Q1)).rejects.toMatchObject({ code: 'EBUSY' });
+        await expect(edits.remove('Team/Plans', { trash: true })).rejects.toMatchObject({ code: 'EBUSY' });
+        await edits.create('Team/new.txt');
+        await expect(edits.remove('Team', { trash: true })).rejects.toMatchObject({ code: 'EROFS' }); // the top, below
+        expect(trashed).toEqual([]);
+        expect(edits.pending().map((p) => p.rel)).toEqual([Q1, 'Team/new.txt']);
+    });
+
+    test("what may only be viewed, a Doc, and the sharers' items at the top are EROFS; nothing is trashed", async () => {
+        const { trashed, edits } = trashing();
+        await expect(edits.remove('Team', { trash: true })).rejects.toMatchObject({ code: 'EROFS' });
+        await expect(edits.remove('Report.pdf')).rejects.toMatchObject({ code: 'EROFS' });
+        await expect(edits.remove('Team/Notes.protondoc')).rejects.toMatchObject({ code: 'EROFS' });
+        const viewer = editing({ trashNode: async (uid) => void trashed.push(uid) }, withCache());
+        await expect(viewer.edits.remove(Q1)).rejects.toMatchObject({ code: 'EROFS' });
+        await expect(viewer.edits.remove('Team/Plans', { trash: true })).rejects.toMatchObject({ code: 'EROFS' });
+        expect(trashed).toEqual([]);
+    });
+
+    test('offline a delete fails, and nothing is kept to delete later', async () => {
+        const { e, proton, trashed } = trashing();
+        let tries = 0;
+        const edits = createWith(e, proton, trashed, {
+            trashNode: async () => {
+                tries++;
+                throw new ConnectionError('offline');
+            },
+        });
+        await expect(edits.remove(Q1)).rejects.toBeInstanceOf(ConnectionError);
+        await Bun.sleep(50);
+        expect(tries).toBe(1);
+        expect(edits.all()).toEqual([]);
+        expect(e.notices).toEqual([]);
+        expect((await e.drive.children('Team/Plans')).map((x) => x.name)).toEqual(['q1.txt']);
+    });
+
+    test("Proton refusing the trash is EACCES, with Proton's reason", async () => {
+        const { e, proton, trashed } = trashing();
+        const edits = createWith(e, proton, trashed, {
+            trashNode: async () => {
+                throw new ValidationError('You do not have permission');
+            },
+        });
+        await expect(edits.remove(Q1)).rejects.toMatchObject({ code: 'EACCES', message: expect.stringContaining('You do not have permission') });
     });
 });
