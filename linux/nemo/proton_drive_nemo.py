@@ -485,7 +485,7 @@ class FileTracker:
 
 
 def markup_escape(text: str) -> str:
-    """notify-send reads markup in a title and body: & < > in a file name would be taken as tags."""
+    """A notification body is markup: & < > in a file name would be taken as tags. The title is plain text (#606)."""
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
