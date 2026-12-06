@@ -14,6 +14,7 @@ pre-release.
 
 ### Fixed
 
+- A folder trashed on the web just as a sync pass listed its parent is no longer made again on this computer and recorded as synced (#574).
 - The Arch package keeps the compiled CLI intact: `makepkg` stripped the script out of Bun's standalone binary, leaving only the Bun runtime, so the app showed "Can't reach the Proton Drive background service" and the daemon could not start (#627).
 
 ## [0.1.4] - 2026-12-02
