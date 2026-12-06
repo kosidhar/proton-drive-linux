@@ -546,12 +546,13 @@ class FileMenuTest(unittest.TestCase):
 
 
 class NotifyTest(unittest.TestCase):
-    def test_notify_send_gets_dashdash_before_title_and_body_and_markup_is_escaped(self):
+    def test_notify_send_gets_dashdash_before_title_and_body_and_only_the_body_is_markup_escaped(self):
+        # The title is plain text, which the desktop escapes itself: escaped here, Tom &amp; Jerry would show (#606)
         with mock.patch.object(ext, "_spawn_detached") as spawn:
-            ext._notify("Can't hide <b>", "-h & --version")
+            ext._notify("Can't hide Tom & Jerry <b>", "-h & --version")
         argv = spawn.call_args.args[0]
         self.assertEqual(argv[0], "notify-send")
-        self.assertEqual(argv[-3:], ["--", "Can't hide &lt;b&gt;", "-h &amp; --version"])
+        self.assertEqual(argv[-3:], ["--", "Can't hide Tom & Jerry <b>", "-h &amp; --version"])
         self.assertEqual(argv.index("--"), len(argv) - 3)
         self.assertEqual(ext.markup_escape("a<b>&c"), "a&lt;b&gt;&amp;c")
 
