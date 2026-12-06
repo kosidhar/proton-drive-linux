@@ -3049,8 +3049,6 @@ export class ProtonDriveSyncEngine {
         }
     }
 
-    // A node as Proton Drive has it now; null when it is gone or in its trash. A network failure isn't an answer: it
-    // throws.
     // Whether a node from a listing is still where it showed it: in that folder, by that name, and not in the trash. A
     // listing can be older than a move on the web (#591). Null when Proton Drive can't be asked: the caller decides
     private async stillWhereListed(listed: NodeEntity): Promise<boolean | null> {
@@ -3064,6 +3062,8 @@ export class ProtonDriveSyncEngine {
         return now.node !== null && now.node.parentUid === listed.parentUid && getName(now.node) === getName(listed);
     }
 
+    // A node as Proton Drive has it now; null when it is gone or in its trash. A network failure isn't an answer: it
+    // throws.
     private async liveNode(uid: string): Promise<NodeEntity | null> {
         try {
             const node = await this.sdk.getNode(uid);
