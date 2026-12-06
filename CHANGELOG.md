@@ -14,6 +14,7 @@ pre-release.
 
 ### Fixed
 
+- The tray's notifications show an error with `&`, `<` or `>` in it as it is, and one starting with `-` no longer confuses `notify-send` (#601).
 - The Arch package keeps the compiled CLI intact: `makepkg` stripped the script out of Bun's standalone binary, leaving only the Bun runtime, so the app showed "Can't reach the Proton Drive background service" and the daemon could not start (#627).
 
 ## [0.1.4] - 2026-12-02
