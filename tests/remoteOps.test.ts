@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { RemoteOpsJournal } from '../src/sync/remoteOps';
+import { type RemoteOp, RemoteOpsJournal } from '../src/sync/remoteOps';
 import { SyncStateDatabase } from '../src/sync/syncStateDb';
 
 describe('RemoteOpsJournal', () => {
@@ -34,6 +34,27 @@ describe('RemoteOpsJournal', () => {
             { id: second, kind: 'rename', nodeUid: 'vol~a', toPath: 'Docs/z.txt', attempts: 0 },
             { id: third, kind: 'move', nodeUid: 'vol~c', toPath: 'Other/c.txt', attempts: 0 },
         ]);
+    });
+
+    test("an rmdir's trash keeps onlyIfEmpty through a reopen and a snapshot restore, and an older table gets the column (#477)", () => {
+        stateDb.connection.run(
+            'CREATE TABLE remote_ops (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, nodeUid TEXT NOT NULL, path TEXT, toPath TEXT, createdAt INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, lastError TEXT)',
+        );
+        stateDb.connection.run("INSERT INTO remote_ops (kind, nodeUid, path, createdAt) VALUES ('trash', 'vol~old', 'Old', 1)");
+        const journal = new RemoteOpsJournal(stateDb.connection);
+        const rmdir = journal.enqueue({ kind: 'trash', nodeUid: 'vol~F', path: 'F', onlyIfEmpty: true });
+        const plain = journal.enqueue({ kind: 'trash', nodeUid: 'vol~G', path: 'G', onlyIfEmpty: false });
+        const ofRmdir: RemoteOp = { id: rmdir, kind: 'trash', nodeUid: 'vol~F', path: 'F', attempts: 0, onlyIfEmpty: true };
+        expect(journal.pending().slice(1)).toEqual([ofRmdir, { id: plain, kind: 'trash', nodeUid: 'vol~G', path: 'G', attempts: 0 }]);
+        expect(journal.pending()[0]).toMatchObject({ kind: 'trash', nodeUid: 'vol~old', path: 'Old' });
+        expect(journal.pending()[0]).not.toHaveProperty('onlyIfEmpty');
+        const rows = journal.snapshot();
+        journal.complete(rmdir);
+        journal.restore(rows);
+        expect(new RemoteOpsJournal(stateDb.connection).get(rmdir)).toEqual(ofRmdir);
+        stateDb.close();
+        stateDb = new SyncStateDatabase(dbPath);
+        expect(new RemoteOpsJournal(stateDb.connection).get(rmdir)).toEqual(ofRmdir);
     });
 
     test('pending operations survive a new journal on the same database, and the database being reopened', () => {
