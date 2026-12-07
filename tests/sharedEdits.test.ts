@@ -478,6 +478,7 @@ describe('the final review of editing shared items (#635)', () => {
         e.nodes.set('a', { activeRevision: 'rev-sharer' });
         await save(e, 'Report.pdf', 'v3');
         await until(() => e.inDownloads().includes('Report.pdf'));
+        await until(() => e.notices.length > 0); // sent a moment after the file lands (#677)
         expect(e.uploads).toHaveLength(1);
         expect(e.notices.at(-1)).toContain('Downloads');
     });
@@ -565,11 +566,11 @@ describe('the disk reserve for edits of shared items (#656)', () => {
 // Deleting items shared with Editor access (#654): to the sharer's trash, never for good, online only, and said
 describe('deleting items shared with Editor access (#654)', () => {
     // Proton's trash takes an item out of its folder's listing
-    function trashing() {
+    function trashing(over: Partial<SharedEditsDeps> = {}) {
         const proton = editorProton();
         const e = editing({}, withCache({}, proton));
         const trashed: string[] = [];
-        return { e, proton, trashed, edits: createWith(e, proton, trashed) };
+        return { e, proton, trashed, edits: createWith(e, proton, trashed, over) };
     }
     function createWith(e: ReturnType<typeof editing>, proton: ReturnType<typeof editorProton>, trashed: string[], over: Partial<SharedEditsDeps> = {}) {
         return createSharedEdits({
@@ -601,7 +602,8 @@ describe('deleting items shared with Editor access (#654)', () => {
     });
 
     test('several deletes at once make one notice', async () => {
-        const { e, trashed, edits } = trashing();
+        // A window long enough that a busy machine still makes the deletes in it (#677)
+        const { e, trashed, edits } = trashing({ noticeMs: 300 });
         await edits.remove(Q1);
         await edits.remove('Team/Plans', { onlyIfEmpty: true });
         await expect(edits.remove('Team/Notes.protondoc', { trash: true })).rejects.toMatchObject({ code: 'EROFS' }); // a Doc
