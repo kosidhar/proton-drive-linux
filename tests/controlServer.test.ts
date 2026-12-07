@@ -111,6 +111,19 @@ function makeFake(rejectWith?: string) {
             driveCalls.push(['cut-short upload', paths]);
             if (paths.includes('broken.bin')) throw new Error('database is locked');
         },
+        // The copies held after a rename to a name that can't be one here (#541), and the user's choices about them
+        nameHolds: [{ relPath: 'Team/Plan', type: 'folder' as const, detectedAt: 1_800_000_000_000 }],
+        listNameHolds() {
+            driveCalls.push(['name-holds']);
+            return this.nameHolds;
+        },
+        async uploadNameHeld(paths: string[]): Promise<void> {
+            driveCalls.push(['name-holds upload', paths]);
+            if (paths.includes('broken')) throw new Error('database is locked');
+        },
+        async keepNameHeld(paths: string[]): Promise<void> {
+            driveCalls.push(['name-holds keep', paths]);
+        },
         async putBackCutShort(paths: string[]): Promise<void> {
             driveCalls.push(['cut-short restore', paths]);
             if (paths.includes('Docs/new é.bin')) throw new DriveOpError('EINVAL', 'Proton Drive has no version of Docs/new é.bin to put back');
@@ -594,6 +607,43 @@ describe('drive routes', () => {
 });
 
 // #300: the files the drive's disk guard cut short, held from uploading until the user decides
+describe('/name-holds routes (#541)', () => {
+    const post = (socketPath: string, route: string, body: unknown) =>
+        call(socketPath, route, { method: 'POST', body: typeof body === 'string' ? body : JSON.stringify(body) });
+
+    test('GET /name-holds lists them; POST /name-holds/upload and /name-holds/keep pass the paths through and answer ok', async () => {
+        const { socketPath, engine } = await start();
+        const res = await call(socketPath, '/name-holds');
+        expect(res.status).toBe(200);
+        expect(await res.json()).toEqual({ items: engine.nameHolds });
+        for (const [route, paths] of [
+            ['/name-holds/upload', ['Team/Plan', 'a é.txt']],
+            ['/name-holds/keep', ['Team/Plan']],
+        ] as const) {
+            const posted = await post(socketPath, route, { paths });
+            expect(posted.status).toBe(200);
+            expect(await posted.json()).toEqual({ ok: true });
+        }
+        expect(engine.driveCalls).toEqual([['name-holds'], ['name-holds upload', ['Team/Plan', 'a é.txt']], ['name-holds keep', ['Team/Plan']]]);
+    });
+
+    test('a failure is 500 with its code; a malformed body is 400 EINVAL and reaches nothing; a wrong method is 405', async () => {
+        const { socketPath, engine } = await start();
+        const failed = await post(socketPath, '/name-holds/upload', { paths: ['broken'] });
+        expect(failed.status).toBe(500);
+        expect(await failed.json()).toEqual({ error: 'database is locked', code: 'EIO' });
+        engine.driveCalls.length = 0;
+        for (const body of ['{nope', {}, { paths: 'Team/Plan' }, { paths: ['a', 7] }]) {
+            const res = await post(socketPath, '/name-holds/keep', body);
+            expect(res.status).toBe(400);
+            expect(((await res.json()) as { code: string }).code).toBe('EINVAL');
+        }
+        expect((await post(socketPath, '/name-holds', {})).status).toBe(405);
+        expect((await call(socketPath, '/name-holds/keep')).status).toBe(405);
+        expect(engine.driveCalls).toEqual([]);
+    });
+});
+
 describe('/cut-short routes', () => {
     const post = (socketPath: string, route: string, body: unknown) =>
         call(socketPath, route, { method: 'POST', body: typeof body === 'string' ? body : JSON.stringify(body) });

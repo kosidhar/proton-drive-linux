@@ -428,7 +428,17 @@ describe('names from Proton Drive that would leave the sync folder (#536)', () =
                 for (const uid of [d.uid('Docs/a.txt'), d.uid('Folder'), d.uid('Folder/f.txt'), d.uid('Other/o.txt'), d.uid('Long/l.txt')]) {
                     expect(d.nodes.has(uid)).toBe(true);
                 }
-                // Both copies are kept: the local ones are no longer the renamed nodes', so they upload as new items
+                // Both copies are kept: the local ones are no longer the renamed nodes', and wait for the user, who can upload
+                // them as new items (#541)
+                expect(d.calls.uploads).toEqual([]);
+                expect(d.engine.listNameHolds().map((h) => [h.relPath, h.type]).sort()).toEqual([
+                    ['Docs/a.txt', 'file'],
+                    ['Folder', 'folder'],
+                    ['Long/l.txt', 'file'],
+                    ['Other/o.txt', 'file'],
+                ]);
+                await d.engine.uploadNameHeld(['Docs/a.txt', 'Folder', 'Long/l.txt', 'Other/o.txt']);
+                await d.engine.waitForRunningLooks();
                 expect(d.calls.uploads.sort()).toEqual(['Docs/a.txt', 'Folder/f.txt', 'Long/l.txt', 'Other/o.txt']);
                 expect(d.engine.getStatus().lastError).toBeNull();
                 await d.engine.stop();
@@ -456,7 +466,66 @@ describe('names from Proton Drive that would leave the sync folder (#536)', () =
                 expect(outsideRoot(d.rootDir)).toEqual(d.before);
                 expect(d.calls.trashed).toEqual([]);
                 expect(d.desktopTrash).toEqual([]);
-                expect(d.calls.uploads.sort()).toEqual(['Docs/a.txt', 'Docs/b.txt']);
+                expect(d.calls.uploads).toEqual([]); // Held until the user chooses (#541)
+                expect(d.engine.listNameHolds().map((h) => h.relPath).sort()).toEqual(['Docs/a.txt', 'Docs/b.txt']);
+                await d.engine.stop();
+            });
+
+            // #541: a collaborator renaming a shared item to such a name over and over would have the user upload it again
+            // each time: the copy kept here waits for the user instead
+            test('a copy kept after such a rename is held, not uploaded, until the user chooses Upload as new (#541)', async () => {
+                const d = await setup();
+                d.add('Team/Plan/a.txt', 'a');
+                d.add('top.txt', 'top');
+                d.engine.availability.setPin(d.root.uid, 'pinned', false);
+                await d.engine.reconcileNow();
+                d.rename(d.uid('Team/Plan'), 'x/1');
+                await d.engine.reconcileNow();
+                await d.engine.reconcileNow();
+                expect(d.engine.listNameHolds()).toEqual([{ relPath: 'Team/Plan', type: 'folder', detectedAt: expect.any(Number) }]);
+                expect(d.engine.getStatus().stats.nameHolds).toBe(1);
+
+                // Something new in it waits with it
+                await writeFile(d.local('Team/Plan/b.txt'), 'b');
+                await d.engine.reconcileNow();
+                // A collaborator renaming the folder it is in takes the hold along: the copy is still held there
+                d.rename(d.uid('Team'), 'Group');
+                await d.engine.reconcileNow();
+                await d.engine.reconcileNow();
+                expect(await readFile(d.local('Group/Plan/a.txt'), 'utf8')).toBe('a');
+                expect(d.engine.listNameHolds().map((h) => h.relPath)).toEqual(['Group/Plan']);
+                expect(d.calls.uploads).toEqual([]);
+
+                await d.engine.uploadNameHeld(['Group/Plan']);
+                await d.engine.waitForRunningLooks();
+                expect(d.calls.uploads.sort()).toEqual(['Group/Plan/a.txt', 'Group/Plan/b.txt']);
+                expect(d.engine.listNameHolds()).toEqual([]);
+                await d.engine.stop();
+            });
+
+            test('Keep only here: the copy stays, never uploads, and leaves the list; one gone from here is dropped (#541)', async () => {
+                const d = await setup();
+                d.add('Docs/a.txt', 'a');
+                d.add('Docs/b.txt', 'b');
+                d.add('top.txt', 'top');
+                d.engine.availability.setPin(d.root.uid, 'pinned', false);
+                await d.engine.reconcileNow();
+                d.rename(d.uid('Docs/a.txt'), '../a.txt');
+                d.rename(d.uid('Docs/b.txt'), '../b.txt');
+                await d.engine.reconcileNow();
+                expect(d.engine.listNameHolds().map((h) => h.relPath)).toEqual(['Docs/a.txt', 'Docs/b.txt']);
+
+                await d.engine.keepNameHeld(['Docs/a.txt']);
+                await writeFile(d.local('Docs/a.txt'), 'a, edited');
+                await rm(d.local('Docs/b.txt'));
+                await d.engine.reconcileNow();
+                await d.engine.reconcileNow();
+
+                expect(await readFile(d.local('Docs/a.txt'), 'utf8')).toBe('a, edited');
+                expect(d.calls.uploads).toEqual([]);
+                expect(d.engine.listNameHolds()).toEqual([]);
+                expect(d.engine.getStatus().stats.nameHolds).toBe(0);
+                expect(d.calls.trashed).toEqual([]);
                 await d.engine.stop();
             });
 

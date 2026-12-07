@@ -10,7 +10,7 @@ use crate::icons;
 use crate::{
     action_button, action_button_if_named, action_button_named, card_frame, decoration, drive_status_line, files_safe_hint,
     format_bytes, offers_mount_again, render_transfer_line, shown_folder, spawn_reaped, AccountInfo, ButtonKind,
-    ConflictRecord, CutShortItem, DaemonStatus, ProtonDriveNativeApp, VfsStatus, WorkerCommand, BG_CARD_ALT,
+    ConflictRecord, CutShortItem, DaemonStatus, NameHoldItem, ProtonDriveNativeApp, VfsStatus, WorkerCommand, BG_CARD_ALT,
     BORDER_SUBTLE, DANGER_TEXT, PROTON_PURPLE, PROTON_PURPLE_TEXT, SCREENSHOT_MODE, SUCCESS_TEXT, TEXT_MUTED, TEXT_PRIMARY,
     WARNING_LINE, WARNING_SOFT, WARNING_TEXT,
 };
@@ -126,6 +126,9 @@ pub enum Attention {
     /// More than `CUT_SHORT_ROWS` of them: one row for all, which Show them opens into one row each
     /// `count` is what the daemon's status says (the tray counts from it); `items` is what has been listed so far
     CutShortMany { count: usize, items: Vec<CutShortItem> },
+    /// A copy kept here after a collaborator renamed its item in Proton Drive to a name this computer can't use, which
+    /// the daemon holds back until the user decides (#541)
+    NameHeld(NameHoldItem),
     FilesMissing,
     DriveNotMounted { message: String, can_mount: bool },
     StoppedMove,
@@ -140,7 +143,12 @@ pub enum Attention {
 /// A stopped move is listed whenever the daemon reports one with something to do or say about it, whatever the drive
 /// is doing now: it attaches the move to a drive mounted (or ejected) again since the move failed. An unmounted virtual
 /// drive is listed too unless the move explains it or it is still starting or moving files.
-pub fn attention_items(status: &DaemonStatus, conflicts: &[ConflictRecord], cut_short: &[CutShortItem]) -> Vec<Attention> {
+pub fn attention_items(
+    status: &DaemonStatus,
+    conflicts: &[ConflictRecord],
+    cut_short: &[CutShortItem],
+    name_holds: &[NameHoldItem],
+) -> Vec<Attention> {
     let mut items = Vec::new();
     if status.account_mismatch.is_some() {
         items.push(Attention::AccountMismatch);
@@ -173,6 +181,9 @@ pub fn attention_items(status: &DaemonStatus, conflicts: &[ConflictRecord], cut_
     } else {
         items.extend(cut_short.iter().take(held).cloned().map(Attention::CutShort));
     }
+    // As many as the status counts, as for the files cut short: one listed before a decision isn't shown after it
+    let name_held = usize::try_from(status.stats.name_holds).unwrap_or(usize::MAX);
+    items.extend(name_holds.iter().take(name_held).cloned().map(Attention::NameHeld));
     if status.stats.error_items > 0 {
         items.push(Attention::FailedItems(status.stats.error_items));
     }
@@ -223,6 +234,13 @@ pub fn cut_short_detail(existing: bool) -> &'static str {
 pub fn cut_short_summary(n: usize) -> (String, &'static str) {
     (format!("{n} files"), " weren't fully written: your computer's disk was nearly full.")
 }
+
+/// The first line of a held copy's row (#541): its name in bold, then why it is held.
+pub const NAME_HOLD_WHY: &str = " was renamed in Proton Drive to a name this computer can't use.";
+
+/// The second line of a held copy's row: what became of it, and what can be done.
+pub const NAME_HOLD_DETAIL: &str =
+    "Your copy is still here and hasn't been uploaded. Upload it as a new item, or keep it only on this computer.";
 
 /// Whether Put back all is offered: only an existing file has a Proton Drive version to put back.
 pub fn offers_put_back(items: &[CutShortItem]) -> bool {
@@ -415,6 +433,7 @@ fn colliding_basenames<'a>(attention: &'a [Attention]) -> std::collections::Hash
         match item {
             Attention::Conflict { rel_path, .. } => visit(rel_path),
             Attention::CutShort(cs) => visit(&cs.rel_path),
+            Attention::NameHeld(nh) => visit(&nh.rel_path),
             Attention::CutShortMany { items, .. } => {
                 for cs in items.iter().take(CUT_SHORT_EXPANDED_SHOWN) {
                     visit(&cs.rel_path);
@@ -1074,6 +1093,10 @@ impl ProtonDriveNativeApp {
                 ui.add_space(4.0);
                 ui.add(egui::Label::new(RichText::new(error).size(12.5).color(DANGER_TEXT())).wrap());
             }
+            if let Some(error) = &self.name_holds_error {
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(RichText::new(error).size(12.5).color(DANGER_TEXT())).wrap());
+            }
             ui.add_space(10.0);
             let attention = std::mem::take(&mut self.attention);
             let colliding = colliding_basenames(&attention);
@@ -1136,6 +1159,7 @@ impl ProtonDriveNativeApp {
             }
             Attention::CutShort(item) => attention_row(ui, |ui| self.render_cut_short(ui, item, colliding)),
             Attention::CutShortMany { count, items } => self.render_cut_short_many(ui, *count, items, colliding),
+            Attention::NameHeld(item) => attention_row(ui, |ui| self.render_name_held(ui, item, colliding)),
             Attention::DriveNotMounted { message, can_mount } => {
                 attention_row(ui, |ui| {
                     ui.add(egui::Label::new(RichText::new(message).size(13.5).strong().color(TEXT_PRIMARY())).wrap());
@@ -1300,6 +1324,29 @@ impl ProtonDriveNativeApp {
 
     fn resolve_cut_short(&mut self, paths: Vec<String>, restore: bool) {
         let _ = self.tx.send(WorkerCommand::ResolveCutShort { paths, restore });
+    }
+
+    /// One copy held after a rename to a name this computer can't use (#541): what happened, and Upload as new or Keep
+    /// only here. The buttons wait for the daemon, as the other rows' do.
+    fn render_name_held(&mut self, ui: &mut egui::Ui, item: &NameHoldItem, colliding: &std::collections::HashSet<&str>) {
+        let name = attention_display_name(&item.rel_path, colliding);
+        ui.add(egui::Label::new(cut_short_line(name, NAME_HOLD_WHY)).wrap()).on_hover_text(&item.rel_path);
+        ui.add_space(2.0);
+        ui.add(egui::Label::new(RichText::new(NAME_HOLD_DETAIL).size(12.5).color(TEXT_MUTED())).wrap());
+        ui.add_space(8.0);
+        let online = self.daemon_online;
+        ui.horizontal_wrapped(|ui| {
+            let paths = vec![item.rel_path.clone()];
+            let upload_name = format!("Upload {name} as a new item");
+            if action_button_if_named(ui, online, ButtonKind::Secondary, Some(icons::KEEP_REMOTE), "Upload as new", &upload_name, 30.0).clicked() {
+                let _ = self.tx.send(WorkerCommand::ResolveNameHolds { paths: paths.clone(), keep: false });
+            }
+            ui.add_space(8.0);
+            let keep_name = format!("Keep {name} only on this computer");
+            if action_button_if_named(ui, online, ButtonKind::Secondary, Some(icons::KEEP_LOCAL), "Keep only here", &keep_name, 30.0).clicked() {
+                let _ = self.tx.send(WorkerCommand::ResolveNameHolds { paths, keep: true });
+            }
+        });
     }
 
     /// While Mount again or a move action runs, and how it went.
@@ -1661,10 +1708,10 @@ mod tests {
 
     #[test]
     fn attention_lists_cut_short_files_one_each_up_to_three() {
-        assert!(attention_items(&holding(0), &[], &[]).is_empty());
+        assert!(attention_items(&holding(0), &[], &[], &[]).is_empty());
         let three = [held("a", true), held("b", false), held("c", true)];
         assert_eq!(
-            attention_items(&holding(3), &[conflict(1, "x", 0)], &three),
+            attention_items(&holding(3), &[conflict(1, "x", 0)], &three, &[]),
             vec![
                 Attention::Conflict { id: 1, rel_path: "x".into() },
                 Attention::CutShort(three[0].clone()),
@@ -1677,17 +1724,17 @@ mod tests {
     #[test]
     fn more_than_three_cut_short_files_are_one_row() {
         let four = vec![held("a", true), held("b", false), held("c", true), held("d", true)];
-        assert_eq!(attention_items(&holding(4), &[], &four), vec![Attention::CutShortMany { count: 4, items: four.clone() }]);
+        assert_eq!(attention_items(&holding(4), &[], &four, &[]), vec![Attention::CutShortMany { count: 4, items: four.clone() }]);
         assert!(offers_put_back(&four));
         assert!(!offers_put_back(&[held("a", false), held("b", false)]));
         assert_eq!(cut_short_summary(214).0, "214 files");
         // The status says how many, before the list is there
         assert_eq!(
-            attention_items(&holding(5), &[], &[]),
+            attention_items(&holding(5), &[], &[], &[]),
             vec![Attention::CutShortMany { count: 5, items: vec![] }]
         );
         // A stale list longer than the count is cut to it
-        assert_eq!(attention_items(&holding(1), &[], &four).len(), 1);
+        assert_eq!(attention_items(&holding(1), &[], &four, &[]).len(), 1);
     }
 
     #[test]
@@ -1717,7 +1764,7 @@ mod tests {
         s.vfs = Some(vfs("virtual", false, Some("move-failed")));
         s.stats.error_items = 3;
         s.last_error = Some("boom".into());
-        let all = attention_items(&s, &[conflict(9, "b", 0), conflict(2, "a", 0)], &[]);
+        let all = attention_items(&s, &[conflict(9, "b", 0), conflict(2, "a", 0)], &[], &[]);
         assert_eq!(
             all,
             vec![
@@ -1730,7 +1777,7 @@ mod tests {
         );
         s.files_missing = None;
         s.vfs = Some(vfs("virtual", false, Some("ejected")));
-        let all = attention_items(&s, &[conflict(1, "a", 0)], &[]);
+        let all = attention_items(&s, &[conflict(1, "a", 0)], &[], &[]);
         assert_eq!(
             all,
             vec![
@@ -1744,29 +1791,29 @@ mod tests {
 
     #[test]
     fn no_attention_when_all_is_well() {
-        assert!(attention_items(&status("idle", vec![], false), &[], &[]).is_empty());
+        assert!(attention_items(&status("idle", vec![], false), &[], &[], &[]).is_empty());
         let mut s = status("idle", vec![], false);
         s.vfs = Some(vfs("virtual", true, None));
         s.last_error = Some("  ".into());
-        assert!(attention_items(&s, &[], &[]).is_empty());
+        assert!(attention_items(&s, &[], &[], &[]).is_empty());
     }
 
     #[test]
     fn resolved_conflicts_are_not_listed() {
         let s = status("idle", vec![], false);
-        assert!(attention_items(&s, &[conflict(1, "a", 1), conflict(2, "b", 2)], &[]).is_empty());
+        assert!(attention_items(&s, &[conflict(1, "a", 1), conflict(2, "b", 2)], &[], &[]).is_empty());
     }
 
     #[test]
     fn no_mount_attention_for_a_plain_folder_or_an_old_daemon() {
         let mut s = status("idle", vec![], false);
         s.vfs = None;
-        assert!(attention_items(&s, &[], &[]).is_empty());
+        assert!(attention_items(&s, &[], &[], &[]).is_empty());
         s.vfs = Some(vfs("plain", false, Some("switched-off")));
-        assert!(attention_items(&s, &[], &[]).is_empty());
+        assert!(attention_items(&s, &[], &[], &[]).is_empty());
         for r in ["starting", "moving"] {
             s.vfs = Some(vfs("virtual", false, Some(r)));
-            assert!(attention_items(&s, &[], &[]).is_empty());
+            assert!(attention_items(&s, &[], &[], &[]).is_empty());
         }
     }
 
@@ -1776,10 +1823,10 @@ mod tests {
         let mut v = vfs("virtual", false, Some("move-failed"));
         v.drive_move = Some(crate::DriveMove { actions: vec!["retry".into()], ..Default::default() });
         s.vfs = Some(v);
-        assert_eq!(attention_items(&s, &[], &[]), vec![Attention::StoppedMove]);
+        assert_eq!(attention_items(&s, &[], &[], &[]), vec![Attention::StoppedMove]);
         // In plain mode, and without the move's details
         s.vfs = Some(vfs("plain", false, Some("move-failed")));
-        assert_eq!(attention_items(&s, &[], &[]), vec![Attention::StoppedMove]);
+        assert_eq!(attention_items(&s, &[], &[], &[]), vec![Attention::StoppedMove]);
     }
 
     #[test]
@@ -1788,15 +1835,15 @@ mod tests {
         let mut v = vfs("virtual", true, None);
         v.drive_move = Some(crate::DriveMove { actions: vec!["retry".into()], ..Default::default() });
         s.vfs = Some(v.clone());
-        assert_eq!(attention_items(&s, &[], &[]), vec![Attention::StoppedMove]);
+        assert_eq!(attention_items(&s, &[], &[], &[]), vec![Attention::StoppedMove]);
         // With only its error, too
         v.drive_move = Some(crate::DriveMove { error: Some("Permission denied".into()), ..Default::default() });
         s.vfs = Some(v.clone());
-        assert_eq!(attention_items(&s, &[], &[]), vec![Attention::StoppedMove]);
+        assert_eq!(attention_items(&s, &[], &[], &[]), vec![Attention::StoppedMove]);
         // Neither actions nor an error: nothing to do about it
         v.drive_move = Some(crate::DriveMove::default());
         s.vfs = Some(v);
-        assert!(attention_items(&s, &[], &[]).is_empty());
+        assert!(attention_items(&s, &[], &[], &[]).is_empty());
     }
 
     #[test]
@@ -1806,7 +1853,7 @@ mod tests {
         v.drive_move = Some(crate::DriveMove { actions: vec!["retry".into()], ..Default::default() });
         s.vfs = Some(v);
         assert_eq!(
-            attention_items(&s, &[], &[]),
+            attention_items(&s, &[], &[], &[]),
             vec![
                 Attention::StoppedMove,
                 Attention::DriveNotMounted { message: "Virtual drive: ejected".into(), can_mount: true },
@@ -1819,7 +1866,7 @@ mod tests {
         let mut s = status("idle", vec![], false);
         s.vfs = Some(vfs("virtual", false, None));
         assert_eq!(
-            attention_items(&s, &[], &[]),
+            attention_items(&s, &[], &[], &[]),
             vec![Attention::DriveNotMounted { message: "Virtual drive: not mounted".into(), can_mount: false }]
         );
     }
@@ -1828,9 +1875,9 @@ mod tests {
     fn last_error_is_listed_only_when_files_are_not_missing() {
         let mut s = status("idle", vec![], false);
         s.last_error = Some("boom".into());
-        assert_eq!(attention_items(&s, &[], &[]), vec![Attention::LastError("boom".into())]);
+        assert_eq!(attention_items(&s, &[], &[], &[]), vec![Attention::LastError("boom".into())]);
         s.files_missing = Some(missing());
-        assert_eq!(attention_items(&s, &[], &[]), vec![Attention::FilesMissing]);
+        assert_eq!(attention_items(&s, &[], &[], &[]), vec![Attention::FilesMissing]);
     }
 
     fn mismatch() -> crate::AccountMismatch {
@@ -1843,13 +1890,13 @@ mod tests {
         let mut s = status("error", vec![], false);
         s.account_mismatch = Some(mismatch());
         s.last_error = Some("You signed in to a different Proton account.".into());
-        assert_eq!(attention_items(&s, &[], &[]), vec![Attention::AccountMismatch]);
+        assert_eq!(attention_items(&s, &[], &[], &[]), vec![Attention::AccountMismatch]);
 
         s.files_missing = Some(missing());
         s.vfs = Some(vfs("virtual", false, Some("ejected")));
         s.stats.error_items = 1;
         assert_eq!(
-            attention_items(&s, &[conflict(4, "a", 0)], &[]),
+            attention_items(&s, &[conflict(4, "a", 0)], &[], &[]),
             vec![
                 Attention::AccountMismatch,
                 Attention::FilesMissing,
@@ -1864,7 +1911,7 @@ mod tests {
     fn another_accounts_records_count_as_a_problem_in_the_status() {
         let mut s = status("error", vec![], false);
         s.account_mismatch = Some(mismatch());
-        let n = attention_items(&s, &[], &[]).len();
+        let n = attention_items(&s, &[], &[], &[]).len();
         let r = status_summary(&s, true, false, n, 0);
         assert_eq!(r.headline, "1 problem needs you");
         assert_eq!(r.tone, Tone::Attention);
@@ -1874,7 +1921,7 @@ mod tests {
     fn failed_items_come_from_stats() {
         let mut s = status("idle", vec![], false);
         s.stats.error_items = 2;
-        assert_eq!(attention_items(&s, &[], &[]), vec![Attention::FailedItems(2)]);
+        assert_eq!(attention_items(&s, &[], &[], &[]), vec![Attention::FailedItems(2)]);
     }
 
     #[test]

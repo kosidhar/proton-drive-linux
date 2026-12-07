@@ -61,6 +61,9 @@ export interface ControlServerOptions {
         | 'listCutShort'
         | 'uploadCutShort'
         | 'putBackCutShort'
+        | 'listNameHolds'
+        | 'uploadNameHeld'
+        | 'keepNameHeld'
     >;
     // What the file manager extension reads: where the drive is, the states of a folder's items, and what changes (see
     // fileManagerRoutes.ts)
@@ -437,6 +440,32 @@ async function cutShortRoute(req: Request, route: string, engine: DriveEngine): 
 
 const CUT_SHORT_ROUTES: readonly string[] = ['/cut-short', '/cut-short/upload', '/cut-short/restore'];
 
+// The copies kept here after a collaborator renamed their items in Proton Drive to names that can't be ones here, held from
+// uploading until the user decides (#541): GET /name-holds lists them, { items: [{ relPath, type, detectedAt }] }; POST
+// /name-holds/upload {paths} lets each upload as a new item (Upload as new); POST /name-holds/keep {paths} keeps each
+// only here (Keep only here). A path that isn't held is skipped. { ok: true }; 400 { error, code: 'EINVAL' } for a
+// malformed request; 500 { error, code } when it failed. Never reachable from the TCP API.
+async function nameHoldsRoute(req: Request, route: string, engine: DriveEngine): Promise<Response> {
+    if (route === '/name-holds') {
+        if (req.method !== 'GET') return jsonError('Method not allowed', 405);
+        return Response.json({ items: engine.listNameHolds() });
+    }
+    if (req.method !== 'POST') return jsonError('Method not allowed', 405);
+    const body = await jsonBody(req);
+    const paths = body?.paths;
+    if (!Array.isArray(paths) || !paths.every((p) => typeof p === 'string')) {
+        return Response.json({ error: 'paths must be a list of paths', code: 'EINVAL' }, { status: 400 });
+    }
+    try {
+        await (route === '/name-holds/upload' ? engine.uploadNameHeld(paths as string[]) : engine.keepNameHeld(paths as string[]));
+        return Response.json({ ok: true });
+    } catch (err) {
+        return Response.json({ error: messageOf(err), code: err instanceof DriveOpError ? err.code : 'EIO' }, { status: 500 });
+    }
+}
+
+const NAME_HOLD_ROUTES: readonly string[] = ['/name-holds', '/name-holds/upload', '/name-holds/keep'];
+
 // GET /vfs/space: the account's storage for the drive helper's statfs (#181), { space: { usedSpace, maxSpace } }, or
 // { space: null } while it isn't known; the helper then reports the local disk
 async function spaceRoute(req: Request, space: ControlServerOptions['space']): Promise<Response> {
@@ -618,6 +647,9 @@ export async function startControlServer(opts: ControlServerOptions): Promise<{ 
             }
             if (CUT_SHORT_ROUTES.includes(url.pathname)) {
                 return cutShortRoute(req, url.pathname, engine);
+            }
+            if (NAME_HOLD_ROUTES.includes(url.pathname)) {
+                return nameHoldsRoute(req, url.pathname, engine);
             }
             if (url.pathname === '/vfs/mount') {
                 return mountRoute(req, opts.mountAgain);

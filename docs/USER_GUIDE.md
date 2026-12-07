@@ -125,7 +125,10 @@ Files downloads more than 20 files in a minute, for example a code indexer or `r
   - whether everything is in sync, and what needs you: conflicts, missing files, a drive that isn't mounted, or being
     signed in to a different Proton account than your files were synced with;
   - what is uploading or downloading;
-  - your storage, with **Open in Files** and **Free up space…** for the whole drive.
+  - your storage, with **Open in Files** and **Free up space…** for the whole drive;
+  - an item someone you share with renamed, in Proton Drive, to a name Linux can't use (a `/` in it, `..`, or too
+    long): your copy stays on this computer and isn't uploaded until you choose **Upload as new** or **Keep only
+    here**. Renaming or moving it yourself lets it upload from its new place.
 - **Shared:** everything you share, with its link, password, expiry and people, and quick actions for each.
 - **Shared with me:** invitations to accept or decline, and the items others shared with you, which you can open,
   download or leave. With the virtual drive, they are in the drive too, in a **Shared with me** folder at its top,

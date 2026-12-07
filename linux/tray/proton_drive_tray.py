@@ -278,6 +278,8 @@ def problem_count(status: dict) -> int:
     count += int(stats.get("unresolvedConflicts") or 0)
     held = int(stats.get("cutShortFiles") or 0)
     count += held if held <= 3 else 1
+    # Copies held after a rename to a name this computer can't use: one row each (#541)
+    count += int(stats.get("nameHolds") or 0)
     if int(stats.get("errorItems") or 0) > 0:
         count += 1
     if not status.get("filesMissing") and not status.get("accountMismatch") and str(status.get("lastError") or "").strip():

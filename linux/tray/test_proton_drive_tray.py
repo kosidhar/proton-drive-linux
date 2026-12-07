@@ -573,6 +573,12 @@ class ProblemCountTest(unittest.TestCase):
         self.assertEqual(tray.problem_count(status(stats=stats)), 4)
         self.assertEqual(tray.problem_count(status(stats={"unresolvedConflicts": 1})), 1)
 
+    def test_problem_count_counts_each_copy_held_after_a_rename(self):
+        # #541: the app lists each copy held after a rename to a name this computer can't use on its own row
+        for held in (0, 1, 2, 5):
+            stats = {"unresolvedConflicts": 0, "errorItems": 0, "nameHolds": held}
+            self.assertEqual(tray.problem_count(status(stats=stats)), held, held)
+
     def test_nothing_wrong(self):
         self.assertEqual(tray.problem_count(status()), 0)
 
