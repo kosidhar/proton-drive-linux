@@ -6529,6 +6529,9 @@ export class ProtonDriveSyncEngine {
         const targetOtherKind = otherKindAt(target, targetEntry);
         const targetOwnUid = targetRecord?.nodeUid ?? nodeUidOf(targetOtherKind ? null : targetEntry);
         const targetDisowned = targetOtherKind !== null && targetOwnUid !== null && this.isAtOrIn(targetOwnUid, targetOtherKind);
+        // Nor is a recorded node another device has moved away from toRel the file replaced here (#480): it stays where
+        // it is now, with its content, and what replaces it is a new item (or the source, moved onto the name)
+        const targetMovedAway = targetOwnUid !== null && this.movedAwayFrom(targetOwnUid, toRel);
         const parentRel = parentOf(toRel);
         const parent = parentRel === '' ? null : lstatSync(localPathIn(root, parentRel), { throwIfNoEntry: false });
         if (parentRel !== '' && (parent ? !parent.isDirectory() : this.liveIndexEntry(parentRel)?.type !== 'folder')) {
@@ -6545,7 +6548,7 @@ export class ProtonDriveSyncEngine {
         if (targetCollides && sourceUid !== null) {
             throw new DriveOpError('EEXIST', `Already exists: ${toRel}`);
         }
-        const targetUid = !replacing || ignoredTo || targetCollides || targetDisowned ? null : targetOwnUid;
+        const targetUid = !replacing || ignoredTo || targetCollides || targetDisowned || targetMovedAway ? null : targetOwnUid;
         if (replacing) {
             // Only a file on this computer replaces, and only a file
             const targetIsFile = target ? target.isFile() : (targetRecord?.type ?? targetEntry?.type) === 'file';
@@ -7011,7 +7014,10 @@ export class ProtonDriveSyncEngine {
                         this.index.removeSubtree(uid);
                     }
                     for (const [uid, where] of toTrash) {
-                        this.journal.enqueue({ kind: 'trash', nodeUid: uid, path: where }, cloudPaths.get(uid));
+                        this.journal.enqueue(
+                            { kind: 'trash', nodeUid: uid, path: where, ...(onlyIfEmpty ? { onlyIfEmpty: true } : {}) },
+                            cloudPaths.get(uid),
+                        );
                     }
                     this.applyPendingOpsToIndex();
                 })();
@@ -7999,6 +8005,30 @@ export class ProtonDriveSyncEngine {
                         : 'Not moved to Proton Drive Trash: it is no longer at that path in Proton Drive',
             });
             return 'next';
+        }
+        // A folder an rmdir took away was empty then, but only with what was queued before it: a move out of it given up
+        // on since leaves its item in it (#477), and another device can have added one. Never trashed with something in
+        // it: it stays, shown again with what it holds.
+        if (op.onlyIfEmpty && node.type === NodeType.Folder) {
+            let children: NodeEntity[];
+            try {
+                children = await listFolderChildren(this.sdk, node);
+            } catch (error: unknown) {
+                return this.replayFailed(op, op.path, error);
+            }
+            if (children.length > 0) {
+                this.journal.complete(op.id);
+                this.onlineOnlyCrawlDue = true;
+                this.indexFromCloud(node);
+                this.recordListing(node, op.path, children);
+                this.logger.warn(`Not trashing ${op.path}: it isn't empty in Proton Drive, so it stays there`);
+                this.stateDb.logActivity({
+                    action: 'sync',
+                    localRelPath: op.path,
+                    details: "Not moved to Proton Drive Trash: it isn't empty in Proton Drive, so it stays there",
+                });
+                return 'next';
+            }
         }
         try {
             for await (const result of this.sdk.trashNodes([op.nodeUid])) {

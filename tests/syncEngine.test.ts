@@ -9598,6 +9598,71 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
                     expect(d.nodes.get('vol~Cloud/a.txt')?.parentUid).toBe('vol~Other');
                 });
             });
+
+            // #477: an rmdir that succeeds because a move of the folder's last child out of it is pending queues the
+            // folder's trash behind that move. If the move is given up on, the child stays in the folder in Proton
+            // Drive: the trash, sent next, must not take it to the trash with the folder.
+            describe('a move out of the folder given up on after the rmdir succeeded (#477)', () => {
+                const movedOutThenRmdir = async (refusal: () => Error) => {
+                    const d = setup();
+                    d.add('Cloud/a.txt', 'a');
+                    d.add('Other');
+                    await d.engine.reconcileNow();
+                    // Unreachable at first, so the move is still pending when the rmdir comes; refused after it
+                    let tries = 0;
+                    (d.sdk as any).moveNodes = async function* () {
+                        tries += 1;
+                        yield { uid: 'vol~Cloud/a.txt', ok: false, error: tries === 1 ? new ConnectionError('offline') : refusal() };
+                    };
+                    await d.engine.renameItem('Cloud/a.txt', 'Other/a.txt');
+                    await (d.engine as any).replayRun;
+                    expect(tries).toBe(1);
+                    expect(await rmdir(d)).toBeNull();
+                    expect(d.journal()).toMatchObject([
+                        { kind: 'move', nodeUid: 'vol~Cloud/a.txt', toPath: 'Other/a.txt' },
+                        { kind: 'trash', nodeUid: 'vol~Cloud', path: 'Cloud' },
+                    ]);
+                    for (let i = 0; i < 10 && d.journal().length > 0; i += 1) {
+                        await d.engine.replayRemoteOps();
+                    }
+                    expect(d.journal()).toEqual([]);
+                    return d;
+                };
+
+                for (const [what, refusal] of [
+                    ['refused for good', () => new APIHTTPError('Unprocessable Entity', 422)],
+                    ['refused as invalid', () => new ValidationError('Invalid name')],
+                ] as const) {
+                    test(`${what}: the folder isn't trashed with the child in it, and shows again with it`, async () => {
+                        const d = await movedOutThenRmdir(refusal);
+                        expect(d.calls.trashed).toEqual([]);
+                        expect(d.nodes.has('vol~Cloud')).toBe(true);
+                        expect(d.nodes.get('vol~Cloud/a.txt')?.parentUid).toBe('vol~Cloud');
+                        expect(d.engine.remoteIndex.getByUid('vol~Cloud')?.relPath).toBe('Cloud');
+                        expect(d.engine.remoteIndex.getByUid('vol~Cloud/a.txt')?.relPath).toBe('Cloud/a.txt');
+                        await d.engine.reconcileNow();
+                        await d.engine.reconcileNow();
+                        expect(d.calls.trashed).toEqual([]);
+                        expect(d.nodes.get('vol~Cloud/a.txt')?.content).toBe('a');
+                        expect(d.nodes.get('vol~Cloud/a.txt')?.parentUid).toBe('vol~Cloud');
+                        expect(d.named('vol~Other', 'a.txt')).toEqual([]);
+                        await d.expectEveryRecordHasItsFile();
+                    });
+                }
+
+                test('control: a move out that goes through leaves the folder empty, and the rmdir trashes it', async () => {
+                    const d = setup();
+                    d.add('Cloud/a.txt', 'a');
+                    d.add('Other');
+                    await d.engine.reconcileNow();
+                    await d.engine.renameItem('Cloud/a.txt', 'Other/a.txt');
+                    expect(await rmdir(d)).toBeNull();
+                    await d.engine.replayRemoteOps();
+                    expect(d.journal()).toEqual([]);
+                    expect(d.calls.trashed).toEqual([['vol~Cloud']]);
+                    expect(d.nodes.get('vol~Cloud/a.txt')?.parentUid).toBe('vol~Other');
+                });
+            });
         });
 
         // #454: a delete through the drive trashes the node a record (or an edit baseline) names only where the remote
@@ -10508,6 +10573,76 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
                     expect(d.calls.renamed).toEqual([{ uid: 'vol~Docs/a.txt', name: 'd.txt' }]);
                     expect(d.calls.trashed).toEqual([]);
                     expect(stateDb.getItemByPath('Docs/d.txt')?.nodeUid).toBe('vol~Docs/a.txt');
+                    await d.expectEveryRecordHasItsFile();
+                });
+            });
+
+            // #480: a replacing rename over a file whose recorded node another device has moved away doesn't keep that
+            // node's identity: what replaces it is a new item (or the source moved there), and the moved node stays
+            // where it is with its content.
+            describe('a replacing rename over a target node another device has moved away (#480)', () => {
+                test('the moved node keeps its content and the source moves onto the name', async () => {
+                    const d = setup();
+                    d.add('Docs/a.txt', 'a');
+                    d.add('Docs/b.txt', 'b');
+                    await pinnedAndSynced(d, d.add('Docs').uid);
+                    movedByAnotherDevice(d, 'vol~Docs/b.txt', { name: 'd.txt' });
+                    d.nodes.set('vol~Docs/b.txt', { ...d.nodes.get('vol~Docs/b.txt')!, content: 'theirs' });
+                    const w = journalling(d);
+
+                    await d.engine.renameItem('Docs/a.txt', 'Docs/b.txt');
+
+                    expect(w.journalled()).toMatchObject([{ kind: 'rename', nodeUid: 'vol~Docs/a.txt', toPath: 'Docs/b.txt' }]);
+                    expect(stateDb.getItemByPath('Docs/b.txt')?.nodeUid).toBe('vol~Docs/a.txt');
+                    await d.engine.replayRemoteOps();
+                    await d.engine.reconcileNow();
+                    await d.engine.reconcileNow();
+                    expect(d.calls.trashed).toEqual([]);
+                    expect(d.nodes.get('vol~Docs/b.txt')?.content).toBe('theirs');
+                    expect(d.nameOf(d.nodes.get('vol~Docs/b.txt')!)).toBe('d.txt');
+                    expect(d.nodes.get('vol~Docs/a.txt')?.content).toBe('a');
+                    expect(d.nameOf(d.nodes.get('vol~Docs/a.txt')!)).toBe('b.txt');
+                    expect(await readFile(d.local('Docs/b.txt'), 'utf8')).toBe('a');
+                    expect(d.engine.remoteIndex.getByUid('vol~Docs/b.txt')?.relPath).toBe('Docs/d.txt');
+                    await d.expectEveryRecordHasItsFile();
+                });
+
+                test('a file only here replacing it uploads as new and leaves the moved node untouched', async () => {
+                    const d = setup();
+                    d.add('Docs/b.txt', 'b');
+                    await pinnedAndSynced(d, d.add('Docs').uid);
+                    await writeFile(d.local('Docs/new.tmp'), 'mine');
+                    movedByAnotherDevice(d, 'vol~Docs/b.txt', { name: 'd.txt' });
+                    d.nodes.set('vol~Docs/b.txt', { ...d.nodes.get('vol~Docs/b.txt')!, content: 'theirs' });
+
+                    await d.engine.renameItem('Docs/new.tmp', 'Docs/b.txt');
+
+                    expect(stateDb.getItemByPath('Docs/b.txt')).toBeNull();
+                    await d.engine.replayRemoteOps();
+                    await d.engine.reconcileNow();
+                    await d.engine.reconcileNow();
+                    expect(d.calls.trashed).toEqual([]);
+                    expect(d.nodes.get('vol~Docs/b.txt')?.content).toBe('theirs');
+                    expect(d.nameOf(d.nodes.get('vol~Docs/b.txt')!)).toBe('d.txt');
+                    const uploaded = d.named('vol~Docs', 'b.txt');
+                    expect(uploaded.map((n) => n.content)).toEqual(['mine']);
+                    expect(stateDb.getItemByPath('Docs/b.txt')?.nodeUid).toBe(uploaded[0]!.uid);
+                    await d.expectEveryRecordHasItsFile();
+                });
+
+                test('control: a target still in place keeps its identity and gets the new content as a revision', async () => {
+                    const d = setup();
+                    d.add('Docs/b.txt', 'b');
+                    await pinnedAndSynced(d, d.add('Docs').uid);
+                    await writeFile(d.local('Docs/new.tmp'), 'mine');
+
+                    await d.engine.renameItem('Docs/new.tmp', 'Docs/b.txt');
+
+                    expect(stateDb.getItemByPath('Docs/b.txt')?.nodeUid).toBe('vol~Docs/b.txt');
+                    await d.engine.reconcileNow();
+                    expect(d.calls.trashed).toEqual([]);
+                    expect(d.nodes.get('vol~Docs/b.txt')?.content).toBe('mine');
+                    expect(d.named('vol~Docs', 'b.txt')).toHaveLength(1);
                     await d.expectEveryRecordHasItsFile();
                 });
             });
