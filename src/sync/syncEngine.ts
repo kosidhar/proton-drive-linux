@@ -54,6 +54,7 @@ import { entryFromNode, RemoteIndex, type RemoteIndexEntry } from './remoteIndex
 import { type RemoteOp, RemoteOpsJournal } from './remoteOps';
 import type { ConflictRecord, CutShortFile, EditBaseline, SyncedItemRecord, SyncSettings, SyncStateDatabase } from './syncStateDb';
 import { forgetFailedThumbnail } from './thumbnailCache';
+import { UnsafeNamedNodes } from './unsafeNamedNodes';
 
 export { DriveOpError, type DriveOpErrorCode, type VfsEntry } from './driveOps';
 
@@ -463,6 +464,7 @@ export class ProtonDriveSyncEngine {
     private workSince = new Map<number, number>();
     private readonly index: RemoteIndex;
     private readonly docs: DocNodes;
+    private readonly unsafeNamed: UnsafeNamedNodes;
     private readonly policy: AvailabilityPolicy;
     // What changed, for the file manager's emblems (see StateEvents and the control socket's /fm/events)
     readonly stateEvents: StateEvents;
@@ -665,7 +667,11 @@ export class ProtonDriveSyncEngine {
         this.sdk = watchCloudChanges(sdk, this.ownChanges);
         this.index = new RemoteIndex(this.stateDb.connection);
         this.docs = new DocNodes(this.stateDb.connection);
-        this.index.onFoldersRemoved = (uids) => this.docs.removeInFolders(uids); // #436
+        this.unsafeNamed = new UnsafeNamedNodes(this.stateDb.connection);
+        this.index.onFoldersRemoved = (uids) => {
+            this.docs.removeInFolders(uids); // #436
+            this.unsafeNamed.removeInFolders(uids);
+        };
         this.policy = new AvailabilityPolicy(this.stateDb.connection, this.index);
         this.localChangeSlots = new Slots(options.localChangeConcurrency ?? LOCAL_CHANGE_CONCURRENCY);
         this.listingsAhead = options.listingsAhead?.count ?? LISTINGS_AHEAD;
@@ -4110,6 +4116,7 @@ export class ProtonDriveSyncEngine {
             this.givenUpMoves.delete(event.nodeUid);
             this.index.removeSubtree(event.nodeUid);
             this.touchDocFolders([this.docs.remove(event.nodeUid)]);
+            this.unsafeNamed.remove(event.nodeUid);
             const tracked = this.stateDb.getItemByNodeUid(event.nodeUid);
             // One with a rename or move through the drive on its way is left to its replay, which keeps its local copy
             if (tracked && !this.awaitsRemoteOp(tracked.localRelPath, event.nodeUid)) {
@@ -4124,6 +4131,7 @@ export class ProtonDriveSyncEngine {
                 this.givenUpMoves.delete(event.nodeUid);
                 this.index.removeSubtree(event.nodeUid);
                 this.touchDocFolders([this.docs.remove(event.nodeUid)]);
+                this.unsafeNamed.remove(event.nodeUid);
                 const tracked = this.stateDb.getItemByNodeUid(event.nodeUid);
                 if (tracked && !this.awaitsRemoteOp(tracked.localRelPath, event.nodeUid)) {
                     await this.removeAfterCloudDelete(tracked.localRelPath, 'trashed');
@@ -6822,11 +6830,14 @@ export class ProtonDriveSyncEngine {
         // Everything else in a folder being deleted goes to the Proton Drive trash, item by item.
         const collisions = ignored || onlyIfEmpty ? [] : await this.collisionsAt(relPath, entry, local);
         const collision = collisions.length > 0;
+        // What the drive never showed, as its name can't be one here (#536), stays in Proton Drive with the folders it is
+        // in, as in a plain sync folder (#545): the user never saw it
+        const keptForNames = ignored || onlyIfEmpty || otherKind || otherNode ? [] : this.foldersHoldingUnsafeNames(relPath);
         const toTrash =
             ignored || (collision && otherNode)
                 ? new Map<string, string>()
-                : collision
-                  ? this.trashTargetsKeeping(relPath, collisions)
+                : collision || keptForNames.length > 0
+                  ? this.trashTargetsKeeping(relPath, collisions, keptForNames)
                   : this.trashTargets(relPath, otherNode ? null : ownEntry);
         const keptCloud = otherKind ?? otherNode;
         for (const kept of keptCloud ? this.index.listSubtree(keptCloud.relPath) : []) {
@@ -6968,6 +6979,9 @@ export class ProtonDriveSyncEngine {
                     : `Proton Drive keeps ${movedPlaces.length === 1 ? 'it' : 'them'} at ${listNames(movedPlaces)}`,
             );
         }
+        if (keptForNames.length > 0) {
+            notes.push("what in it has a name this computer can't use stays in Proton Drive, with the folders it is in");
+        }
         if (otherKind) {
             notes.push(`the ${otherKind.type} Proton Drive has at that name stays`);
         } else if (otherNode) {
@@ -7073,10 +7087,11 @@ export class ProtonDriveSyncEngine {
     // What goes to the Proton Drive trash for a delete of relPath that keeps the cloud files of the collisions in it, and
     // the folders they are in: everything else in those folders, item by item (as trashTargets otherwise), and whatever
     // a pending move puts in it
-    private trashTargetsKeeping(relPath: string, collisions: string[]): Map<string, string> {
+    private trashTargetsKeeping(relPath: string, collisions: string[], keptFolders: string[] = []): Map<string, string> {
         const targets = new Map<string, string>();
         const latest = new Map(this.latestOpPerNode().map((op) => [op.nodeUid, op]));
-        const holdsCollision = (folderRel: string) => collisions.some((rel) => rel.startsWith(`${folderRel}/`));
+        const holdsCollision = (folderRel: string) =>
+            collisions.some((rel) => rel.startsWith(`${folderRel}/`)) || keptFolders.some((rel) => isSameOrUnder(rel, folderRel));
         const visit = (folderRel: string) => {
             for (const child of this.index.listChildren(folderRel)) {
                 if (takesAway(latest.get(child.uid), child) || collisions.includes(child.relPath)) {
@@ -7094,11 +7109,27 @@ export class ProtonDriveSyncEngine {
         };
         visit(relPath);
         for (const op of latest.values()) {
-            if (op.kind !== 'trash' && op.toPath.startsWith(`${relPath}/`) && !targets.has(op.nodeUid)) {
+            if (op.kind === 'trash' || !op.toPath.startsWith(`${relPath}/`) || targets.has(op.nodeUid)) {
+                continue;
+            }
+            // Not one that is, or holds, what stays: visit went into it already, as the index has it where it is going (#484)
+            if (!collisions.includes(op.toPath) && !holdsCollision(op.toPath)) {
                 targets.set(op.nodeUid, op.toPath);
             }
         }
         return targets;
+    }
+
+    // The folders at or under relPath, as the remote index has them, that hold a node left out for its name (#536, #545)
+    private foldersHoldingUnsafeNames(relPath: string): string[] {
+        const kept: string[] = [];
+        for (const uid of this.unsafeNamed.foldersHolding()) {
+            const at = this.index.getByUid(uid);
+            if (at && at.type === 'folder' && isSameOrUnder(at.relPath, relPath)) {
+                kept.push(at.relPath);
+            }
+        }
+        return kept;
     }
 
     // Whether a recorded item is in a conflict waiting for the user (prompt)
@@ -9008,6 +9039,11 @@ export class ProtonDriveSyncEngine {
                         const rec = docRecordOf(child, folder.uid);
                         return rec ? [rec] : [];
                     }),
+                );
+                // And what has a name that can't be one here, which a delete through the drive keeps (#545)
+                this.unsafeNamed.replaceChildren(
+                    folder.uid,
+                    children.filter((child) => syncableName(child) === null).map((child) => child.uid),
                 );
             });
             const batch = this.passSkippedNames === null ? new SkippedNamesBatch() : undefined;
