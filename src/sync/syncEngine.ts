@@ -7109,7 +7109,11 @@ export class ProtonDriveSyncEngine {
         };
         visit(relPath);
         for (const op of latest.values()) {
-            if (op.kind !== 'trash' && op.toPath.startsWith(`${relPath}/`) && !targets.has(op.nodeUid)) {
+            if (op.kind === 'trash' || !op.toPath.startsWith(`${relPath}/`) || targets.has(op.nodeUid)) {
+                continue;
+            }
+            // Not one that is, or holds, what stays: visit went into it already, as the index has it where it is going (#484)
+            if (!collisions.includes(op.toPath) && !holdsCollision(op.toPath)) {
                 targets.set(op.nodeUid, op.toPath);
             }
         }

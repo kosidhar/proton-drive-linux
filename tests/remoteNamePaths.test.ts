@@ -511,6 +511,26 @@ describe('names from Proton Drive that would leave the sync folder (#536)', () =
                     await d.engine.stop();
                 });
 
+                test('a folder moved into it through the drive, its move still on its way, stays with what it holds (#545, #484)', async () => {
+                    const d = await setup();
+                    d.add('Proj/a.txt', 'a');
+                    d.add('Away/b.txt', 'b');
+                    d.add('top.txt', 'top');
+                    const away = d.nodes.get(d.uid('Away'))!;
+                    d.addNode('vol~away-evil', away.uid, '../x', 'never here');
+                    await d.engine.reconcileNow();
+
+                    await d.engine.renameItem('Away', 'Proj/Away');
+                    await d.engine.deleteItem('Proj', { trash: true });
+                    await d.engine.replayRemoteOps();
+
+                    expect(d.calls.trashed.flat().sort()).toEqual([d.uid('Proj/a.txt'), d.uid('Away/b.txt')].sort());
+                    for (const uid of [away.uid, 'vol~away-evil']) {
+                        expect([uid, d.nodes.get(uid)?.trashTime ?? null]).toEqual([uid, null]);
+                    }
+                    await d.engine.stop();
+                });
+
                 test('once such an item is renamed to a name that can be one here, the folder goes whole (#545)', async () => {
                     const d = await setup();
                     d.add('Proj/a.txt', 'a');
