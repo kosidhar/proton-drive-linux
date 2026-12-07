@@ -55,6 +55,17 @@ export interface CutShortFile {
     detectedAt: number;
 }
 
+// A local copy kept after a collaborator renamed or moved its item in Proton Drive to a name that can't be one here
+// (#536): it is no longer that item's, and isn't uploaded as a new item, nor is anything in it, until the user chooses
+// Upload as new or Keep only here (#541). A collaborator renaming it there over and over would otherwise have it upload
+// again each time. Kept means the user chose to keep it only on this computer: it stays held, off the list.
+export interface NameHold {
+    relPath: string;
+    type: 'file' | 'folder';
+    detectedAt: number;
+    kept: boolean;
+}
+
 export interface ConflictRecord {
     id: number;
     localRelPath: string;
@@ -289,6 +300,15 @@ export class SyncStateDatabase {
                 size INTEGER NOT NULL,
                 mtimeMs INTEGER NOT NULL,
                 detectedAt INTEGER NOT NULL
+            )
+        `);
+
+        this.db.run(`
+            CREATE TABLE IF NOT EXISTS name_holds (
+                relPath TEXT PRIMARY KEY,
+                type TEXT NOT NULL,
+                detectedAt INTEGER NOT NULL,
+                kept INTEGER NOT NULL DEFAULT 0
             )
         `);
     }
@@ -720,6 +740,69 @@ export class SyncStateDatabase {
         }
     }
 
+    // Holds a copy kept after a rename to a name that can't be one here (see NameHold), on the list for the user; any
+    // hold under it goes, as this one covers it
+    holdForName(hold: { relPath: string; type: 'file' | 'folder'; detectedAt: number }): void {
+        this.db.transaction(() => {
+            this.dropNameHolds(hold.relPath);
+            this.db
+                .query('INSERT INTO name_holds (relPath, type, detectedAt, kept) VALUES ($relPath, $type, $detectedAt, 0)')
+                .run({ $relPath: hold.relPath, $type: hold.type, $detectedAt: Math.round(hold.detectedAt) });
+        })();
+    }
+
+    // In the order they were found, then by path; kept ones too only when asked for
+    listNameHolds(opts: { kept?: boolean } = {}): NameHold[] {
+        const rows = this.db
+            .query(`SELECT * FROM name_holds ${opts.kept ? '' : 'WHERE kept = 0'} ORDER BY detectedAt ASC, relPath ASC`)
+            .all() as Array<Omit<NameHold, 'kept'> & { kept: number }>;
+        return rows.map((row) => ({ ...row, kept: row.kept !== 0 }));
+    }
+
+    // Whether a path is held, or is in a folder that is: nothing there uploads as new
+    nameHeld(relPath: string): boolean {
+        return (
+            this.db
+                .query("SELECT 1 FROM name_holds WHERE relPath = $p OR substr($p, 1, length(relPath) + 1) = relPath || '/' LIMIT 1")
+                .get({ $p: relPath }) !== null
+        );
+    }
+
+    // The holds at a path and under it
+    dropNameHolds(relPath: string): void {
+        this.db.query(`DELETE FROM name_holds WHERE ${selfOrDescendantWhere('relPath')}`).run(selfOrDescendant(relPath));
+    }
+
+    // Keep only here: held still, and off the list
+    keepNameHold(relPath: string): void {
+        this.db.query('UPDATE name_holds SET kept = 1 WHERE relPath = $relPath').run({ $relPath: relPath });
+    }
+
+    // The holds at a path and under it now go with what is at toRel; any that were there go, as that content is gone
+    moveNameHolds(fromRel: string, toRel: string): void {
+        if (fromRel === toRel) {
+            return;
+        }
+        this.db.transaction(() => {
+            this.dropNameHolds(toRel);
+            this.db
+                .query(
+                    `UPDATE name_holds SET relPath = $toRel || substr(relPath, length($fromRel) + 1)
+                     WHERE ${selfOrDescendantWhere('relPath')}`,
+                )
+                .run({ $toRel: toRel, $fromRel: fromRel, ...selfOrDescendant(fromRel) });
+        })();
+    }
+
+    // Drops the holds of copies that are gone from here (exists says whether a path still has one)
+    dropStaleNameHolds(exists: (relPath: string) => boolean): void {
+        for (const { relPath } of this.listNameHolds({ kept: true })) {
+            if (!exists(relPath)) {
+                this.db.query('DELETE FROM name_holds WHERE relPath = $relPath').run({ $relPath: relPath });
+            }
+        }
+    }
+
     // Drops the holds of files that are gone (exists says whether a path still has its file)
     dropStaleCutShort(exists: (relPath: string) => boolean): void {
         for (const { relPath } of this.listCutShort()) {
@@ -1030,6 +1113,8 @@ export class SyncStateDatabase {
         errorItems: number;
         // Files the drive's disk guard cut short, held from uploading (#300)
         cutShortFiles: number;
+        // Copies kept after a rename to a name that can't be one here, waiting for the user (#541)
+        nameHolds: number;
     } {
         const filesRow = this.db
             .query("SELECT COUNT(*) as count, COALESCE(SUM(size), 0) as bytes FROM synced_items WHERE type = 'file'")
@@ -1044,6 +1129,7 @@ export class SyncStateDatabase {
             .query("SELECT COUNT(*) as count FROM synced_items WHERE syncStatus = 'error'")
             .get() as { count: number };
         const cutShortRow = this.db.query('SELECT COUNT(*) as count FROM cut_short_files').get() as { count: number };
+        const nameHoldsRow = this.db.query('SELECT COUNT(*) as count FROM name_holds WHERE kept = 0').get() as { count: number };
 
         return {
             totalFiles: filesRow?.count ?? 0,
@@ -1052,6 +1138,7 @@ export class SyncStateDatabase {
             unresolvedConflicts: conflictsRow?.count ?? 0,
             errorItems: errorsRow?.count ?? 0,
             cutShortFiles: cutShortRow?.count ?? 0,
+            nameHolds: nameHoldsRow?.count ?? 0,
         };
     }
 

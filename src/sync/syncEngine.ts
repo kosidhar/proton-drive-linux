@@ -1865,6 +1865,7 @@ export class ProtonDriveSyncEngine {
             await this.inAvailabilityRun(async () => {
                 this.dropStaleEditBaselines();
                 this.dropStaleCutShort();
+                this.dropStaleNameHolds();
             });
             // Changes made through the drive reach Proton Drive before the pass looks at it
             await this.runReplay();
@@ -2112,6 +2113,11 @@ export class ProtonDriveSyncEngine {
             if (dbRecord) {
                 // Was previously synced, so it was renamed or moved on Proton Drive, or deleted or trashed there
                 await this.afterGoneFromCloudPath(relPath);
+                return;
+            }
+            // A copy held after a rename to a name that can't be one here, or what is in it, waits for the user (#541)
+            if (this.stateDb.nameHeld(relPath)) {
+                this.clearPendingUpload(relPath);
                 return;
             }
             // New local item -> upload/create on Proton Drive
@@ -3664,8 +3670,10 @@ export class ProtonDriveSyncEngine {
         }
         if (
             matchesIgnorePatterns(relPath, settings.ignorePatterns) ||
-            this.policy.hiddenBy(relPath)?.hide === 'hidden'
+            this.policy.hiddenBy(relPath)?.hide === 'hidden' ||
+            (this.stateDb.nameHeld(relPath) && !this.stateDb.getItemByPath(relPath))
         ) {
+            // A copy held after a rename to a name that can't be one here, or what is new in it, waits for the user (#541)
             this.clearPendingUpload(relPath);
             return;
         }
@@ -4391,8 +4399,13 @@ export class ProtonDriveSyncEngine {
             if (this.stateDb.getItemByPath(relPath)?.nodeUid !== nodeUid) {
                 return false; // Changed meanwhile: the next look decides
             }
+            const type = lstatSync(this.localPath(relPath), { throwIfNoEntry: false })?.isDirectory() ? 'folder' : 'file';
             await this.whileRemoving(async (records) => {
-                records.dropSubtree(relPath);
+                // Held in the same step as its records go: it never looks like a new item to upload (#541)
+                this.stateDb.connection.transaction(() => {
+                    records.dropSubtree(relPath);
+                    this.stateDb.holdForName({ relPath, type, detectedAt: Date.now() });
+                })();
             });
             return true;
         });
@@ -4400,12 +4413,12 @@ export class ProtonDriveSyncEngine {
             return;
         }
         this.logger.warn(
-            `${relPath} (${nodeUid}) was renamed or moved in Proton Drive to a name that can't be one on this computer: it stays here, and uploads again as a new item`,
+            `${relPath} (${nodeUid}) was renamed or moved in Proton Drive to a name that can't be one on this computer: it stays here, held until the user chooses`,
         );
         this.stateDb.logActivity({
             action: 'sync',
             localRelPath: relPath,
-            details: "Renamed or moved in Proton Drive to a name that can't be used on this computer: kept here, and uploads again as a new item. Nothing was deleted",
+            details: "Renamed or moved in Proton Drive to a name that can't be used on this computer: kept here, and not uploaded until you choose on Home. Nothing was deleted",
         });
     }
 
@@ -4541,8 +4554,11 @@ export class ProtonDriveSyncEngine {
                     this.logger.warn(`Could not move ${fromRel} to ${toRel} to follow Proton Drive: ${error}`);
                     return false;
                 }
-                // A hold of a file cut short in it goes with it (#300): left behind, the file would upload from there
+                // A hold of a file cut short in it goes with it (#300): left behind, the file would upload from there. So does
+                // a hold of a copy kept after a rename to a name that can't be one here (#541): a collaborator renaming the
+                // folder it is in would otherwise have it upload
                 this.stateDb.moveCutShort(fromRel, toRel);
+                this.stateDb.moveNameHolds(fromRel, toRel);
                 try {
                     this.stateDb.renameItemPath(fromRel, toRel, this.cloudParentOf(toRel));
                 } catch (error: unknown) {
@@ -4555,6 +4571,7 @@ export class ProtonDriveSyncEngine {
                     }
                     if (back) {
                         this.stateDb.moveCutShort(toRel, fromRel);
+                        this.stateDb.moveNameHolds(toRel, fromRel);
                     } else {
                         // Stuck at toRel: its records can't stay at fromRel without it, so it syncs from there as new
                         records.dropSubtree(fromRel);
@@ -4923,6 +4940,67 @@ export class ProtonDriveSyncEngine {
         return this.stateDb
             .listCutShort()
             .map(({ relPath, nodeUid, size, detectedAt }) => ({ relPath, existing: nodeUid !== null, size, detectedAt }));
+    }
+
+    // The copies held after a collaborator renamed their items to names that can't be ones here, waiting for the user
+    // (#541): Upload as new or Keep only here
+    listNameHolds(): Array<{ relPath: string; type: 'file' | 'folder'; detectedAt: number }> {
+        return this.stateDb.listNameHolds().map(({ relPath, type, detectedAt }) => ({ relPath, type, detectedAt }));
+    }
+
+    // Upload as new (#541): each held copy is let go of and looked at as a new item, with what is in it. Answers once each
+    // is let go of, not waiting for the uploads. A path that isn't held is skipped.
+    async uploadNameHeld(paths: string[]): Promise<void> {
+        const held = new Map(this.stateDb.listNameHolds({ kept: true }).map((h) => [h.relPath, h]));
+        const released: string[] = [];
+        for (const relPath of paths) {
+            const rel = drivePathOrNull(relPath);
+            if (rel !== null && held.has(rel)) {
+                this.stateDb.dropNameHolds(rel);
+                released.push(rel);
+            }
+        }
+        // Each looked at in turn, a folder before what is in it, as the watcher would have reported them when made
+        const look = (async () => {
+            for (const rel of released) {
+                for (const p of this.localTreeOf(rel)) {
+                    await this.lookAgain(p);
+                }
+            }
+        })();
+        this.runningLooks.add(look);
+        void look.finally(() => this.runningLooks.delete(look));
+    }
+
+    // A local item's path and, for a folder, the paths of everything in it, each folder before its contents; links are
+    // neither followed nor listed (#540)
+    private localTreeOf(relPath: string): string[] {
+        const paths = [relPath];
+        for (let i = 0; i < paths.length; i++) {
+            let entries: Dirent[];
+            try {
+                entries = readdirSync(this.localPath(paths[i]!), { withFileTypes: true });
+            } catch {
+                continue; // A file, or gone
+            }
+            for (const entry of entries) {
+                if (entry.isFile() || entry.isDirectory()) {
+                    paths.push(childRel(paths[i]!, entry.name));
+                }
+            }
+        }
+        return paths;
+    }
+
+    // Keep only here (#541): each held copy stays on this computer, held, and leaves the list. Moving or renaming it, or a
+    // folder it is in, lets it upload from there. A path that isn't held is skipped.
+    async keepNameHeld(paths: string[]): Promise<void> {
+        for (const relPath of paths) {
+            const rel = drivePathOrNull(relPath);
+            if (rel !== null) {
+                this.stateDb.keepNameHold(rel);
+            }
+        }
     }
 
     // Upload this version (#300): each file held as cut short is let go of and looked at as any change, which uploads it
@@ -5357,6 +5435,15 @@ export class ProtonDriveSyncEngine {
     // A hold of a file cut short (#300) whose file has gone (deleted outside the drive, say, or moved there) holds nothing
     // any more: a file put there later is another. Not one missing after a hold of the files, until a pass has looked at
     // what is missing (see heldBack): it may yet come back. Takes its turn on availabilityRun, as Put back does.
+    // Holds of copies kept after a rename to a name that can't be one here (#541) whose copy is gone from here: deleted or
+    // moved by the user, who can then do with it what they like. Not while the files are missing (#46)
+    private dropStaleNameHolds(): void {
+        if (this.filesGone()) {
+            return;
+        }
+        this.stateDb.dropStaleNameHolds((rel) => this.heldBack(rel) || lstatSync(this.localPath(rel), { throwIfNoEntry: false }) !== undefined);
+    }
+
     private dropStaleCutShort(): void {
         this.stateDb.dropStaleCutShort((rel) => this.heldBack(rel) || this.localFileExists(rel));
     }
@@ -5776,7 +5863,8 @@ export class ProtonDriveSyncEngine {
     // An item here only, as it waits to upload (syncing), or worse as recorded at or below it (below: see transfersBelow).
     // Symbolic links aren't synced and get no emblem (#540).
     private localOnlyState(rel: string, ignorePatterns: string[], below: Transfer = null): ItemState | null {
-        if (matchesIgnorePatterns(rel, ignorePatterns)) {
+        // Ignored, or held for the user after a rename to a name that can't be one here (#541): not waiting to upload
+        if (matchesIgnorePatterns(rel, ignorePatterns) || this.stateDb.nameHeld(rel)) {
             return null;
         }
         try {
@@ -6632,6 +6720,10 @@ export class ProtonDriveSyncEngine {
                     // moved-away one, of none. One in what this computer queued into a local folder of the other kind
                     // is still an edit of its node (#490)
                     this.stateDb.moveCutShort(fromRel, toRel);
+                    // A copy held after a rename to a name that can't be one here is let go of by the user's own rename or
+                    // move of it, or of a folder it is in: it uploads as new from its new place (#541)
+                    this.stateDb.dropNameHolds(fromRel);
+                    this.stateDb.dropNameHolds(toRel);
                     for (const hold of this.stateDb.listCutShort()) {
                         if (!isSameOrUnder(hold.relPath, toRel)) {
                             continue;
@@ -8039,7 +8131,8 @@ export class ProtonDriveSyncEngine {
             if (
                 !local?.isDirectory() ||
                 matchesIgnorePatterns(p, this.stateDb.getSettings().ignorePatterns) ||
-                this.policy.hiddenBy(p)?.hide === 'hidden'
+                this.policy.hiddenBy(p)?.hide === 'hidden' ||
+                this.stateDb.nameHeld(p)
             ) {
                 return null;
             }

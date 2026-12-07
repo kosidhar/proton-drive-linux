@@ -305,6 +305,10 @@ struct SummaryStats {
     /// How many files the daemon holds back because the disk guard cut them short (#300); older daemons don't say
     #[serde(default)]
     cut_short_files: u64,
+    /// How many copies the daemon holds back after a collaborator renamed their items to names this computer can't use
+    /// (#541); older daemons don't say
+    #[serde(default)]
+    name_holds: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -1023,6 +1027,23 @@ fn resolve_cut_short_at(socket: &std::path::Path, paths: &[String], restore: boo
     control_request_at(socket, "POST", route, Some(&body), RESOLVE_READ_TIMEOUT).map(|_| ())
 }
 
+/// GET /name-holds on the control socket: the copies held after a rename to a name this computer can't use (#541).
+fn name_holds_at(socket: &std::path::Path) -> Result<Vec<NameHoldItem>, String> {
+    #[derive(Deserialize)]
+    struct Reply {
+        items: Vec<NameHoldItem>,
+    }
+    let reply = control_request_at(socket, "GET", "/name-holds", None, CUT_SHORT_READ_TIMEOUT)?;
+    serde_json::from_value::<Reply>(reply).map(|r| r.items).map_err(|e| e.to_string())
+}
+
+/// POST /name-holds/upload or /name-holds/keep {paths}: Upload as new, or Keep only here.
+fn resolve_name_holds_at(socket: &std::path::Path, paths: &[String], keep: bool) -> Result<(), String> {
+    let route = if keep { "/name-holds/keep" } else { "/name-holds/upload" };
+    let body = serde_json::json!({ "paths": paths });
+    control_request_at(socket, "POST", route, Some(&body), RESOLVE_READ_TIMEOUT).map(|_| ())
+}
+
 /// What the user does about the files missing from the folder, besides waiting for them (the action of POST
 /// /sync/files-missing).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1271,6 +1292,19 @@ pub(crate) struct CutShortItem {
     pub detected_at: i64,
 }
 
+/// A copy the daemon holds back after a collaborator renamed its item in Proton Drive to a name this computer can't use,
+/// as GET /name-holds lists it (#541).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct NameHoldItem {
+    /// Relative to the sync folder
+    pub rel_path: String,
+    /// "file" or "folder"
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub detected_at: i64,
+}
+
 enum WorkerCommand {
     RefreshAll,
     /// Home's Sync now
@@ -1295,6 +1329,10 @@ enum WorkerCommand {
     /// Upload these held files as they are, or (restore) put the Proton Drive version back; only existing files can be
     /// put back
     ResolveCutShort { paths: Vec<String>, restore: bool },
+    /// The copies held after a rename to a name this computer can't use (a read, over the control socket, #541)
+    LoadNameHolds,
+    /// Upload these held copies as new items, or (keep) keep them only on this computer
+    ResolveNameHolds { paths: Vec<String>, keep: bool },
     /// keep_pinned: see `set_availability`
     SetAvailability { path: String, action: String, keep_pinned: Option<bool> },
     /// What is marked Always keep, for the whole drive's Free up space (a read, over the control socket, #296)
@@ -1358,7 +1396,10 @@ fn pause_request(paused: bool, until: Option<i64>) -> serde_json::Value {
 
 /// What screenshot mode may ask the worker for: reads only.
 fn allowed_in_screenshot_mode(cmd: &WorkerCommand) -> bool {
-    matches!(cmd, WorkerCommand::RefreshAll | WorkerCommand::LoadConflicts | WorkerCommand::LoadCutShort)
+    matches!(
+        cmd,
+        WorkerCommand::RefreshAll | WorkerCommand::LoadConflicts | WorkerCommand::LoadCutShort | WorkerCommand::LoadNameHolds
+    )
 }
 
 /// Screenshot-only: `--fake-attention N`: N conflicts named report.pdf, notes.txt and a 120-character name in turn, and
@@ -1452,6 +1493,8 @@ enum WorkerEvent {
     ConflictResolved(Result<(), String>),
     CutShortLoaded(Result<Vec<CutShortItem>, String>),
     CutShortResolved(Result<(), String>),
+    NameHoldsLoaded(Result<Vec<NameHoldItem>, String>),
+    NameHoldsResolved(Result<(), String>),
     AvailabilityDone { path: String, result: Result<AvailabilityResult, String> },
     /// How many items below the top level are marked Always keep and whether the whole drive is, or why that couldn't
     /// be read
@@ -1727,6 +1770,12 @@ struct ProtonDriveNativeApp {
     cut_short_error: Option<String>,
     /// Screenshot-only: `--fake-cut-short`, in place of what the daemon lists
     fake_cut_short: Option<Vec<CutShortItem>>,
+    /// The copies the daemon holds after a rename to a name this computer can't use (#541)
+    name_holds: Vec<NameHoldItem>,
+    /// What `stats.name_holds` was when they were last asked for (answered or not)
+    name_holds_asked_at: u64,
+    /// Why the last decision about them was refused or failed
+    name_holds_error: Option<String>,
 
     // Settings edits
     edit_conflict_strategy: String,
@@ -1848,7 +1897,7 @@ impl ProtonDriveNativeApp {
         let edit_shared_in_drive = initial_status.settings.shared_in_drive;
         let ignore_patterns_text = initial_status.settings.ignore_patterns.join("\n");
         let loaded_settings = initial_status.settings.clone();
-        let attention = home::attention_items(&initial_status, &[], &[]);
+        let attention = home::attention_items(&initial_status, &[], &[], &[]);
 
         Self {
             tab: initial_tab,
@@ -1897,6 +1946,9 @@ impl ProtonDriveNativeApp {
             cut_short_asked_at: 0,
             cut_short_error: None,
             fake_cut_short: None,
+            name_holds: Vec::new(),
+            name_holds_asked_at: 0,
+            name_holds_error: None,
             edit_conflict_strategy,
             edit_notifications,
             edit_start_at_login,
@@ -2165,7 +2217,7 @@ impl ProtonDriveNativeApp {
             Some(n) => fake_attention_items(n),
             None => {
                 let held = self.fake_cut_short.as_ref().unwrap_or(&self.cut_short);
-                home::attention_items(&self.status, &self.conflicts, held)
+                home::attention_items(&self.status, &self.conflicts, held, &self.name_holds)
             }
         };
     }
@@ -2217,6 +2269,11 @@ impl ProtonDriveNativeApp {
                         if home::should_reload_cut_short(was_offline, self.cut_short_asked_at, s.stats.cut_short_files) {
                             self.cut_short_asked_at = s.stats.cut_short_files;
                             let _ = self.tx.send(WorkerCommand::LoadCutShort);
+                        }
+                        // The same for the copies held after a rename to a name this computer can't use (#541)
+                        if home::should_reload_cut_short(was_offline, self.name_holds_asked_at, s.stats.name_holds) {
+                            self.name_holds_asked_at = s.stats.name_holds;
+                            let _ = self.tx.send(WorkerCommand::LoadNameHolds);
                         }
                         // A Shared page that opened before the daemon was up is stuck on its error: read again (#496)
                         if came_online {
@@ -2315,6 +2372,17 @@ impl ProtonDriveNativeApp {
                 WorkerEvent::CutShortResolved(result) => {
                     self.cut_short_error = result.err();
                     let _ = self.tx.send(WorkerCommand::LoadCutShort);
+                    let _ = self.tx.send(WorkerCommand::RefreshAll);
+                }
+                // A daemon that doesn't list them (older, or not answering) leaves what was listed as it was
+                WorkerEvent::NameHoldsLoaded(result) => {
+                    if let Ok(items) = result {
+                        self.name_holds = items;
+                    }
+                }
+                WorkerEvent::NameHoldsResolved(result) => {
+                    self.name_holds_error = result.err();
+                    let _ = self.tx.send(WorkerCommand::LoadNameHolds);
                     let _ = self.tx.send(WorkerCommand::RefreshAll);
                 }
                 WorkerEvent::SharedLoaded(seq, result) => self.shared.loaded(seq, result),
@@ -4990,6 +5058,12 @@ fn worker_loop(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::
             WorkerCommand::ResolveCutShort { paths, restore } => off_thread(&tx, &ctx, move || {
                 WorkerEvent::CutShortResolved(resolve_cut_short_at(&control_socket_path(), &paths, restore))
             }),
+            WorkerCommand::LoadNameHolds => {
+                off_thread(&tx, &ctx, || WorkerEvent::NameHoldsLoaded(name_holds_at(&control_socket_path())))
+            }
+            WorkerCommand::ResolveNameHolds { paths, keep } => off_thread(&tx, &ctx, move || {
+                WorkerEvent::NameHoldsResolved(resolve_name_holds_at(&control_socket_path(), &paths, keep))
+            }),
             WorkerCommand::ResolveFilesMissing { choice, root, names } => off_thread(&tx, &ctx, move || {
                 WorkerEvent::FilesMissingDone(files_missing_resolve_at(&control_socket_path(), choice, &root, &names))
             }),
@@ -6202,6 +6276,9 @@ mod tests {
                 cut_short_asked_at: 0,
                 cut_short_error: None,
                 fake_cut_short: None,
+                name_holds: Vec::new(),
+                name_holds_asked_at: 0,
+                name_holds_error: None,
                 edit_conflict_strategy: "keep-both".into(),
                 edit_notifications: false,
                 edit_start_at_login: true,
@@ -6507,6 +6584,9 @@ mod tests {
                     WorkerCommand::ResolveConflict { id, choice } => Some(format!("resolve {id} {choice}")),
                     WorkerCommand::ResolveCutShort { paths, restore } => {
                         Some(format!("cut short {} {}", if restore { "restore" } else { "upload" }, paths.join(",")))
+                    }
+                    WorkerCommand::ResolveNameHolds { paths, keep } => {
+                        Some(format!("name holds {} {}", if keep { "keep" } else { "upload" }, paths.join(",")))
                     }
                     WorkerCommand::StartLogin => Some("sign in".to_string()),
                     WorkerCommand::StartFresh => Some("start fresh".to_string()),
@@ -7851,6 +7931,44 @@ mod tests {
         // A refused resolve is shown in the card
         h.event(WorkerEvent::ConflictResolved(Err("The file changed again".into())));
         assert!(h.text_at("The file changed again").is_some());
+    }
+
+    const NAME_HOLD_WHY: &str = " was renamed in Proton Drive to a name this computer can't use.";
+
+    /// #541: a copy kept here after a collaborator renamed its item to such a name waits for the user
+    #[test]
+    fn a_copy_held_after_a_rename_offers_upload_as_new_and_keep_only_here() {
+        let mut h = home_with(|_| {});
+        h.app.status.stats.name_holds = 1;
+        h.event(WorkerEvent::NameHoldsLoaded(Ok(vec![NameHoldItem {
+            rel_path: "Team/Plan".into(),
+            kind: "folder".into(),
+            detected_at: 1,
+        }])));
+        assert!(h.text_at("Needs attention").is_some());
+        assert!(h.text_at(&format!("Plan{NAME_HOLD_WHY}")).is_some());
+        assert!(h.text_at(home::NAME_HOLD_DETAIL).is_some());
+        let upload = h.text_at("Upload as new").expect("offered");
+        let keep = h.text_at("Keep only here").expect("offered");
+        assert!(upload.x < keep.x);
+        h.click(upload);
+        assert_eq!(h.sent(), vec!["name holds upload Team/Plan".to_string()]);
+        h.click(keep);
+        assert_eq!(h.sent(), vec!["name holds keep Team/Plan".to_string()]);
+        // They wait for the daemon
+        h.app.daemon_online = false;
+        h.frames(2);
+        h.click(h.text_at("Upload as new").unwrap());
+        h.click(h.text_at("Keep only here").unwrap());
+        assert_eq!(h.sent(), Vec::<String>::new());
+        // A refused decision is shown in the card, and the list asked for again
+        h.event(WorkerEvent::NameHoldsResolved(Err("Not held any more".into())));
+        assert!(h.text_at("Not held any more").is_some());
+        assert!(h.commands.try_iter().any(|c| matches!(c, WorkerCommand::LoadNameHolds)));
+        // None held: no row
+        h.app.status.stats.name_holds = 0;
+        h.event(WorkerEvent::NameHoldsLoaded(Ok(vec![])));
+        assert!(h.text_at("Upload as new").is_none());
     }
 
     fn held_file(path: &str, existing: bool) -> CutShortItem {
