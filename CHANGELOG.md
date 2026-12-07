@@ -15,6 +15,7 @@ pre-release.
 
 ### Fixed
 
+- Symbolic links in the sync folder no longer flood Activity with a line each at every start: each sync adds one line for the links it skipped, and a notification says once that links aren't synced, and again only if more are found (#579).
 - Files and Nemo no longer show an item's status from before a change made while its folder's status was being fetched (an uploading file showing as synced, say): such an answer is set aside and the status asked for again (#580).
 - A conflict at a path under a symbolic link, left by a sync before links were skipped, no longer stays listed in Needs attention: it goes with the link's records, as do edit baselines and holds kept there (#587).
 - Moving a folder to the Trash in the drive when it holds a file in conflict no longer trashes items in it that the drive didn't show: a folder another device put where yours was moved away, or a cloud folder where this computer has a file. They stay in Proton Drive (#484).
