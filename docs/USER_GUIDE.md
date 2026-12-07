@@ -42,6 +42,11 @@ syncs: changes made through the link aren't uploaded.
   ([#588](https://github.com/kosidhar/proton-drive-linux/issues/588)). Don't delete that item through the drive: that moves
   Proton Drive's copy to its trash.
 
+One case isn't covered: if you replaced such a link with a real folder **before** updating to a version with this fix
+(the first after 0.1.4), the app can't tell that from you emptying the folder, and moves Proton Drive's copies of what
+was in it to the Proton Drive trash. Restore them from there (Proton Drive on the web, **Trash**); they then show in
+the folder again.
+
 ## Status icons
 
 | Icon | Means |
