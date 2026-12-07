@@ -7014,7 +7014,10 @@ export class ProtonDriveSyncEngine {
                         this.index.removeSubtree(uid);
                     }
                     for (const [uid, where] of toTrash) {
-                        this.journal.enqueue({ kind: 'trash', nodeUid: uid, path: where }, cloudPaths.get(uid));
+                        this.journal.enqueue(
+                            { kind: 'trash', nodeUid: uid, path: where, ...(onlyIfEmpty ? { onlyIfEmpty: true } : {}) },
+                            cloudPaths.get(uid),
+                        );
                     }
                     this.applyPendingOpsToIndex();
                 })();
@@ -7988,6 +7991,30 @@ export class ProtonDriveSyncEngine {
                         : 'Not moved to Proton Drive Trash: it is no longer at that path in Proton Drive',
             });
             return 'next';
+        }
+        // A folder an rmdir took away was empty then, but only with what was queued before it: a move out of it given up
+        // on since leaves its item in it (#477), and another device can have added one. Never trashed with something in
+        // it: it stays, shown again with what it holds.
+        if (op.onlyIfEmpty && node.type === NodeType.Folder) {
+            let children: NodeEntity[];
+            try {
+                children = await listFolderChildren(this.sdk, node);
+            } catch (error: unknown) {
+                return this.replayFailed(op, op.path, error);
+            }
+            if (children.length > 0) {
+                this.journal.complete(op.id);
+                this.onlineOnlyCrawlDue = true;
+                this.indexFromCloud(node);
+                this.recordListing(node, op.path, children);
+                this.logger.warn(`Not trashing ${op.path}: it isn't empty in Proton Drive, so it stays there`);
+                this.stateDb.logActivity({
+                    action: 'sync',
+                    localRelPath: op.path,
+                    details: "Not moved to Proton Drive Trash: it isn't empty in Proton Drive, so it stays there",
+                });
+                return 'next';
+            }
         }
         try {
             for await (const result of this.sdk.trashNodes([op.nodeUid])) {

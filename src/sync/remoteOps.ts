@@ -9,7 +9,7 @@ import { selfOrDescendant, selfOrDescendantWhere } from './pathRange';
 export type RemoteOp =
     | { id: number; kind: 'rename'; nodeUid: string; toPath: string; attempts: number }
     | { id: number; kind: 'move'; nodeUid: string; toPath: string; attempts: number } // toPath gives the new parent and name
-    | { id: number; kind: 'trash'; nodeUid: string; path: string; attempts: number };
+    | { id: number; kind: 'trash'; nodeUid: string; path: string; attempts: number; onlyIfEmpty?: true };
 
 // What enqueue takes: an operation without its id and attempts. A rename or move may also say where the node was here.
 // Each operation keeps, in its `path`, where Proton Drive has the node: the path given, or, while earlier operations on
@@ -18,7 +18,7 @@ export type RemoteOp =
 // The sync pass and local change handling leave that path alone too, even once an earlier operation is superseded.
 export type NewRemoteOp =
     | { kind: 'rename' | 'move'; nodeUid: string; toPath: string; fromPath?: string }
-    | { kind: 'trash'; nodeUid: string; path: string };
+    | { kind: 'trash'; nodeUid: string; path: string; onlyIfEmpty?: boolean };
 
 interface RemoteOpRow {
     id: number;
@@ -27,6 +27,7 @@ interface RemoteOpRow {
     path: string | null;
     toPath: string | null;
     attempts: number;
+    onlyIfEmpty: number;
 }
 
 // The persistent, ordered journal of those changes, in the state database: it survives a crash or a restart, and its
@@ -53,6 +54,8 @@ export class RemoteOpsJournal {
             ['firstFailedAt', 'INTEGER'],
             ['retryAfter', 'INTEGER'],
             ['unmappedFailures', 'INTEGER NOT NULL DEFAULT 0'],
+            // A folder's trash from an rmdir: sent only while Proton Drive still has the folder empty (#477)
+            ['onlyIfEmpty', 'INTEGER NOT NULL DEFAULT 0'],
         ] as const) {
             if (!columns.has(column)) {
                 this.db.run(`ALTER TABLE remote_ops ADD COLUMN ${column} ${type}`);
@@ -67,8 +70,8 @@ export class RemoteOpsJournal {
         const given = cloudPath ?? (op.kind === 'trash' ? op.path : (op.fromPath ?? null));
         const result = this.db
             .query(
-                `INSERT INTO remote_ops (kind, nodeUid, path, toPath, createdAt)
-                 VALUES ($kind, $nodeUid, $path, $toPath, $createdAt)`,
+                `INSERT INTO remote_ops (kind, nodeUid, path, toPath, createdAt, onlyIfEmpty)
+                 VALUES ($kind, $nodeUid, $path, $toPath, $createdAt, $onlyIfEmpty)`,
             )
             .run({
                 $kind: op.kind,
@@ -76,6 +79,7 @@ export class RemoteOpsJournal {
                 $path: earliest?.path ?? given,
                 $toPath: op.kind === 'trash' ? null : op.toPath,
                 $createdAt: Date.now(),
+                $onlyIfEmpty: op.kind === 'trash' && op.onlyIfEmpty === true ? 1 : 0,
             });
         return Number(result.lastInsertRowid);
     }
@@ -83,14 +87,14 @@ export class RemoteOpsJournal {
     // In the order they were journalled
     pending(): RemoteOp[] {
         const rows = this.db
-            .query('SELECT id, kind, nodeUid, path, toPath, attempts FROM remote_ops ORDER BY id ASC')
+            .query('SELECT id, kind, nodeUid, path, toPath, attempts, onlyIfEmpty FROM remote_ops ORDER BY id ASC')
             .all() as RemoteOpRow[];
         return rows.map(toOp);
     }
 
     get(id: number): RemoteOp | null {
         const row = this.db
-            .query('SELECT id, kind, nodeUid, path, toPath, attempts FROM remote_ops WHERE id = $id')
+            .query('SELECT id, kind, nodeUid, path, toPath, attempts, onlyIfEmpty FROM remote_ops WHERE id = $id')
             .get({ $id: id }) as RemoteOpRow | null;
         return row ? toOp(row) : null;
     }
@@ -202,9 +206,9 @@ export class RemoteOpsJournal {
             this.db.run('DELETE FROM remote_ops');
             const insert = this.db.query(
                 `INSERT INTO remote_ops (id, kind, nodeUid, path, toPath, createdAt, attempts, lastError, firstFailedAt, retryAfter,
-                     unmappedFailures)
+                     unmappedFailures, onlyIfEmpty)
                  VALUES ($id, $kind, $nodeUid, $path, $toPath, $createdAt, $attempts, $lastError, $firstFailedAt, $retryAfter,
-                     $unmappedFailures)`,
+                     $unmappedFailures, $onlyIfEmpty)`,
             );
             for (const row of rows as Array<Record<string, unknown>>) {
                 insert.run({
@@ -219,6 +223,7 @@ export class RemoteOpsJournal {
                     $firstFailedAt: (row.firstFailedAt as number | null | undefined) ?? null,
                     $retryAfter: (row.retryAfter as number | null | undefined) ?? null,
                     $unmappedFailures: (row.unmappedFailures as number | undefined) ?? 0,
+                    $onlyIfEmpty: (row.onlyIfEmpty as number | undefined) ?? 0,
                 });
             }
         })();
@@ -255,7 +260,8 @@ export class RemoteOpsJournal {
 
 function toOp(row: RemoteOpRow): RemoteOp {
     if (row.kind === 'trash') {
-        return { id: row.id, kind: 'trash', nodeUid: row.nodeUid, path: row.path ?? '', attempts: row.attempts };
+        const op: RemoteOp = { id: row.id, kind: 'trash', nodeUid: row.nodeUid, path: row.path ?? '', attempts: row.attempts };
+        return row.onlyIfEmpty ? { ...op, onlyIfEmpty: true } : op;
     }
     return { id: row.id, kind: row.kind, nodeUid: row.nodeUid, toPath: row.toPath ?? '', attempts: row.attempts };
 }
