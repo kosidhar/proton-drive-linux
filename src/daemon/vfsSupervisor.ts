@@ -108,6 +108,8 @@ export interface VfsSupervisorOptions {
     // Called as each helper starts (a restart after a crash, and Mount again, included): a new helper has no file open
     // for writing, so the daemon forgets the files the last one said were (#64; see ProtonDriveSyncEngine.driveWriting)
     onHelperStart?: () => void;
+    // Called each time the drive becomes mounted or stops being: the file managers' states start over then (#582)
+    onMountedChange?: (mounted: boolean) => void;
     spawn?: typeof Bun.spawn;
     // Runs a command (fusermount3) and answers its exit code; it warns of a failure itself unless asked to be quiet
     run?: (cmd: string[], opts?: { quiet?: boolean }) => Promise<number>;
@@ -262,6 +264,14 @@ export class VfsSupervisor {
     // Whether the helper knows --shared-work: one that refused it runs without, Shared with me read-only (#656)
     private sharedWorkKnown = true;
     private state: { mounted: boolean; reason: VfsReason } = { mounted: false, reason: 'starting' };
+
+    private setState(next: { mounted: boolean; reason: VfsReason }): void {
+        const was = this.state.mounted;
+        this.state = next;
+        if (next.mounted !== was) {
+            this.opts.onMountedChange?.(next.mounted);
+        }
+    }
     private crashTimes: number[] = [];
     private restartTimer: ReturnType<typeof setTimeout> | null = null;
     private pollTimer: ReturnType<typeof setTimeout> | null = null;
@@ -451,7 +461,7 @@ export class VfsSupervisor {
 
     // Answers why the drive wasn't mounted, or null once the helper runs
     private async launch(): Promise<string | null> {
-        this.state = { mounted: false, reason: 'starting' };
+        this.setState({ mounted: false, reason: 'starting' });
         let refusal: string | null;
         try {
             refusal = await this.prepare();
@@ -460,7 +470,7 @@ export class VfsSupervisor {
         }
         if (refusal) {
             this.logger.error(refusal);
-            this.state = { mounted: false, reason: 'mount-point-busy' };
+            this.setState({ mounted: false, reason: 'mount-point-busy' });
             this.restoreReadOnly();
             return refusal;
         }
@@ -530,7 +540,7 @@ export class VfsSupervisor {
             this.pollTimer = null;
             if (proc !== this.proc) return;
             if (this.mounts().includes(OUR_FSTYPE)) {
-                this.state = { mounted: true, reason: null };
+                this.setState({ mounted: true, reason: null });
                 this.logger.info(`Mounted the drive at ${this.opts.mountpoint}`);
                 this.nudge();
                 return;
@@ -555,7 +565,7 @@ export class VfsSupervisor {
         this.clearPoll();
         if (this.stopping) return;
         const ejected = proc.exitCode === 0;
-        this.state = { mounted: false, reason: ejected ? 'ejected' : 'starting' };
+        this.setState({ mounted: false, reason: ejected ? 'ejected' : 'starting' });
         if (ejected) {
             this.logger.info(`The drive at ${this.opts.mountpoint} was ejected`);
         } else {
@@ -567,13 +577,13 @@ export class VfsSupervisor {
         if (blocked) this.logger.warn(blocked);
         this.restoreReadOnly();
         if (ejected) {
-            this.state = { mounted: false, reason: 'ejected' };
+            this.setState({ mounted: false, reason: 'ejected' });
         } else if (this.helperRefused('--shared-cache')) {
             // Every restart would stop the same way
             this.logger.error(
                 `protondrive-vfs is older than this app and has to be updated: it doesn't know --shared-cache. The drive stays unmounted until it is`,
             );
-            this.state = { mounted: false, reason: 'helper-outdated' };
+            this.setState({ mounted: false, reason: 'helper-outdated' });
         } else if (this.sharedWorkKnown && this.helperRefused('--shared-work')) {
             // A helper from before editing shared items: it runs without, and the folder stays read-only (#656)
             this.sharedWorkKnown = false;
@@ -612,11 +622,11 @@ export class VfsSupervisor {
         const delay = this.timing.restartDelaysMs[this.crashTimes.length];
         if (delay === undefined) {
             this.logger.error(`protondrive-vfs keeps crashing; the drive stays unmounted until Mount again`);
-            this.state = { mounted: false, reason: 'crashed' };
+            this.setState({ mounted: false, reason: 'crashed' });
             return;
         }
         this.crashTimes.push(now);
-        this.state = { mounted: false, reason: 'starting' };
+        this.setState({ mounted: false, reason: 'starting' });
         this.clearRestart();
         this.restartTimer = setTimeout(() => {
             this.restartTimer = null;
@@ -651,7 +661,7 @@ export class VfsSupervisor {
             if (blocked) this.logger.warn(blocked);
         }
         this.restoreReadOnly();
-        this.state = { mounted: false, reason: null };
+        this.setState({ mounted: false, reason: null });
     }
 
     // 0555 while unmounted, so apps can't save into the bare folder. Never through a mount: on ours it would change

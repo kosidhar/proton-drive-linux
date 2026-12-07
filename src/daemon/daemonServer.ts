@@ -154,6 +154,8 @@ export async function startSyncDaemon(options: {
                 },
                 // A new helper has no file open for writing (#64)
                 onHelperStart: () => engine.clearDriveWriting(),
+                // What Files, Nemo and Dolphin show starts over: states only while the drive is mounted (#582)
+                onMountedChange: () => engine.stateEvents.reset(),
             }),
     });
 

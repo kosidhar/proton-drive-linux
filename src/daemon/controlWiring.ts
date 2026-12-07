@@ -4,6 +4,7 @@ import type { SyncStateDatabase } from '../sync/syncStateDb';
 import type { ControlServerOptions } from './controlServer';
 import type { DriveController } from './driveController';
 import { driveSettings } from './settingsRoute';
+import { statesOnlyWhileMounted } from './fileManagerRoutes';
 
 // What the daemon gives the control socket: the routes that change things, reachable only there, never through the
 // TCP API. Kept apart from startSyncDaemon so that a test can check what each route reaches.
@@ -87,13 +88,13 @@ export function controlServerOptions(deps: {
             }
         },
         remoteMkdir: deps.makeRemoteFolder,
-        fileManager: {
+        fileManager: statesOnlyWhileMounted({
             root: () => {
                 const { mode, mounted } = drive.status();
                 return { syncDir: stateDb.getSettings().syncDir, mode, mounted };
             },
             states: (relPath) => engine.itemStates(relPath),
             events: engine.stateEvents,
-        },
+        }),
     };
 }

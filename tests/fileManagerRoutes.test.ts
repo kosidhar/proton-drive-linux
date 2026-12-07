@@ -4,7 +4,15 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { startControlServer } from '../src/daemon/controlServer';
-import { driveRelPath, EventFeed, fileManagerRoute, type FileManagerSource, type LineSink, openEventStreams } from '../src/daemon/fileManagerRoutes';
+import {
+    driveRelPath,
+    EventFeed,
+    fileManagerRoute,
+    type FileManagerSource,
+    type LineSink,
+    openEventStreams,
+    statesOnlyWhileMounted,
+} from '../src/daemon/fileManagerRoutes';
 import { StateEvents } from '../src/sync/stateEvents';
 import type { FolderStates } from '../src/sync/syncEngine';
 
@@ -368,5 +376,36 @@ describe('controlServerOptions wires the file manager to the engine and the driv
         expect(opts.fileManager!.states('Docs')).toBeNull();
         expect(asked).toEqual(['Docs']);
         expect(opts.fileManager!.events).toBe(events);
+    });
+});
+
+// #582: with the virtual drive not mounted, the mount point is a bare folder: what is in it isn't the drive's, so no item
+// there gets a state (Files and Nemo showed cloud items' emblems on bare files of the same name). The plain folder is
+// always the drive.
+describe('states while the virtual drive is not mounted (#582)', () => {
+    const states: FolderStates = { self: { availability: 'pinned', transfer: null }, children: { 'a.txt': { availability: 'pinned', transfer: null } } };
+    const source = (mode: 'virtual' | 'plain', mounted: boolean): FileManagerSource =>
+        statesOnlyWhileMounted({
+            root: () => ({ syncDir: SYNC_DIR, mode, mounted }),
+            states: () => states,
+            events: new StateEvents(),
+        });
+    const ask = (s: FileManagerSource) => fileManagerRoute(new Request('http://x/fm/states'), new URL(`http://x/fm/states?path=${SYNC_DIR}/Docs`), s);
+
+    test('the virtual drive not mounted: no states, as for a folder not in the drive', async () => {
+        const res = ask(source('virtual', false));
+        expect(res.status).toBe(404);
+    });
+
+    test('the virtual drive mounted, or the plain folder: the states', async () => {
+        for (const [mode, mounted] of [
+            ['virtual', true],
+            ['plain', false],
+            ['plain', true],
+        ] as const) {
+            const res = ask(source(mode, mounted));
+            expect([mode, mounted, res.status]).toEqual([mode, mounted, 200]);
+            expect(((await res.json()) as FolderStates).children['a.txt']).toEqual({ availability: 'pinned', transfer: null });
+        }
     });
 });
