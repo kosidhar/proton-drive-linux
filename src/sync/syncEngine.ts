@@ -877,12 +877,23 @@ export class ProtonDriveSyncEngine {
         let count = 0;
         try {
             count = this.stateDb.countItemsUnder(linkRel);
-            if (count === 0 || !lstatSync(this.localPath(linkRel), { throwIfNoEntry: false })?.isSymbolicLink()) {
+            if (
+                (count === 0 && !this.stateDb.hasRowsBesideRecordsUnder(linkRel)) ||
+                !lstatSync(this.localPath(linkRel), { throwIfNoEntry: false })?.isSymbolicLink()
+            ) {
                 return 0;
             }
-            this.stateDb.removeItemByPath(linkRel);
+            // With the records, what else was kept there: a conflict waiting at a path under the link would stay listed in
+            // Needs attention, and a baseline or hold would be acted on (#587)
+            this.stateDb.connection.transaction(() => {
+                this.stateDb.removeItemByPath(linkRel);
+                this.stateDb.dropRowsBesideRecordsUnder(linkRel);
+            })();
         } catch (error: unknown) {
             this.logger.warn(`Could not drop the records under symbolic link ${quotedName(linkRel)}: ${error}`);
+            return 0;
+        }
+        if (count === 0) {
             return 0;
         }
         if (this.linkRecordsDropsTold < MAX_REMEMBERED_SKIPPED) {
