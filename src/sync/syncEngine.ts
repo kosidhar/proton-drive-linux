@@ -6529,6 +6529,9 @@ export class ProtonDriveSyncEngine {
         const targetOtherKind = otherKindAt(target, targetEntry);
         const targetOwnUid = targetRecord?.nodeUid ?? nodeUidOf(targetOtherKind ? null : targetEntry);
         const targetDisowned = targetOtherKind !== null && targetOwnUid !== null && this.isAtOrIn(targetOwnUid, targetOtherKind);
+        // Nor is a recorded node another device has moved away from toRel the file replaced here (#480): it stays where
+        // it is now, with its content, and what replaces it is a new item (or the source, moved onto the name)
+        const targetMovedAway = targetOwnUid !== null && this.movedAwayFrom(targetOwnUid, toRel);
         const parentRel = parentOf(toRel);
         const parent = parentRel === '' ? null : lstatSync(localPathIn(root, parentRel), { throwIfNoEntry: false });
         if (parentRel !== '' && (parent ? !parent.isDirectory() : this.liveIndexEntry(parentRel)?.type !== 'folder')) {
@@ -6545,7 +6548,7 @@ export class ProtonDriveSyncEngine {
         if (targetCollides && sourceUid !== null) {
             throw new DriveOpError('EEXIST', `Already exists: ${toRel}`);
         }
-        const targetUid = !replacing || ignoredTo || targetCollides || targetDisowned ? null : targetOwnUid;
+        const targetUid = !replacing || ignoredTo || targetCollides || targetDisowned || targetMovedAway ? null : targetOwnUid;
         if (replacing) {
             // Only a file on this computer replaces, and only a file
             const targetIsFile = target ? target.isFile() : (targetRecord?.type ?? targetEntry?.type) === 'file';

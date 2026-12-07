@@ -16,6 +16,7 @@ pre-release.
 ### Fixed
 
 - Removing an empty folder in the drive right after moving its last item out no longer trashes the folder with that item in it when Proton Drive refuses the move: the folder stays, with the item, and shows again (#477).
+- Saving over a file through the drive no longer writes into a file another device had just renamed or moved: the moved file keeps its content, and what you saved is uploaded at the name you saved it under (#480).
 - A copy kept on this computer after someone you share with renames its item in Proton Drive to a name Linux can't use no longer uploads again as a new item on its own: Home lists it with **Upload as new** and **Keep only here**. Renaming the item over and over can't make you re-upload a folder each time any more (#541).
 - Names from other people can no longer act on your terminal, notifications or log: `protondrive` prints line breaks, escapes and text-reversing marks in names escaped when its output is a terminal, every desktop notification shows `&`, `<` and `>` in its text as they are, and log lines show such characters escaped, so a name can't fake a line (#544).
 - Move to Trash on a folder in the virtual drive keeps in Proton Drive what in it has a name this computer can't use, with the folders it is in, as a plain sync folder already did: you never saw those items (#545).

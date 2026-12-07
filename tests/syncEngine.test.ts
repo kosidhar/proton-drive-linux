@@ -10577,6 +10577,76 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
                 });
             });
 
+            // #480: a replacing rename over a file whose recorded node another device has moved away doesn't keep that
+            // node's identity: what replaces it is a new item (or the source moved there), and the moved node stays
+            // where it is with its content.
+            describe('a replacing rename over a target node another device has moved away (#480)', () => {
+                test('the moved node keeps its content and the source moves onto the name', async () => {
+                    const d = setup();
+                    d.add('Docs/a.txt', 'a');
+                    d.add('Docs/b.txt', 'b');
+                    await pinnedAndSynced(d, d.add('Docs').uid);
+                    movedByAnotherDevice(d, 'vol~Docs/b.txt', { name: 'd.txt' });
+                    d.nodes.set('vol~Docs/b.txt', { ...d.nodes.get('vol~Docs/b.txt')!, content: 'theirs' });
+                    const w = journalling(d);
+
+                    await d.engine.renameItem('Docs/a.txt', 'Docs/b.txt');
+
+                    expect(w.journalled()).toMatchObject([{ kind: 'rename', nodeUid: 'vol~Docs/a.txt', toPath: 'Docs/b.txt' }]);
+                    expect(stateDb.getItemByPath('Docs/b.txt')?.nodeUid).toBe('vol~Docs/a.txt');
+                    await d.engine.replayRemoteOps();
+                    await d.engine.reconcileNow();
+                    await d.engine.reconcileNow();
+                    expect(d.calls.trashed).toEqual([]);
+                    expect(d.nodes.get('vol~Docs/b.txt')?.content).toBe('theirs');
+                    expect(d.nameOf(d.nodes.get('vol~Docs/b.txt')!)).toBe('d.txt');
+                    expect(d.nodes.get('vol~Docs/a.txt')?.content).toBe('a');
+                    expect(d.nameOf(d.nodes.get('vol~Docs/a.txt')!)).toBe('b.txt');
+                    expect(await readFile(d.local('Docs/b.txt'), 'utf8')).toBe('a');
+                    expect(d.engine.remoteIndex.getByUid('vol~Docs/b.txt')?.relPath).toBe('Docs/d.txt');
+                    await d.expectEveryRecordHasItsFile();
+                });
+
+                test('a file only here replacing it uploads as new and leaves the moved node untouched', async () => {
+                    const d = setup();
+                    d.add('Docs/b.txt', 'b');
+                    await pinnedAndSynced(d, d.add('Docs').uid);
+                    await writeFile(d.local('Docs/new.tmp'), 'mine');
+                    movedByAnotherDevice(d, 'vol~Docs/b.txt', { name: 'd.txt' });
+                    d.nodes.set('vol~Docs/b.txt', { ...d.nodes.get('vol~Docs/b.txt')!, content: 'theirs' });
+
+                    await d.engine.renameItem('Docs/new.tmp', 'Docs/b.txt');
+
+                    expect(stateDb.getItemByPath('Docs/b.txt')).toBeNull();
+                    await d.engine.replayRemoteOps();
+                    await d.engine.reconcileNow();
+                    await d.engine.reconcileNow();
+                    expect(d.calls.trashed).toEqual([]);
+                    expect(d.nodes.get('vol~Docs/b.txt')?.content).toBe('theirs');
+                    expect(d.nameOf(d.nodes.get('vol~Docs/b.txt')!)).toBe('d.txt');
+                    const uploaded = d.named('vol~Docs', 'b.txt');
+                    expect(uploaded.map((n) => n.content)).toEqual(['mine']);
+                    expect(stateDb.getItemByPath('Docs/b.txt')?.nodeUid).toBe(uploaded[0]!.uid);
+                    await d.expectEveryRecordHasItsFile();
+                });
+
+                test('control: a target still in place keeps its identity and gets the new content as a revision', async () => {
+                    const d = setup();
+                    d.add('Docs/b.txt', 'b');
+                    await pinnedAndSynced(d, d.add('Docs').uid);
+                    await writeFile(d.local('Docs/new.tmp'), 'mine');
+
+                    await d.engine.renameItem('Docs/new.tmp', 'Docs/b.txt');
+
+                    expect(stateDb.getItemByPath('Docs/b.txt')?.nodeUid).toBe('vol~Docs/b.txt');
+                    await d.engine.reconcileNow();
+                    expect(d.calls.trashed).toEqual([]);
+                    expect(d.nodes.get('vol~Docs/b.txt')?.content).toBe('mine');
+                    expect(d.named('vol~Docs', 'b.txt')).toHaveLength(1);
+                    await d.expectEveryRecordHasItsFile();
+                });
+            });
+
             // #462: when a local item's record or edit baseline names a different node than the remote index has at
             // its path (e.g. another device moved F away and created a new cloud item G at the same path), deleting
             // the local item through the drive keeps G in the remote index (and never trashes G), so G doesn't
