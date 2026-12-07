@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { type Dirent, lstatSync, readdirSync, renameSync, type Stats, statSync, utimesSync } from 'node:fs';
+import { type Dirent, lstatSync, readdirSync, readlinkSync, renameSync, type Stats, statSync, unlinkSync, utimesSync } from 'node:fs';
 import { lstat, mkdir, readdir, rm, rmdir, statfs, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -857,6 +857,9 @@ export class ProtonDriveSyncEngine {
     // before that recorded through the link is no longer acted on, first (see dropRecordsAtLink, #578).
     private noteSkippedSymlink(relPath: string): void {
         const dropped = this.dropRecordsAtLink(relPath);
+        if (this.removeStoreLink(relPath)) {
+            return;
+        }
         if (this.skippedSymlinksTold.has(relPath)) {
             return;
         }
@@ -915,6 +918,34 @@ export class ProtonDriveSyncEngine {
                     : `${known} symbolic links in your Proton Drive folder, such as ${quotedName(first)}, aren't synced: they, and what they point to, stay on this computer. Activity has more.`,
             enabled: this.stateDb.getSettings().notificationsEnabled,
         });
+    }
+
+    // A symbolic link in the virtual drive's hidden store (#588): the drive can't make one (it refuses symlink and link),
+    // so it is one a sync before #559 followed, or one put there by hand. The drive can't show it: Proton Drive's item
+    // at its path showed instead, which couldn't be opened, and deleting that through the drive trashed it. So the link
+    // is removed, after its records (dropRecordsAtLink): only the link, never what it points to, which Activity names.
+    // Proton Drive's item then shows in the drive as any online-only item does, and nothing is trashed for it.
+    private removeStoreLink(relPath: string): boolean {
+        if (!this.inBackingStore()) {
+            return false;
+        }
+        let target: string;
+        try {
+            const full = this.localPath(relPath);
+            // Records go before files: one left (its drop failed) would read as the user deleting it once the link is gone
+            if (!lstatSync(full, { throwIfNoEntry: false })?.isSymbolicLink() || this.stateDb.countItemsUnder(relPath) > 0) {
+                return false;
+            }
+            target = readlinkSync(full);
+            unlinkSync(full);
+        } catch (error: unknown) {
+            this.logger.warn(`Could not remove symbolic link ${quotedName(relPath)} from the drive's store: ${error}`);
+            return false;
+        }
+        const details = `Removed ${quotedName(relPath)} from the drive's store: it was a symbolic link to ${quotedName(target)}, which the drive can't show. What it points to is left as it is, and what Proton Drive has at ${quotedName(relPath)} shows in the drive again`;
+        this.logger.warn(details);
+        this.stateDb.logActivity({ action: 'sync', localRelPath: relPath, details });
+        return true;
     }
 
     // A symbolic link inside the local root at a recorded path, or above one (#578). A sync before #540 followed links,
