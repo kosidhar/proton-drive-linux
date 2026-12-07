@@ -15,6 +15,7 @@ pre-release.
 
 ### Fixed
 
+- Move to Trash on a folder in the virtual drive keeps in Proton Drive what in it has a name this computer can't use, with the folders it is in, as a plain sync folder already did: you never saw those items (#545).
 - The tray's notifications show an error with `&`, `<` or `>` in it as it is, and one starting with `-` no longer confuses `notify-send` (#601).
 - Notification titles from the file manager menus show `&`, `<` and `>` in a file name as they are, not as `&amp;`, `&lt;` and `&gt;` (#606).
 - A sync pass checks where an item is now before acting on its folder's listing: a file deleted here that was moved on the web meanwhile is no longer trashed from where it was, and a copy already moved to follow a web move is no longer moved back (#591).
