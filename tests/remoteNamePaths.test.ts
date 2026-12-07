@@ -479,6 +479,66 @@ describe('names from Proton Drive that would leave the sync folder (#536)', () =
                 await d.engine.stop();
             });
 
+            // #545: through the drive too, what the drive never showed stays in Proton Drive, with the folders it is in
+            if (layout === 'virtual') {
+                test('a folder moved to the trash through the drive keeps in Proton Drive what in it has such a name (#545)', async () => {
+                    const d = await setup();
+                    d.add('Proj/a.txt', 'a');
+                    d.add('Proj/Sub/b.txt', 'b');
+                    d.add('Proj/Other/c.txt', 'c');
+                    d.add('Plain/d.txt', 'd');
+                    d.add('top.txt', 'top');
+                    const proj = d.nodes.get(d.uid('Proj'))!;
+                    const sub = d.nodes.get(d.uid('Proj/Sub'))!;
+                    d.addNode('vol~sub-evil', sub.uid, '../x', 'never here');
+                    await d.engine.reconcileNow();
+
+                    await d.engine.deleteItem('Proj', { trash: true });
+                    await d.engine.deleteItem('Plain', { trash: true });
+                    await d.engine.replayRemoteOps();
+
+                    // Item by item, but for the folders that hold it: Proj and Proj/Sub stay, with it
+                    expect(d.calls.trashed.flat().sort()).toEqual(
+                        [d.uid('Proj/a.txt'), d.uid('Proj/Other'), d.uid('Proj/Sub/b.txt'), d.uid('Plain')].sort(),
+                    );
+                    for (const uid of [proj.uid, sub.uid, 'vol~sub-evil']) {
+                        expect([uid, d.nodes.get(uid)?.trashTime ?? null]).toEqual([uid, null]);
+                    }
+                    expect(stateDb.listActivity(20).find((a) => a.localRelPath === 'Proj')?.details).toContain(
+                        "what in it has a name this computer can't use stays",
+                    );
+                    expect(outsideRoot(d.rootDir)).toEqual(d.before);
+                    await d.engine.stop();
+                });
+
+                test('once such an item is renamed to a name that can be one here, the folder goes whole (#545)', async () => {
+                    const d = await setup();
+                    d.add('Proj/a.txt', 'a');
+                    d.add('top.txt', 'top');
+                    const proj = d.nodes.get(d.uid('Proj'))!;
+                    d.addNode('vol~proj-evil', proj.uid, '../x', 'now fine');
+                    await d.engine.start({ backgroundInitialReconcile: false });
+                    await d.engine.reconcileNow();
+                    d.rename('vol~proj-evil', 'fine.txt');
+                    await d.fire({
+                        type: DriveEventType.NodeUpdated,
+                        nodeUid: 'vol~proj-evil',
+                        parentNodeUid: proj.uid,
+                        isTrashed: false,
+                        isShared: false,
+                        treeEventScopeId: 'scope-main',
+                        eventId: 'e-renamed',
+                    } as DriveEvent);
+                    expect(d.engine.vfsChildren('Proj').map((e) => e.name)).toEqual(['a.txt', 'fine.txt']);
+
+                    await d.engine.deleteItem('Proj', { trash: true });
+                    await d.engine.replayRemoteOps();
+
+                    expect(d.calls.trashed).toEqual([[proj.uid]]);
+                    await d.engine.stop();
+                });
+            }
+
             test('a bad path a past sync left in the records is never acted on, by a sync pass or a cloud change', async () => {
                 const d = await setup();
                 d.add('Docs/ok.txt', 'ok');
