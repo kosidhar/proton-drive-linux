@@ -15,6 +15,7 @@ pre-release.
 
 ### Fixed
 
+- Files and Nemo no longer show an item's status from before a change made while its folder's status was being fetched (an uploading file showing as synced, say): such an answer is set aside and the status asked for again (#580).
 - A conflict at a path under a symbolic link, left by a sync before links were skipped, no longer stays listed in Needs attention: it goes with the link's records, as do edit baselines and holds kept there (#587).
 - Moving a folder to the Trash in the drive when it holds a file in conflict no longer trashes items in it that the drive didn't show: a folder another device put where yours was moved away, or a cloud folder where this computer has a file. They stay in Proton Drive (#484).
 - Removing an empty folder in the drive right after moving its last item out no longer trashes the folder with that item in it when Proton Drive refuses the move: the folder stays, with the item, and shows again (#477).
