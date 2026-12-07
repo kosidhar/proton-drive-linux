@@ -149,6 +149,17 @@ describe('addresses in the log', () => {
         expect(maskedLogRecord({ ...record, error: undefined }).error).toBeUndefined();
     });
 
+    // #544: a name from Proton Drive can hold a line break or a terminal escape: in the log it can't make a line of its own
+    test('a line break, a carriage return, an escape or a mark that reverses text in a record shows escaped', () => {
+        const record = { time: new Date(0), level: LogLevel.WARNING, loggerName: 'sync', message: 'Kept a\n2026-01-01 INFO fake\r\x1b[2Jb\u202Ec\tok' };
+        expect(maskedLogRecord(record).message).toBe('Kept a\\n2026-01-01 INFO fake\\r\\x1b[2Jb\\u202ec\tok');
+        const error = new Error('Not found: x\ny');
+        const masked = maskedLogRecord({ ...record, error }).error as Error;
+        expect(masked.message).toBe('Not found: x\\ny');
+        expect((masked.stack ?? '').split('\n')[0]).toBe('Error: Not found: x\\ny');
+        expect(maskedLogRecord({ ...record, error: 'a\nb' }).error).toBe('a\\nb');
+    });
+
     test("an address in any logger's line reaches the log file masked", async () => {
         const dir = tempDir();
         const t = initTelemetry({ logDir: dir, logLevel: LogLevel.INFO, sdkLogLevel: LogLevel.INFO, enableConsoleLog: false, enableMetrics: false } as never);

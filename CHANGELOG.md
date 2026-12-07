@@ -15,6 +15,7 @@ pre-release.
 
 ### Fixed
 
+- Names from other people can no longer act on your terminal, notifications or log: `protondrive` prints line breaks, escapes and text-reversing marks in names escaped when its output is a terminal, every desktop notification shows `&`, `<` and `>` in its text as they are, and log lines show such characters escaped, so a name can't fake a line (#544).
 - Move to Trash on a folder in the virtual drive keeps in Proton Drive what in it has a name this computer can't use, with the folders it is in, as a plain sync folder already did: you never saw those items (#545).
 - The tray's notifications show an error with `&`, `<` or `>` in it as it is, and one starting with `-` no longer confuses `notify-send` (#601).
 - Notification titles from the file manager menus show `&`, `<` and `>` in a file name as they are, not as `&amp;`, `&lt;` and `&gt;` (#606).

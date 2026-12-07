@@ -55,6 +55,27 @@ export function syncableName(node: NodeEntity): string | null {
     return remoteNameProblem(name) === null ? name : null;
 }
 
+// A control character, or a mark that reverses the order text is shown in or breaks a line or paragraph: what a name
+// from Proton Drive, someone else's text, may not bring into a terminal or a log line as it is (#544)
+const CONTROLS = /[\u0000-\u0008\u000A-\u001F\u007F-\u009F\u061C\u200E\u200F\u2028\u2029\u202A-\u202E\u2066-\u2069]/g;
+
+// Text with those written as escapes (\n, \r, \x1b, \u202e): a name can't start a line, move the cursor or reorder what
+// is shown after it. A tab stays.
+export function escapeControls(text: string): string {
+    return text.replace(CONTROLS, (c) => {
+        const code = c.charCodeAt(0);
+        if (code === 0x0a) return '\\n';
+        if (code === 0x0d) return '\\r';
+        return code < 0x100 ? `\\x${code.toString(16).padStart(2, '0')}` : `\\u${code.toString(16).padStart(4, '0')}`;
+    });
+}
+
+// Text for the CLI to print: escaped when the output is a terminal, which would act on the escapes, as it is otherwise
+// (a pipe or a file gets the names as they are)
+export function forTerminal(text: string, stream: { isTTY?: boolean } = process.stdout): string {
+    return stream.isTTY ? escapeControls(text) : text;
+}
+
 // A name from Proton Drive as it may be written in a log or a message: JSON, which escapes quotes, backslashes and
 // control characters, with the marks that reverse the order text is shown in, and the line and paragraph separators,
 // escaped too. The name is someone else's text (#536).

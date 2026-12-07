@@ -12,7 +12,7 @@ import {
     runAvailabilityNotify,
     toMyFilesRelPath,
 } from '../src/cli/availabilityCommands';
-import { escapeMarkup, notifySendArgs } from '../src/linux/notifications';
+import { actionNotifySendArgs, escapeMarkup, notifySendArgs } from '../src/linux/notifications';
 import type { AvailabilityAction, AvailabilityResult } from '../src/sync/syncEngine';
 
 const SYNC = '/home/u/ProtonDrive';
@@ -266,7 +266,20 @@ describe('notifications from the menus (#553 review)', () => {
         const log = spyOn(console, 'log').mockImplementation(() => {});
         cleanups.push(() => log.mockRestore());
         desktopNotifier((n) => void sent.push({ title: n.title, body: n.body }))("Can't hide Tom & Jerry <b>", 'a<b>&c');
-        expect(sent).toEqual([{ title: "Can't hide Tom & Jerry <b>", body: 'a&lt;b&gt;&amp;c' }]);
+        // As said: the notification itself escapes it (#544)
+        expect(sent).toEqual([{ title: "Can't hide Tom & Jerry <b>", body: 'a<b>&c' }]);
+    });
+
+    // #544: every desktop notification takes its body as text, whoever sends it: the daemon's, a name in them included
+    test('every notification escapes the markup in its body, and only there', () => {
+        expect(notifySendArgs({ title: 'Tom & <b>', body: 'Docs/<i>a&b</i> was kept' }).slice(-2)).toEqual([
+            'Tom & <b>',
+            'Docs/&lt;i&gt;a&amp;b&lt;/i&gt; was kept',
+        ]);
+        const args = actionNotifySendArgs({ title: 'T <b>', body: 'x<y', actions: [{ key: 'k', label: 'K' }] });
+        expect(args.slice(-3)).toEqual(['--', 'T <b>', 'x&lt;y']);
+        expect(args).toContain('--wait');
+        expect(args).toContain('--action=k=K');
     });
 
     test('a refusal names the action asked for', async () => {
