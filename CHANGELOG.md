@@ -15,6 +15,7 @@ pre-release.
 
 ### Fixed
 
+- Moving a folder to the Trash in the drive when it holds a file in conflict no longer trashes items in it that the drive didn't show: a folder another device put where yours was moved away, or a cloud folder where this computer has a file. They stay in Proton Drive (#484).
 - A copy kept on this computer after someone you share with renames its item in Proton Drive to a name Linux can't use no longer uploads again as a new item on its own: Home lists it with **Upload as new** and **Keep only here**. Renaming the item over and over can't make you re-upload a folder each time any more (#541).
 - Names from other people can no longer act on your terminal, notifications or log: `protondrive` prints line breaks, escapes and text-reversing marks in names escaped when its output is a terminal, every desktop notification shows `&`, `<` and `>` in its text as they are, and log lines show such characters escaped, so a name can't fake a line (#544).
 - Move to Trash on a folder in the virtual drive keeps in Proton Drive what in it has a name this computer can't use, with the folders it is in, as a plain sync folder already did: you never saw those items (#545).
