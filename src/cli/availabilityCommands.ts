@@ -2,7 +2,8 @@ import path from 'node:path';
 
 import { defaultControlSocketPath } from '../daemon/controlServer';
 import type { AvailabilityAction } from '../sync/syncEngine';
-import { escapeMarkup, sendDesktopNotification } from '../linux/notifications';
+import { sendDesktopNotification } from '../linux/notifications';
+import { forTerminal } from '../sdk/node';
 import { controlSocketDirProblem } from './daemonProbe';
 
 export const DAEMON_NOT_RUNNING_MESSAGE = `The Proton Drive daemon isn't running; start it with "protondrive daemon".`;
@@ -117,7 +118,7 @@ export async function runAvailabilityCommand(
         return 1;
     }
     const verbs = { pin: 'Pinning', free: 'Freeing', hide: 'Hiding', unhide: 'Unhiding', status: 'Checking' };
-    console.log(`${verbs[action]} ${relPath || '/my-files'}…`);
+    console.log(`${verbs[action]} ${forTerminal(relPath || '/my-files')}…`);
 
     const result = await requestAvailability(action, relPath, socketPath);
     if (result.kind === 'down') {
@@ -130,7 +131,7 @@ export async function runAvailabilityCommand(
     }
     const body = result.body;
 
-    console.log(`${relPath || '/my-files'}: ${body.state}`);
+    console.log(`${forTerminal(relPath || '/my-files')}: ${body.state}`);
     for (const kept of body.kept ?? []) {
         console.log(`Kept on this device: ${kept}`);
     }
@@ -276,9 +277,9 @@ export function parseAvailabilityArgs(rest: string[]): { notify: boolean; target
 /** A notifier for the file managers' menus: prints the message and shows it as a desktop notification. */
 export function desktopNotifier(send: typeof sendDesktopNotification = sendDesktopNotification): Notify {
     return (title, body) => {
-        console.log(`${title}: ${body}`);
-        // Only the body may carry markup: the title is plain text, which the desktop escapes itself (#606)
-        send({ title, body: escapeMarkup(body) });
+        console.log(forTerminal(`${title}: ${body}`));
+        // Both as plain text: the notification escapes the body's markup itself (#544), and the title is plain text (#606)
+        send({ title, body });
     };
 }
 

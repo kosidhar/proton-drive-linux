@@ -42,7 +42,10 @@ export function escapeMarkup(text: string): string {
     return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-/** notify-send's arguments; `--` ends its options, so a title or body that starts with `-` (a file named `-h`) is text. */
+/**
+ * notify-send's arguments; `--` ends its options, so a title or body that starts with `-` (a file named `-h`) is text.
+ * Both are given as plain text: the body is escaped here, for every sender, as names in it are someone else's (#544).
+ */
 export function notifySendArgs(options: { title: string; body: string; urgency?: NotificationUrgency; icon?: string }): string[] {
     return [
         '--app-name=Proton Drive',
@@ -50,7 +53,27 @@ export function notifySendArgs(options: { title: string; body: string; urgency?:
         `--icon=${options.icon ?? APP_ID}`,
         '--',
         options.title,
-        options.body,
+        escapeMarkup(options.body),
+    ];
+}
+
+/** The same for a notification with buttons, which notify-send waits on to say which was chosen. */
+export function actionNotifySendArgs(options: {
+    title: string;
+    body: string;
+    actions: NotificationAction[];
+    urgency?: NotificationUrgency;
+    icon?: string;
+}): string[] {
+    return [
+        '--app-name=Proton Drive',
+        `--urgency=${options.urgency ?? 'normal'}`,
+        `--icon=${options.icon ?? APP_ID}`,
+        '--wait',
+        ...options.actions.map((action) => `--action=${action.key}=${action.label}`),
+        '--',
+        options.title,
+        escapeMarkup(options.body),
     ];
 }
 
@@ -102,17 +125,7 @@ export async function sendActionNotification(options: {
     if (options.enabled === false) {
         return null;
     }
-    const argv = [
-        options.command ?? 'notify-send',
-        '--app-name=Proton Drive',
-        `--urgency=${options.urgency ?? 'normal'}`,
-        `--icon=${options.icon ?? APP_ID}`,
-        '--wait',
-        ...options.actions.map((action) => `--action=${action.key}=${action.label}`),
-        '--',
-        options.title,
-        options.body,
-    ];
+    const argv = [options.command ?? 'notify-send', ...actionNotifySendArgs(options)];
     const started = Date.now();
     try {
         const proc = Bun.spawn(argv, { stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', timeout: ACTION_WAIT_MS });

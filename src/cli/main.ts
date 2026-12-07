@@ -13,6 +13,7 @@ import {
     downloadDriveNodeToLocal,
     getClaimedSize,
     getConfig,
+    forTerminal,
     getName,
     init as initSdkRuntime,
     listFolderChildren,
@@ -445,7 +446,7 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
             // A running daemon resolves it with its own engine, over the user-only control socket
             if (await isDaemonRunning()) {
                 const resolved = await resolveConflictOnDaemon(id, choice);
-                console.log(`Conflict #${id} (${resolved.localRelPath}) resolved with ${choice}.`);
+                console.log(`Conflict #${id} (${forTerminal(resolved.localRelPath)}) resolved with ${choice}.`);
                 return;
             }
             refuseWhileMoving();
@@ -458,7 +459,7 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
                 const choice = args[3] as 'keep-both' | 'keep-local' | 'keep-remote';
                 const engine = createStandaloneSyncEngine(runtime, stateDb);
                 const resolved = await engine.resolveConflictManually(id, choice);
-                console.log(`Conflict #${id} (${resolved.localRelPath}) resolved with ${choice}.`);
+                console.log(`Conflict #${id} (${forTerminal(resolved.localRelPath)}) resolved with ${choice}.`);
             } else {
                 const conflicts = stateDb.listConflicts(true);
                 if (jsonFlag) {
@@ -468,7 +469,7 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
                 } else {
                     for (const c of conflicts) {
                         console.log(
-                            `#${c.id} [${c.resolved ? `RESOLVED: ${c.resolution}` : 'UNRESOLVED'}] ${c.localRelPath} (${new Date(c.detectedAt).toISOString()})`,
+                            `#${c.id} [${c.resolved ? `RESOLVED: ${c.resolution}` : 'UNRESOLVED'}] ${forTerminal(c.localRelPath)} (${new Date(c.detectedAt).toISOString()})`,
                         );
                     }
                 }
@@ -503,7 +504,7 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
             console.log(JSON.stringify({ folders }, null, 2));
         } else {
             for (const folder of folders) {
-                console.log(`/my-files/${folder.name}  [${folder.availability}]`);
+                console.log(`/my-files/${forTerminal(folder.name)}  [${folder.availability}]`);
             }
         }
         return;
@@ -538,7 +539,7 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
             } else {
                 for (const item of items) {
                     const prefix = item.type === 'folder' ? 'd' : '-';
-                    console.log(`${prefix}  ${formatBytes(item.size).padStart(10)}  ${item.modified}  ${item.name}`);
+                    console.log(`${prefix}  ${formatBytes(item.size).padStart(10)}  ${item.modified}  ${forTerminal(item.name)}`);
                 }
             }
         } finally {
@@ -561,7 +562,7 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
                 PathType.Devices,
             ]);
             const created = await runtime.sdk.createFolder(parent, name);
-            console.log(`Created folder '${getName(created)}' (${created.uid})`);
+            console.log(`Created folder '${forTerminal(getName(created))}' (${created.uid})`);
         } finally {
             await runtime.dispose();
         }
@@ -587,7 +588,7 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
                 parentNode,
                 localPath: path.resolve(localFile),
             });
-            console.log(`Upload ${res.status}: ${res.remoteName} (${formatBytes(res.size)}, sha1=${res.sha1})`);
+            console.log(`Upload ${res.status}: ${forTerminal(res.remoteName)} (${formatBytes(res.size)}, sha1=${res.sha1})`);
         } finally {
             await runtime.dispose();
         }

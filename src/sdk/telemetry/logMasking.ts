@@ -1,5 +1,7 @@
 import { LogHandler, LogRecord } from '@protontech/drive-sdk/telemetry';
 
+import { escapeControls } from '../node';
+
 // No email address reaches the log file or Sentry's breadcrumbs, whichever logger writes it (#216). The SDKs log them:
 // the drive SDK's sharing logger at INFO ("Inviting user …", sharingManagement.ts), and the account SDK at ERROR when an
 // address's keys can't be loaded (addresses.ts), with an error whose message holds the request's URL, where the address
@@ -25,19 +27,29 @@ function maskedError(error: unknown): unknown {
     if (error === undefined || error === null) return error;
     if (Array.isArray(error)) return error.map(maskedError);
     if (error instanceof Error) {
-        const masked = new Error(maskEmails(error.message));
+        const masked = new Error(logText(error.message));
         masked.name = error.name;
-        masked.stack = error.stack === undefined ? undefined : maskEmails(error.stack);
+        // The stack starts with the message, a name in it with any line break it has: that line as the message is now
+        const header = `${error.name}: ${error.message}`;
+        const stack = error.stack?.startsWith(header) ? `${error.name}: ${masked.message}${error.stack.slice(header.length)}` : error.stack;
+        masked.stack = stack === undefined ? undefined : maskEmails(stack);
         return masked;
     }
-    return maskEmails(String(error));
+    return logText(String(error));
+}
+
+// A message as a log line may show it: no address, and no line break or terminal escape a name from Proton Drive brought
+// in, which would make a line of its own or rewrite the terminal reading the log (#544)
+function logText(text: string): string {
+    return escapeControls(maskEmails(text));
 }
 
 export function maskedLogRecord(log: LogRecord): LogRecord {
-    return { ...log, message: maskEmails(log.message), error: maskedError(log.error) };
+    return { ...log, message: logText(log.message), error: maskedError(log.error) };
 }
 
-// Hands each record to the handlers that write it out (the file, Sentry, the console) with every address masked
+// Hands each record to the handlers that write it out (the file, Sentry, the console) with every address masked, and
+// control characters escaped
 export class MaskingLogHandler implements LogHandler {
     constructor(private readonly handlers: LogHandler[]) {}
 

@@ -15,6 +15,7 @@ pre-release.
 
 ### Fixed
 
+- Names from other people can no longer act on your terminal, notifications or log: `protondrive` prints line breaks, escapes and text-reversing marks in names escaped when its output is a terminal, every desktop notification shows `&`, `<` and `>` in its text as they are, and log lines show such characters escaped, so a name can't fake a line (#544).
 - The tray's notifications show an error with `&`, `<` or `>` in it as it is, and one starting with `-` no longer confuses `notify-send` (#601).
 - Notification titles from the file manager menus show `&`, `<` and `>` in a file name as they are, not as `&amp;`, `&lt;` and `&gt;` (#606).
 - A sync pass checks where an item is now before acting on its folder's listing: a file deleted here that was moved on the web meanwhile is no longer trashed from where it was, and a copy already moved to follow a web move is no longer moved back (#591).
