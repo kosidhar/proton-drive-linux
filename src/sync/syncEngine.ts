@@ -226,6 +226,17 @@ export class FilesMissingRefused extends Error {
 }
 
 const MAX_REMEMBERED_SKIPPED = 2048;
+// How many links an Activity line about skipped links names (#579)
+const MAX_SKIPPED_LINK_SAMPLES = 3;
+// How many skipped links the user was last told of in a notification, across restarts (#579)
+const SKIPPED_LINKS_TOLD_META = 'skippedSymlinksNotified';
+
+// The symbolic links a pass (or an operation) skipped: how many, the first few, and whether records went for any (#579)
+interface SkippedLinksBatch {
+    count: number;
+    samples: string[];
+    dropped: boolean;
+}
 const MAX_SKIPPED_WARNINGS_PER_SUMMARY = 10;
 
 interface SkippedUnsafeName {
@@ -759,6 +770,7 @@ export class ProtonDriveSyncEngine {
     private enterSkippedNamesBatch(): void {
         if (this.skippedNamesDepth === 0) {
             this.passSkippedNames = new SkippedNamesBatch();
+            this.passSkippedLinks = { count: 0, samples: [], dropped: false };
         }
         this.skippedNamesDepth += 1;
     }
@@ -790,6 +802,11 @@ export class ProtonDriveSyncEngine {
         this.passSkippedNames = null;
         if (pending && pending.count > 0) {
             this.emitSkippedNamesSummary(pending);
+        }
+        const links = this.passSkippedLinks;
+        this.passSkippedLinks = null;
+        if (links && links.count > 0) {
+            this.emitSkippedLinks(links);
         }
     }
 
@@ -860,11 +877,46 @@ export class ProtonDriveSyncEngine {
         }
         this.skippedSymlinksTold.add(relPath);
         this.logger.warn(`Skipping symbolic link ${quotedName(relPath)}: symbolic links aren't synced and stay on this computer`);
-        const before = dropped > 0 ? '. What was synced through it before stays in Proton Drive as it is, no longer synced from here' : '';
+        // Summed up per pass (or operation), as names that can't be here are (#542): a node_modules or a venv full of links
+        // makes one Activity line, not one per link at every start (#579)
+        const batch = this.passSkippedLinks ?? { count: 0, samples: [], dropped: false };
+        batch.count += 1;
+        if (batch.samples.length < MAX_SKIPPED_LINK_SAMPLES) {
+            batch.samples.push(relPath);
+        }
+        batch.dropped ||= dropped > 0;
+        if (this.passSkippedLinks === null) {
+            this.emitSkippedLinks(batch);
+        }
+    }
+
+    // One Activity line for the links a pass (or an operation) skipped. The user is told once, in a notification, the
+    // first time links are found, and again only when more are found than were told of before, across restarts (#579).
+    private emitSkippedLinks(batch: SkippedLinksBatch): void {
+        const first = batch.samples[0]!;
+        const before = batch.dropped
+            ? `. What was synced through ${batch.count === 1 ? 'it' : 'any of them'} before stays in Proton Drive as it is, no longer synced from here`
+            : '';
         this.stateDb.logActivity({
             action: 'error',
-            localRelPath: relPath,
-            details: `Not synced: ${quotedName(relPath)} is a symbolic link. Symbolic links aren't synced and stay on this computer${before}`,
+            localRelPath: batch.count === 1 ? first : '/',
+            details:
+                batch.count === 1
+                    ? `Not synced: ${quotedName(first)} is a symbolic link. Symbolic links aren't synced and stay on this computer${before}`
+                    : `Not synced: ${batch.count} symbolic links in the sync folder, for example ${batch.samples.map(quotedName).join(', ')}. Symbolic links aren't synced and stay on this computer${before}`,
+        });
+        const known = this.skippedSymlinksTold.size;
+        if (known <= Number(this.stateDb.getMeta(SKIPPED_LINKS_TOLD_META) ?? 0)) {
+            return;
+        }
+        this.stateDb.setMeta(SKIPPED_LINKS_TOLD_META, String(known));
+        sendDesktopNotification({
+            title: "Proton Drive: symbolic links aren't synced",
+            body:
+                known === 1
+                    ? `${quotedName(first)} is a symbolic link: it, and what it points to, stay on this computer and aren't synced to Proton Drive.`
+                    : `${known} symbolic links in your Proton Drive folder, such as ${quotedName(first)}, aren't synced: they, and what they point to, stay on this computer. Activity has more.`,
+            enabled: this.stateDb.getSettings().notificationsEnabled,
         });
     }
 
@@ -5582,6 +5634,7 @@ export class ProtonDriveSyncEngine {
     // Whether the records' paths were looked at for links since this engine was made (see dropRecordsAtLinks)
     private linksLookedAt = false;
     private passSkippedNames: SkippedNamesBatch | null = null;
+    private passSkippedLinks: SkippedLinksBatch | null = null;
     private skippedNamesDepth = 0;
 
     private refusePlaceholder(rel: string): void {

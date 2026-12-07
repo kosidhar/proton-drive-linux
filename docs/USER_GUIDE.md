@@ -27,7 +27,9 @@ indexer or another app downloads files on its own, block it (see
 are kept, so nothing is overwritten.
 
 **Symbolic links aren't synced.** Any symlink inside the sync folder is skipped: it is never uploaded, downloads never
-follow it, and it gets no status icon. The link, and what it points to, are left as they are.
+follow it, and it gets no status icon. The link, and what it points to, are left as they are. The first time links are
+found, a notification says so (again only if more turn up later), and Activity has one line for the links each sync
+skips, naming a few of them.
 
 If an earlier version synced a folder or file through a link, its copy in Proton Drive is left as it was, and no longer
 syncs: changes made through the link aren't uploaded.
