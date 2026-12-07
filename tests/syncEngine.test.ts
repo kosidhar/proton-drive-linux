@@ -10810,6 +10810,70 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
                     expect(d.nodes.get('vol~X/a.txt')?.content).toBe('a');
                 });
 
+                // #484: what is visited in a folder holding a collision is judged as a delete of it alone would be: a
+                // cloud item that isn't what the drive showed at its path (another node, or one of the other kind) stays
+                const collidingInDocs = async () => {
+                    const d = setup();
+                    (d.engine as any).options.moveToDesktopTrash = async (fullPath: string) => {
+                        d.handedToTrash.push(fullPath);
+                        await rm(fullPath, { recursive: true, force: true });
+                        return true;
+                    };
+                    d.add('Docs/other.txt', 'o');
+                    d.add('Docs/Sub/x.txt', 'x');
+                    await pinnedAndSynced(d, d.add('Docs').uid);
+                    addOtherNode(d, 'vol~C', 'vol~Docs', 'c.txt', 'cloud-c');
+                    await d.files.writeLocal('Docs/c.txt', 'local-c'); // unrecorded colliding file
+                    return d;
+                };
+                const trashedBy = (w: ReturnType<typeof journalling>) =>
+                    w
+                        .journalled()
+                        .filter((op) => op.kind === 'trash')
+                        .map((op) => op.nodeUid)
+                        .sort();
+
+                test('Move to Trash of a folder holding a collision keeps a new cloud folder at a subfolder whose node moved away (#484)', async () => {
+                    const d = await collidingInDocs();
+                    movedByAnotherDevice(d, 'vol~Docs/Sub', { parentUid: d.root.uid });
+                    addOtherNode(d, 'vol~N', 'vol~Docs', 'Sub');
+                    addOtherNode(d, 'vol~N/n.txt', 'vol~N', 'n.txt', 'theirs');
+                    const w = journalling(d);
+
+                    await d.engine.deleteItem('Docs', { trash: true });
+
+                    expect(trashedBy(w)).toEqual(['vol~Docs/other.txt']);
+                    await d.engine.replayRemoteOps();
+                    expect(d.calls.trashed.flat().sort()).toEqual(['vol~Docs/other.txt']);
+                    expect(d.nodes.get('vol~N/n.txt')?.content).toBe('theirs');
+                    expect(d.nodes.get('vol~Docs/Sub/x.txt')?.content).toBe('x');
+                    expect(d.nodes.get('vol~C')?.content).toBe('cloud-c');
+                });
+
+                test('Move to Trash of a folder holding a collision keeps a cloud folder where this computer has a file (#484)', async () => {
+                    const d = await collidingInDocs();
+                    addOtherNode(d, 'vol~K', 'vol~Docs', 'k');
+                    addOtherNode(d, 'vol~K/inner.txt', 'vol~K', 'inner.txt', 'theirs');
+                    await d.files.writeLocal('Docs/k', 'a file here'); // unrecorded, over the cloud folder
+                    const w = journalling(d);
+
+                    await d.engine.deleteItem('Docs', { trash: true });
+
+                    expect(trashedBy(w)).toEqual(['vol~Docs/Sub', 'vol~Docs/other.txt']);
+                    await d.engine.replayRemoteOps();
+                    expect(d.nodes.get('vol~K/inner.txt')?.content).toBe('theirs');
+                    expect(d.calls.trashed.flat()).not.toContain('vol~K');
+                });
+
+                test('control: Move to Trash of a folder holding a collision trashes what else the drive showed in it (#484)', async () => {
+                    const d = await collidingInDocs();
+                    const w = journalling(d);
+
+                    await d.engine.deleteItem('Docs', { trash: true });
+
+                    expect(trashedBy(w)).toEqual(['vol~Docs/Sub', 'vol~Docs/other.txt']);
+                });
+
                 test('rmdir of an empty moved-away recorded folder over an empty new cloud folder G keeps G indexed and untrashed', async () => {
                     const d = setup();
                     d.add('Docs/E');

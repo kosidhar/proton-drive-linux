@@ -7190,9 +7190,23 @@ export class ProtonDriveSyncEngine {
         const latest = new Map(this.latestOpPerNode().map((op) => [op.nodeUid, op]));
         const holdsCollision = (folderRel: string) =>
             collisions.some((rel) => rel.startsWith(`${folderRel}/`)) || keptFolders.some((rel) => isSameOrUnder(rel, folderRel));
+        const root = this.localRoot();
         const visit = (folderRel: string) => {
             for (const child of this.index.listChildren(folderRel)) {
                 if (takesAway(latest.get(child.uid), child) || collisions.includes(child.relPath)) {
+                    continue;
+                }
+                // Judged as a delete of it alone would be (#484): a cloud item that isn't what the drive showed here (one of
+                // the other kind than the local item, or another node than the one recorded here, as when another device
+                // moved that away and put a new one in its place) stays, with what it holds. This computer's own node
+                // goes, unless it is in what stays or another device moved it away (trashTargets).
+                const otherKind = otherKindAt(lstatSync(localPathIn(root, child.relPath), { throwIfNoEntry: false }), child);
+                if (otherKind || (!isProvisional(child.uid) && this.ownNodeAt(child.relPath, child) !== child.uid)) {
+                    for (const [uid, where] of this.trashTargets(child.relPath, null)) {
+                        if (!this.isAtOrIn(uid, child) && !collisions.includes(where) && !holdsCollision(where)) {
+                            targets.set(uid, where);
+                        }
+                    }
                     continue;
                 }
                 if (child.type === 'folder' && holdsCollision(child.relPath)) {
