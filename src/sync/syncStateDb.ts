@@ -773,6 +773,34 @@ export class SyncStateDatabase {
         this.db.query(`DELETE FROM name_holds WHERE ${selfOrDescendantWhere('relPath')}`).run(selfOrDescendant(relPath));
     }
 
+    // What a sync keeps at a path and under it besides the records (#587): conflicts waiting for the user, edit baselines,
+    // cut-short holds and name holds. Whether there are any, and dropping them, in one transaction; a settled conflict
+    // stays in the history.
+    hasRowsBesideRecordsUnder(relPath: string): boolean {
+        const range = selfOrDescendant(relPath);
+        const row = this.db
+            .query(
+                `SELECT EXISTS (SELECT 1 FROM conflicts WHERE resolved = 0 AND (${selfOrDescendantWhere('localRelPath')}))
+                     OR EXISTS (SELECT 1 FROM drive_edit_baselines WHERE ${selfOrDescendantWhere('relPath')})
+                     OR EXISTS (SELECT 1 FROM cut_short_files WHERE ${selfOrDescendantWhere('relPath')})
+                     OR EXISTS (SELECT 1 FROM name_holds WHERE ${selfOrDescendantWhere('relPath')}) AS found`,
+            )
+            .get(range) as { found: number };
+        return row.found === 1;
+    }
+
+    dropRowsBesideRecordsUnder(relPath: string): void {
+        this.db.transaction(() => {
+            this.db
+                .query(`DELETE FROM conflicts WHERE resolved = 0 AND (${selfOrDescendantWhere('localRelPath')})`)
+                .run(selfOrDescendant(relPath));
+            this.dropEditBaselines(relPath);
+            this.dropCutShort(relPath);
+            this.dropNameHolds(relPath);
+        })();
+        this.onChange?.(relPath, true);
+    }
+
     // Keep only here: held still, and off the list
     keepNameHold(relPath: string): void {
         this.db.query('UPDATE name_holds SET kept = 1 WHERE relPath = $relPath').run({ $relPath: relPath });

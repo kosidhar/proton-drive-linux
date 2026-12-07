@@ -170,6 +170,54 @@ describe('records a sync before #559 made through a symbolic link (#578)', () =>
                 });
             }
 
+            // #587: what else a sync kept at a path (a conflict waiting for the user, an edit baseline, a cut-short hold, a name
+            // hold) goes with the records at and under a link, the first time the link is seen; one under a link with no
+            // records too. What isn't under a link stays, and a conflict already settled stays in the history.
+            test('conflicts waiting, edit baselines, cut-short and name holds at or under a link are dropped with its records (#587)', async () => {
+                const d = await upgrade({ pinned: false });
+                const conflict = (rel: string, resolved = false) =>
+                    stateDb.recordConflict({
+                        localRelPath: rel,
+                        nodeUid: `n-${rel}`,
+                        localSha1: 'l',
+                        remoteSha1: 'r',
+                        localMtimeMs: 1,
+                        remoteMtimeMs: 2,
+                        resolved,
+                        resolution: resolved ? 'keep-both' : null,
+                    });
+                const baseline = (rel: string) =>
+                    stateDb.recordEditBaseline({ relPath: rel, nodeUid: `n-${rel}`, parentUid: null, sha1: null, mtimeMs: 1, size: 1 });
+                const cutShort = (rel: string) => stateDb.holdCutShort({ relPath: rel, nodeUid: null, size: 1, mtimeMs: 1, detectedAt: 1 });
+                const nameHold = (rel: string) => stateDb.holdForName({ relPath: rel, type: 'file', detectedAt: 1 });
+                conflict('Shared/Sub/a.txt');
+                conflict('Shared/Sub/b.txt', true);
+                baseline('Shared/note.txt');
+                cutShort('Shared/Sub/b.txt');
+                nameHold('Shared/Sub/c.txt');
+                // A link with no records, only a conflict waiting under it
+                await mkdir(path.join(tempDir, 'Lone'), { recursive: true });
+                await writeFile(path.join(tempDir, 'Lone', 'x.txt'), 'x');
+                await symlink(path.join(tempDir, 'Lone'), d.local('Shared/Lone'));
+                conflict('Shared/Lone/x.txt');
+                // Not under a link: stays
+                conflict('Shared/keep.txt');
+                baseline('Shared/keep.txt');
+                cutShort('Shared/keep.txt');
+
+                await d.engine.reconcileNow();
+
+                const waiting = stateDb.listConflicts().map((c) => c.localRelPath);
+                expect(waiting).toEqual(['Shared/keep.txt']);
+                expect(stateDb.listConflicts(true).map((c) => c.localRelPath).sort()).toEqual(['Shared/Sub/b.txt', 'Shared/keep.txt']);
+                expect(stateDb.listEditBaselines().map((b) => b.relPath)).toEqual(['Shared/keep.txt']);
+                expect(stateDb.listCutShort().map((c) => c.relPath)).toEqual(['Shared/keep.txt']);
+                expect(stateDb.listNameHolds({ kept: true }).map((h) => h.relPath)).toEqual([]);
+                expect(d.calls.trashed).toEqual([]);
+                expect(d.calls.uploads).toEqual([]);
+                await d.engine.stop();
+            });
+
             test('a link above recorded items, with no record of its own, has their records dropped at start', async () => {
                 let signedIn = false;
                 const d = await upgrade({ pinned: layout === 'plain', signedIn: () => signedIn });
