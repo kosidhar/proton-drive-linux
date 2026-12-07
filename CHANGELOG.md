@@ -6,6 +6,8 @@ pre-release.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-07
+
 ### Added
 
 - Settings has an **About & help** card: the app's, the background service's and the drive helper's versions, with a warning when they differ (a sign of two installs mixed), **Open logs folder**, **Copy diagnostics** for a bug report (no file names or email; the last error only if you tick it) and **Report a problem**. Clicking the version in the sidebar opens it (#96).
@@ -128,7 +130,8 @@ The first public pre-release.
 - An app and a tray menu with status, storage, activity and settings, and Proton Drive's trash on the web.
 - Packages: `.deb`, `.rpm`, AppImage and a tarball.
 
-[Unreleased]: https://github.com/kosidhar/proton-drive-linux/compare/v0.1.4...HEAD
+[Unreleased]: https://github.com/kosidhar/proton-drive-linux/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/kosidhar/proton-drive-linux/releases/tag/v0.2.0
 [0.1.4]: https://github.com/kosidhar/proton-drive-linux/releases/tag/v0.1.4
 [0.1.3]: https://github.com/kosidhar/proton-drive-linux/releases/tag/v0.1.3
 [0.1.2]: https://github.com/kosidhar/proton-drive-linux/releases/tag/v0.1.2

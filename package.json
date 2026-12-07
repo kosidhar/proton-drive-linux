@@ -1,7 +1,7 @@
 {
     "name": "kosidhar-protondrive",
     "private": true,
-    "version": "0.1.4",
+    "version": "0.2.0",
     "description": "Unofficial Proton Drive client for Ubuntu/Linux powered by Proton Drive SDK",
     "license": "MIT",
     "main": "src/cli/main.ts",
