@@ -119,6 +119,11 @@ describe('records a sync before #559 made through a symbolic link (#578)', () =>
                 return { ...drive, engine, root, target, noteTarget, local, handleLocal, cloudHas };
             };
 
+            // What the disk holds once the engine has seen the links: in the virtual drive's store they are removed (#588),
+            // never what they point to; elsewhere they stay as they are
+            // and Proton Drive's items show there again (downloaded where kept here), so only what is outside it is compared
+            const afterStoreLinks = (lines: string[]) => (layout === 'virtual' ? lines.filter((l) => !l.startsWith('files/')) : lines);
+
             const cloudItems = ['Shared/Sub', 'Shared/Sub/a.txt', 'Shared/Sub/b.txt', 'Shared/Sub/c.txt', 'Shared/note.txt'];
 
             for (const pinned of [false, true]) {
@@ -137,7 +142,29 @@ describe('records a sync before #559 made through a symbolic link (#578)', () =>
                     expect(d.calls.uploads).toEqual([]);
                     expect(d.calls.trashed).toEqual([]);
                     expect(cloudItems.filter((rel) => !d.cloudHas(rel))).toEqual([]);
-                    expect(snapshot(tempDir)).toEqual(disk);
+                    expect(afterStoreLinks(snapshot(tempDir))).toEqual(afterStoreLinks(disk));
+                    if (layout === 'virtual') {
+                        // #588: the drive can't show a link, so it goes from the store: only the link, never what it points
+                        // to. Proton Drive's items then show as any do, and Activity says where each link pointed
+                        expect(lstatSync(d.local('Shared/Sub'), { throwIfNoEntry: false })?.isSymbolicLink() ?? false).toBe(false);
+                        expect(lstatSync(d.local('Shared/note.txt'), { throwIfNoEntry: false })?.isSymbolicLink() ?? false).toBe(false);
+                        expect(readFileSync(path.join(d.target, 'a.txt'), 'utf8')).toBe('edited through the link');
+                        expect(readFileSync(d.noteTarget, 'utf8')).toBe('note');
+                        const shared = d.engine.itemStates('Shared')!;
+                        expect(shared.children.Sub?.availability).toBe(pinned ? 'pinned' : 'online-only');
+                        expect(shared.children['note.txt']?.availability).toBe(pinned ? 'pinned' : 'online-only');
+                        for (const [link, target] of [
+                            ['Shared/Sub', d.target],
+                            ['Shared/note.txt', d.noteTarget],
+                        ]) {
+                            const activity = stateDb.listActivity(50).filter((a) => a.localRelPath === link && a.details.startsWith('Removed'));
+                            expect([link, activity.length]).toEqual([link, 1]);
+                            expect(activity[0]!.details).toContain(`"${target}"`);
+                        }
+                        expect(stateDb.listActivity(50).filter((a) => a.details.startsWith('Not synced'))).toEqual([]);
+                        await d.engine.stop();
+                        return;
+                    }
                     // The records at and under the links are gone; the others stay
                     expect(stateDb.getItemsUnder('Shared/Sub')).toEqual([]);
                     expect(stateDb.getItemByPath('Shared/note.txt')).toBeNull();
@@ -169,6 +196,36 @@ describe('records a sync before #559 made through a symbolic link (#578)', () =>
                     await d.engine.stop();
                 });
             }
+
+            // #588: a link left in the drive's store after its records went (a version with #578 ran before this one) is
+            // found by the next pass and removed: only the link. Nothing is trashed, and the folder shows from Proton Drive.
+            test('a link in the store with no records left is removed by the next pass, and nothing is trashed (#588)', async () => {
+                const d = await upgrade({ pinned: false });
+                const first = d.engine;
+                await first.reconcileNow(); // #578: the records go (and in the store, #588, the links)
+                await first.stop();
+                if (layout === 'virtual') {
+                    // As a version with #578 but not #588 left it: the links still there, their records gone
+                    await symlink(d.target, d.local('Shared/Sub'));
+                }
+                expect(stateDb.getItemsUnder('Shared/Sub')).toEqual([]);
+                const again = new ProtonDriveSyncEngine(d.sdk, d.eventsManager, { isLoggedIn: () => true }, stateDb, d.logger, {
+                    ...uploadAtOnce,
+                    ...roomyDisk,
+                    ...(layout === 'virtual' ? { backingDir: path.join(tempDir, 'files') } : {}),
+                    moveToDesktopTrash: async () => false,
+                    forgetFailedThumbnail: async () => {},
+                });
+                await again.reconcileNow();
+                expect(lstatSync(d.local('Shared/Sub'), { throwIfNoEntry: false })?.isSymbolicLink() ?? false).toBe(layout === 'plain');
+                expect(readdirSync(d.target).sort()).toEqual(['a.txt', 'b.txt', 'c.txt']);
+                expect(d.calls.trashed).toEqual([]);
+                expect(d.calls.uploads).toEqual([]);
+                if (layout === 'virtual') {
+                    expect(again.itemStates('Shared')!.children.Sub?.availability).toBe('online-only');
+                }
+                await again.stop();
+            });
 
             // #587: what else a sync kept at a path (a conflict waiting for the user, an edit baseline, a cut-short hold, a name
             // hold) goes with the records at and under a link, the first time the link is seen; one under a link with no
@@ -222,7 +279,7 @@ describe('records a sync before #559 made through a symbolic link (#578)', () =>
                 let signedIn = false;
                 const d = await upgrade({ pinned: layout === 'plain', signedIn: () => signedIn });
                 // All of Shared behind one link, with no record for Shared itself
-                await rm(d.local('Shared/Sub'));
+                await rm(d.local('Shared/Sub'), { force: true }); // the drive's store has none any more (#588)
                 await rename(d.target, d.local('Shared/Sub'));
                 const sharedTarget = path.join(tempDir, 'Shared');
                 await rename(d.local('Shared'), sharedTarget);
@@ -233,9 +290,9 @@ describe('records a sync before #559 made through a symbolic link (#578)', () =>
                 await d.engine.start({ backgroundInitialReconcile: false });
 
                 expect(stateDb.getItemsUnder('Shared')).toEqual([]);
-                expect(snapshot(tempDir)).toEqual(disk);
+                expect(afterStoreLinks(snapshot(tempDir))).toEqual(afterStoreLinks(disk));
                 signedIn = true;
-                await rm(d.local('Shared'));
+                await rm(d.local('Shared'), { force: true }); // the drive's store has none any more (#588)
                 await d.handleLocal('Shared');
                 await d.handleLocal('Shared/keep.txt');
                 await d.engine.reconcileNow();
@@ -250,7 +307,7 @@ describe('records a sync before #559 made through a symbolic link (#578)', () =>
                 await d.engine.reconcileNow(); // the upgraded engine's first pass sees the links
                 const target = snapshot(d.target);
 
-                await rm(d.local('Shared/Sub'));
+                await rm(d.local('Shared/Sub'), { force: true }); // the drive's store has none any more (#588)
                 await mkdir(d.local('Shared/Sub'));
                 await d.handleLocal('Shared/Sub');
                 for (const name of ['a.txt', 'b.txt', 'c.txt']) {
@@ -280,7 +337,7 @@ describe('records a sync before #559 made through a symbolic link (#578)', () =>
                 const d = await upgrade({ pinned: layout === 'plain' });
                 await d.engine.reconcileNow();
 
-                await rm(d.local('Shared/note.txt'));
+                await rm(d.local('Shared/note.txt'), { force: true }); // the drive's store has none any more (#588)
                 await d.handleLocal('Shared/note.txt');
                 await d.engine.reconcileNow();
 
@@ -298,9 +355,9 @@ describe('records a sync before #559 made through a symbolic link (#578)', () =>
             test('a synced folder and file moved out and linked back while it runs: replacing the links later trashes nothing', async () => {
                 const d = await upgrade({ pinned: layout === 'plain' });
                 // Put back as they were, synced, before the engine first looks at them
-                await rm(d.local('Shared/Sub'));
+                await rm(d.local('Shared/Sub'), { force: true }); // the drive's store has none any more (#588)
                 await rename(d.target, d.local('Shared/Sub'));
-                await rm(d.local('Shared/note.txt'));
+                await rm(d.local('Shared/note.txt'), { force: true }); // the drive's store has none any more (#588)
                 await rename(d.noteTarget, d.local('Shared/note.txt'));
                 await d.engine.reconcileNow();
                 expect(stateDb.getItemsUnder('Shared/Sub').length).toBe(4);
@@ -315,9 +372,9 @@ describe('records a sync before #559 made through a symbolic link (#578)', () =>
                 expect(stateDb.getItemsUnder('Shared/Sub')).toEqual([]);
                 expect(stateDb.getItemByPath('Shared/note.txt')).toBeNull();
 
-                await rm(d.local('Shared/Sub'));
+                await rm(d.local('Shared/Sub'), { force: true }); // the drive's store has none any more (#588)
                 await mkdir(d.local('Shared/Sub'));
-                await rm(d.local('Shared/note.txt'));
+                await rm(d.local('Shared/note.txt'), { force: true }); // the drive's store has none any more (#588)
                 for (const rel of ['Shared/Sub', 'Shared/Sub/a.txt', 'Shared/Sub/b.txt', 'Shared/Sub/c.txt', 'Shared/note.txt']) {
                     await d.handleLocal(rel);
                 }
@@ -332,9 +389,9 @@ describe('records a sync before #559 made through a symbolic link (#578)', () =>
 
             // Real files back where the links are, synced, as the engine first sees them: it has looked for links already
             const putBack = async (d: Awaited<ReturnType<typeof upgrade>>) => {
-                await rm(d.local('Shared/Sub'));
+                await rm(d.local('Shared/Sub'), { force: true }); // the drive's store has none any more (#588)
                 await rename(d.target, d.local('Shared/Sub'));
-                await rm(d.local('Shared/note.txt'));
+                await rm(d.local('Shared/note.txt'), { force: true }); // the drive's store has none any more (#588)
                 await rename(d.noteTarget, d.local('Shared/note.txt'));
                 await d.engine.reconcileNow();
                 expect(stateDb.getItemsUnder('Shared/Sub').length).toBe(4);
@@ -365,7 +422,7 @@ describe('records a sync before #559 made through a symbolic link (#578)', () =>
                 expect(d.calls.trashed).toEqual([]);
                 expect(d.cloudHas('Shared/Sub/a.txt')).toBe(true);
                 expect(stateDb.getItemsUnder('Shared/Sub')).toEqual([]);
-                expect(lstatSync(d.local('Shared/Sub')).isSymbolicLink()).toBe(true);
+                expect(lstatSync(d.local('Shared/Sub'), { throwIfNoEntry: false })?.isSymbolicLink() ?? false).toBe(layout === 'plain');
                 await d.engine.stop();
             });
 
@@ -386,7 +443,7 @@ describe('records a sync before #559 made through a symbolic link (#578)', () =>
                 expect(stateDb.getItemByPath('Shared/note.txt')).toBeNull();
                 expect(await readFile(d.local('Dest/note.txt'), 'utf8')).toBe('note');
 
-                await rm(d.local('Shared/note.txt'));
+                await rm(d.local('Shared/note.txt'), { force: true }); // the drive's store has none any more (#588)
                 await d.handleLocal('Shared/note.txt');
                 await d.engine.reconcileNow();
 
@@ -402,9 +459,9 @@ describe('records a sync before #559 made through a symbolic link (#578)', () =>
                 const d = await upgrade({ pinned: layout === 'plain', signedIn: () => signedIn });
                 await d.engine.start({ backgroundInitialReconcile: false });
 
-                await rm(d.local('Shared/Sub'));
+                await rm(d.local('Shared/Sub'), { force: true }); // the drive's store has none any more (#588)
                 await mkdir(d.local('Shared/Sub'));
-                await rm(d.local('Shared/note.txt'));
+                await rm(d.local('Shared/note.txt'), { force: true }); // the drive's store has none any more (#588)
                 signedIn = true;
                 // The watcher's first reports, before any pass
                 await d.handleLocal('Shared/Sub');

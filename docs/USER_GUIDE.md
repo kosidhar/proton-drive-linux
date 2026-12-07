@@ -37,10 +37,10 @@ syncs: changes made through the link aren't uploaded.
   computer yet does, and nothing is deleted. What the link points to is never touched, so anything you changed through
   it is only there: copy it in if you want it in Proton Drive. A file that differs from Proton Drive's copy is kept as
   both versions.
-- **Virtual drive:** the link is in the drive's hidden store, where you can't see it from the drive. The drive shows
-  Proton Drive's copy in its place, but that can't be opened, and the link can't be removed from the drive yet
-  ([#588](https://github.com/kosidhar/proton-drive-linux/issues/588)). Don't delete that item through the drive: that moves
-  Proton Drive's copy to its trash.
+- **Virtual drive:** the link was in the drive's hidden store, where the drive can't show it. The app removes it there
+  (only the link: what it points to is never touched), and Activity says where it pointed, so you can find anything you
+  changed through it. Proton Drive's copy then shows in the drive as any online-only item does. Nothing is deleted in
+  Proton Drive.
 
 One case isn't covered: if you replaced such a link with a real folder **before** updating to a version with this fix
 (the first after 0.1.4), the app can't tell that from you emptying the folder, and moves Proton Drive's copies of what

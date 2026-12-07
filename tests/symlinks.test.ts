@@ -106,6 +106,9 @@ describe('symlinks inside the sync folder are never followed (#540)', () => {
         return out;
     };
 
+    // Whether a path is a symbolic link (false when nothing is there)
+    const isLink = (p: string) => lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink() ?? false;
+
     for (const layout of ['plain', 'virtual'] as const) {
         describe(`${layout} layout`, () => {
             const setup = async () => {
@@ -159,7 +162,7 @@ describe('symlinks inside the sync folder are never followed (#540)', () => {
                 expect(d.calls.uploads).toEqual(['Shared/ok.txt']);
                 expect(Array.from(d.nodes.values()).some((n) => n.name.ok && (n.name.value === 'cfg' || n.name.value === 'secret.txt'))).toBe(false);
                 expect(snapshotDir(d.outsideCfg)).toEqual(beforeOutside);
-                expect(d.engine.itemStates('Shared')!.children.cfg).toBeNull();
+                expect(d.engine.itemStates('Shared')!.children.cfg ?? null).toBeNull();
 
                 // App reports that the link was skipped (in warnings and activity), once
                 expect(d.warnings.some((w) => w.includes('Shared/cfg') && w.toLowerCase().includes('symbolic link'))).toBe(true);
@@ -176,31 +179,47 @@ describe('symlinks inside the sync folder are never followed (#540)', () => {
 
                 await d.engine.reconcileNow();
 
-                // Collaborator's file MUST NOT be written into outside-cfg, symlink stays intact, activity does not flood
+                // Collaborator's file MUST NOT be written into outside-cfg, activity does not flood. The symlink stays intact,
+                // except in the drive's store, where it is removed (#588): the collaborator's folder then comes down there
                 expect(snapshotDir(d.outsideCfg)).toEqual(beforeOutside);
-                expect(lstatSync(path.join(d.root, 'Shared', 'cfg')).isSymbolicLink()).toBe(true);
-                expect(d.calls.downloads).toEqual([]);
-                expect(stateDb.listActivity(50).filter((a) => a.localRelPath === 'Shared/cfg').length).toBe(1);
+                expect(isLink(path.join(d.root, 'Shared', 'cfg'))).toBe(layout === 'plain');
+                expect(d.calls.downloads.filter((rel) => layout === 'plain' || !rel.startsWith('Shared/cfg/'))).toEqual([]);
+                expect(stateDb.listActivity(50).filter((a) => a.localRelPath === 'Shared/cfg' && a.details.includes('symbolic link')).length).toBe(1);
 
                 // In virtual layout, hydrating, deleting, renaming, truncating, freeing or hiding under a symlinked
-                // folder must never touch or delete anything outside the sync root
+                // folder must never touch or delete anything outside the sync root. Each finds the link removed (#588), so
+                // it is put back (by hand, as it would have to be) before each
                 if (layout === 'virtual') {
+                    const cfg = path.join(d.root, 'Shared', 'cfg');
+                    const relink = async () => {
+                        if (!isLink(cfg)) {
+                            await rm(cfg, { recursive: true, force: true });
+                            await symlink(d.outsideCfg, cfg);
+                        }
+                    };
                     await writeFile(path.join(d.outsideCfg, 'secret.txt'), 'top-secret');
                     await mkdir(path.join(d.outsideCfg, 'autostart'), { recursive: true });
                     await writeFile(path.join(d.outsideCfg, 'autostart', 'x.desktop'), 'keep-me');
                     const outsideWithAutostart = snapshotDir(d.outsideCfg);
 
+                    await relink();
                     await expect(d.engine.hydrate('Shared/cfg/autostart/x.desktop')).rejects.toThrow();
+                    await relink();
                     await expect(d.engine.deleteItem('Shared/cfg/autostart/x.desktop', { trash: true })).rejects.toThrow();
+                    await relink();
                     await expect(d.engine.deleteItem('Shared/cfg/autostart', { trash: true })).rejects.toThrow();
+                    await relink();
                     await expect(d.engine.renameItem('Shared/ok.txt', 'Shared/cfg/autostart/moved.txt')).rejects.toThrow();
+                    await relink();
                     await expect(d.engine.renameItem('Shared/cfg/secret.txt', 'Shared/stolen.txt')).rejects.toThrow();
+                    await relink();
                     await expect(d.engine.truncateItem('Shared/cfg/autostart/x.desktop')).rejects.toThrow();
+                    await relink();
                     await d.engine.setAvailability('Shared/cfg/autostart/x.desktop', 'free').catch(() => {});
+                    await relink();
                     await d.engine.setAvailability('Shared/cfg/autostart', 'hide').catch(() => {});
 
                     expect(snapshotDir(d.outsideCfg)).toEqual(outsideWithAutostart);
-                    expect(lstatSync(path.join(d.root, 'Shared', 'cfg')).isSymbolicLink()).toBe(true);
                 }
 
                 await d.engine.stop();
@@ -223,8 +242,8 @@ describe('symlinks inside the sync folder are never followed (#540)', () => {
 
                 expect(d.calls.trashed).toEqual([]);
                 expect(await readFile(d.outsideFile, 'utf8')).toBe('private-file');
-                expect(lstatSync(path.join(d.root, 'Shared', 'keep.txt')).isSymbolicLink()).toBe(true);
-                expect(lstatSync(path.join(d.root, 'Shared', 'Sub')).isSymbolicLink()).toBe(true);
+                expect(isLink(path.join(d.root, 'Shared', 'keep.txt'))).toBe(layout === 'plain'); // removed from the drive's store (#588)
+                expect(isLink(path.join(d.root, 'Shared', 'Sub'))).toBe(layout === 'plain'); // removed from the drive's store (#588)
                 await d.engine.stop();
             });
 
@@ -251,7 +270,7 @@ describe('symlinks inside the sync folder are never followed (#540)', () => {
 
                 expect(d.calls.uploads.length).toBe(uploadsBefore);
                 expect(await readFile(d.outsideFile, 'utf8')).toBe('private-file');
-                expect(lstatSync(path.join(d.root, 'Shared', 'doc.txt')).isSymbolicLink()).toBe(true);
+                expect(isLink(path.join(d.root, 'Shared', 'doc.txt'))).toBe(layout === 'plain'); // removed from the drive's store (#588)
                 await d.engine.stop();
             });
 
@@ -264,8 +283,8 @@ describe('symlinks inside the sync folder are never followed (#540)', () => {
 
                 expect(d.calls.uploads).toEqual(['Shared/ok.txt']);
                 expect(await readFile(d.outsideFile, 'utf8')).toBe('private-file');
-                expect(lstatSync(path.join(d.root, 'Shared', 'link.txt')).isSymbolicLink()).toBe(true);
-                expect(d.engine.itemStates('Shared')!.children['link.txt']).toBeNull();
+                expect(isLink(path.join(d.root, 'Shared', 'link.txt'))).toBe(layout === 'plain'); // removed from the drive's store (#588)
+                expect(d.engine.itemStates('Shared')!.children['link.txt'] ?? null).toBeNull();
 
                 // Collaborator creates Shared/link.txt while Shared is pinned -> outside target and symlink stay untouched
                 const sharedUid = d.engine.remoteIndex.getByPath('Shared')!.uid;
@@ -275,8 +294,9 @@ describe('symlinks inside the sync folder are never followed (#540)', () => {
                 await d.engine.reconcileNow();
 
                 expect(await readFile(d.outsideFile, 'utf8')).toBe('private-file');
-                expect(lstatSync(path.join(d.root, 'Shared', 'link.txt')).isSymbolicLink()).toBe(true);
-                expect(d.calls.downloads).toEqual([]);
+                expect(isLink(path.join(d.root, 'Shared', 'link.txt'))).toBe(layout === 'plain'); // removed from the drive's store (#588)
+                // where the collaborator's file then comes down in its place, never into what the link pointed to
+                expect(d.calls.downloads).toEqual(layout === 'plain' ? [] : ['Shared/link.txt']);
                 await d.engine.stop();
             });
 

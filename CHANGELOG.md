@@ -15,6 +15,7 @@ pre-release.
 
 ### Fixed
 
+- Virtual drive: a symbolic link left in the drive's hidden store by a sync before links were skipped no longer shows as a folder you can't open, whose delete moved Proton Drive's copy to the trash. The app removes the link (never what it points to), says in Activity where it pointed, and Proton Drive's item shows in the drive again (#588).
 - Files and Nemo no longer show an item's status from before a change made while its folder's status was being fetched (an uploading file showing as synced, say): such an answer is set aside and the status asked for again (#580).
 - A conflict at a path under a symbolic link, left by a sync before links were skipped, no longer stays listed in Needs attention: it goes with the link's records, as do edit baselines and holds kept there (#587).
 - Moving a folder to the Trash in the drive when it holds a file in conflict no longer trashes items in it that the drive didn't show: a folder another device put where yours was moved away, or a cloud folder where this computer has a file. They stay in Proton Drive (#484).
