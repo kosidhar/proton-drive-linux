@@ -557,6 +557,7 @@ class ProtonDriveFiles:
         self.tracker = FileTracker(lookup or _lookup_file)  # lookup(path): the item Files has at path now, or None
         self.waiting = {}  # folder -> {id(file): file} answered without an emblem, waiting for its states
         self.generation = 0  # bumped by every change, so a fetch that started before it isn't cached
+        self.outdated = set()  # folders waiting for states asked for before a change to them (#580)
         self.busy = set()  # paths an action is working on, shown as syncing
 
     # Where the drive is
@@ -626,6 +627,8 @@ class ProtonDriveFiles:
 
         def done(result, error):
             files = list(self.waiting.pop(folder, {}).values())
+            outdated = folder in self.outdated
+            self.outdated.discard(folder)
             if error is not None or not isinstance(result, dict):
                 if not _transient(error):
                     self.fetch_failures.pop(folder, None)  # an answer, like "not a folder in Proton Drive": not asked again
@@ -639,6 +642,12 @@ class ProtonDriveFiles:
                 self.later(lambda: [self.invalidate(file) for file in files], min(2 ** failures, 60))
                 return
             self.fetch_failures.pop(folder, None)
+            if outdated:
+                # From before a change to the folder: a file invalidated for it while this was out joined this request, so
+                # the reply would give it the state from before. Each is invalidated instead, and asked about afresh (#580)
+                for file in files:
+                    self.invalidate(file)
+                return
             entry = {"self": result.get("self"), "children": result.get("children") or {}, "sharedFolder": result.get("sharedFolder")}
             if generation == self.generation:
                 self.cache.put(folder, result, self.clock())
@@ -838,6 +847,7 @@ class ProtonDriveFiles:
 
     def forget_everything(self):
         self.generation += 1
+        self.outdated.update(self.waiting)
         self.cache.clear()
         self.fetch_failures.clear()
         for file in self.tracker.all():
@@ -858,14 +868,18 @@ class ProtonDriveFiles:
             return
         self.stream_up = True
         self.generation += 1
+        paths = event.get("paths") or []
+        tops = event.get("subtrees") or []
+        touched = {p for path in paths for p in (path, os.path.dirname(path))} | {os.path.dirname(top) for top in tops}
+        self.outdated.update(f for f in self.waiting if f in touched or any(is_within(f, top) for top in tops))
         stale = {}  # each file once, however many paths of the change name it
-        for path in event.get("paths") or []:
+        for path in paths:
             self.cache.drop(path)
             self.cache.drop(os.path.dirname(path))
             file = self.tracker.get(path)
             if file is not None:
                 stale[id(file)] = file
-        for top in event.get("subtrees") or []:
+        for top in tops:
             self.cache.drop(os.path.dirname(top))
             self.cache.drop_within(top)
             for file in self.tracker.within(top):

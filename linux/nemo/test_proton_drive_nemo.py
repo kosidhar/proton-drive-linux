@@ -183,6 +183,45 @@ class NemoEmblemTest(unittest.TestCase):
     def setUp(self):
         HELD.clear()
 
+    def test_a_reply_that_predates_a_change_to_its_folder_is_not_applied(self):
+        """#580: a file invalidated while its folder's states were out joins that request; the reply, from before the
+        change, invalidates it again instead of giving it the old state, so it is asked about afresh."""
+        h = Harness({states_query(ROOT + "/Docs"): DOCS_STATES})
+        f = FakeFile(f"{ROOT}/Docs/pinned.txt")
+        h.files.file_info(f)
+        h.files.on_event({"type": "changed", "paths": [f"{ROOT}/Docs/pinned.txt"], "subtrees": []})
+        h.files.file_info(f)  # asked again at once, joining the request still out
+        self.assertEqual(len(h.runs), 1)
+        h.release()
+        self.assertEqual(f.emblems, [])
+        self.assertEqual(f.invalidated, 2)
+        self.assertIsNone(h.files.cache.get(f"{ROOT}/Docs", h.now))
+        h.files.file_info(f)
+        self.assertEqual(len(h.runs), 1)  # a fetch of its own
+        h.release()
+        self.assertEqual(f.emblems, ["emblem-protondrive-pinned"])
+
+    def test_a_reply_that_predates_a_change_to_a_subtree_holding_its_folder_or_a_reset_is_not_applied(self):
+        for event in (
+            {"type": "changed", "paths": [], "subtrees": [ROOT]},
+            {"type": "reset"},
+        ):
+            h = Harness({states_query(ROOT + "/Docs"): DOCS_STATES})
+            f = FakeFile(f"{ROOT}/Docs/pinned.txt")
+            h.files.file_info(f)
+            h.files.on_event(event)
+            h.release()
+            self.assertEqual([event.get("type"), f.emblems], [event.get("type"), []])
+
+    def test_a_change_in_another_folder_doesnt_hold_back_a_reply(self):
+        h = Harness({states_query(ROOT + "/Docs"): DOCS_STATES})
+        f = FakeFile(f"{ROOT}/Docs/pinned.txt")
+        h.files.file_info(f)
+        h.files.on_event({"type": "changed", "paths": [f"{ROOT}/Other/x.txt"], "subtrees": [f"{ROOT}/Other/Sub"]})
+        h.release()
+        self.assertEqual(f.emblems, ["emblem-protondrive-pinned"])
+        self.assertEqual(f.invalidated, 0)
+
     def test_uploading_conflict_error_and_ignored_never_get_synced_emblem(self):
         h = Harness({states_query(ROOT + "/Docs"): DOCS_STATES})
         files = {name: FakeFile(f"{ROOT}/Docs/{name}") for name in DOCS_STATES["children"]}

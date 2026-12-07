@@ -397,14 +397,44 @@ class EmblemTest(unittest.TestCase):
         cache.put("/c", {"children": {}}, 0)
         self.assertEqual(list(cache.entries), ["/a", "/c"])
 
-    def test_a_fetch_that_started_before_a_change_is_shown_but_not_kept(self):
+    def test_a_reply_that_predates_a_change_to_its_folder_is_not_applied(self):
+        """#580: a file invalidated while its folder's states were out joins that request; the reply, from before the
+        change, invalidates it again instead of giving it the old state, so it is asked about afresh."""
         h = Harness({states_query(ROOT + "/Docs"): DOCS_STATES})
         f = FakeFile(f"{ROOT}/Docs/a.txt")
         h.files.file_info(f)
         h.files.on_event({"type": "changed", "paths": [f"{ROOT}/Docs/a.txt"], "subtrees": []})
+        h.files.file_info(f)  # asked again at once, joining the request still out
+        self.assertEqual(len(h.runs), 1)
+        h.release()
+        self.assertEqual(f.emblems, [])
+        self.assertEqual(f.invalidated, 2)
+        self.assertIsNone(h.files.cache.get(f"{ROOT}/Docs", h.now))
+        h.files.file_info(f)
+        self.assertEqual(len(h.runs), 1)  # a fetch of its own
         h.release()
         self.assertEqual(f.emblems, ["emblem-protondrive-pinned"])
-        self.assertIsNone(h.files.cache.get(f"{ROOT}/Docs", h.now))
+
+    def test_a_reply_that_predates_a_change_to_a_subtree_holding_its_folder_or_a_reset_is_not_applied(self):
+        for event in (
+            {"type": "changed", "paths": [], "subtrees": [ROOT]},
+            {"type": "reset"},
+        ):
+            h = Harness({states_query(ROOT + "/Docs"): DOCS_STATES})
+            f = FakeFile(f"{ROOT}/Docs/a.txt")
+            h.files.file_info(f)
+            h.files.on_event(event)
+            h.release()
+            self.assertEqual([event.get("type"), f.emblems], [event.get("type"), []])
+
+    def test_a_change_in_another_folder_doesnt_hold_back_a_reply(self):
+        h = Harness({states_query(ROOT + "/Docs"): DOCS_STATES})
+        f = FakeFile(f"{ROOT}/Docs/a.txt")
+        h.files.file_info(f)
+        h.files.on_event({"type": "changed", "paths": [f"{ROOT}/Other/x.txt"], "subtrees": [f"{ROOT}/Other/Sub"]})
+        h.release()
+        self.assertEqual(f.emblems, ["emblem-protondrive-pinned"])
+        self.assertEqual(f.invalidated, 0)
 
     def test_files_is_always_answered_at_once(self):
         """#131: an answer given later can't be matched to its request with nautilus-python, so none is."""
