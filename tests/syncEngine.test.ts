@@ -17793,12 +17793,17 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
     });
 
     describe('new files download several at once in a folder, everything else one at a time', () => {
-        const syncing = async (files: Record<string, string>, concurrency = 3) => {
+        const syncing = async (files: Record<string, string>, concurrency = 3, layout: 'plain' | 'virtual' = 'plain') => {
             const d = makeMockDrive();
+            if (layout === 'virtual') {
+                stateDb.setMeta('driveLayout', 'virtual');
+                await mkdir(path.join(tempDir, 'files'), { recursive: true });
+            }
             const engine = new ProtonDriveSyncEngine(d.sdk, d.eventsManager, { isLoggedIn: () => true }, stateDb, d.logger, {
                 moveToDesktopTrash: async () => false,
                 settle: { quietMs: 0 },
                 newDownloadConcurrency: concurrency,
+                ...(layout === 'virtual' ? { backingDir: path.join(tempDir, 'files') } : {}),
             });
             for (const [rel, content] of Object.entries(files)) d.add(rel, content);
             engine.availability.setPin(d.root.uid, 'pinned', false); // as a fresh install's first sync
@@ -18050,6 +18055,56 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
             expect(stateDb.getItemByPath('Game/f7.dat')).toBeFalsy();
             expect(await readFile(d.local('Game/f8.dat'), 'utf8')).toBe('content 8');
         });
+
+        // #583: a new file moved (to another folder, and renamed) in Proton Drive while its folder's downloads run ends up
+        // only at its new place, recorded once, with nothing left at the old path
+        for (const layout of ['plain', 'virtual'] as const) {
+            test(`a new file moved in Proton Drive during its folder's downloads lands only at its new place (${layout}) (#583)`, async () => {
+                const d = await syncing({ ...game, 'Other/keep.txt': 'k' }, 3, layout);
+                const f7 = d.uid('Game/f7.dat');
+                const counting = (d.sdk as any).getFileRevisionDownloader;
+                let moved = false;
+                (d.sdk as any).getFileRevisionDownloader = async (revision: string, ...rest: unknown[]) => {
+                    if (!moved && revision.startsWith(d.uid('Game/f1.dat'))) {
+                        moved = true; // while f1 comes down, f7 (not started yet) is moved and renamed by another device
+                        d.nodes.set(f7, { ...d.nodes.get(f7)!, parentUid: d.uid('Other'), name: { ok: true as const, value: 'moved.dat' } });
+                        await d.fire({
+                            type: DriveEventType.NodeUpdated,
+                            nodeUid: f7,
+                            parentNodeUid: d.uid('Other'),
+                            isShared: false,
+                            treeEventScopeId: 'scope-main',
+                            eventId: 'e-move-f7',
+                        } as DriveEvent);
+                    }
+                    return counting(revision, ...rest);
+                };
+
+                // Every pass done, the one the move's event queued included (it runs once the pass going ends)
+                const passesDone = async () => {
+                    for (let i = 0; i < 400 && ((d.engine as any).reconcileRunning || (d.engine as any).reconcileQueued); i++) await Bun.sleep(5);
+                };
+                await d.engine.start({ backgroundInitialReconcile: false }); // its first pass downloads the new files
+                try {
+                    await passesDone();
+                    await d.engine.reconcileNow();
+                    await passesDone();
+                    expect(moved).toBe(true);
+                    expect(await stat(d.local('Game/f7.dat')).catch(() => null)).toBeNull();
+                    expect(stateDb.getItemByPath('Game/f7.dat')).toBeFalsy();
+                    expect(await readFile(d.local('Other/moved.dat'), 'utf8')).toBe('content 7');
+                    expect(stateDb.getItemByNodeUid(f7)?.localRelPath).toBe('Other/moved.dat');
+                    expect(stateDb.getItemsUnder('Other').map((i) => i.localRelPath)).toEqual(['Other', 'Other/keep.txt', 'Other/moved.dat']);
+                    for (const i of [0, 1, 2, 3, 4, 5, 6, 8, 9]) {
+                        expect(await readFile(d.local(`Game/f${i}.dat`), 'utf8')).toBe(`content ${i}`);
+                    }
+                    expect(d.calls.trashed).toEqual([]);
+                    expect(d.calls.uploads).toEqual([]);
+                } finally {
+                    await d.engine.stop();
+                }
+            });
+        }
     });
 
     describe('subfolder listings are fetched ahead, and acted on in the pass\'s own order', () => {
