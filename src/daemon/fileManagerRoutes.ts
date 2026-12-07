@@ -149,6 +149,20 @@ export class EventFeed {
     }
 }
 
+// With the virtual drive not mounted, the mount point is a bare folder: what is in it isn't the drive's, so nothing there
+// gets a state, as for a folder not in the drive (#582). Files and Nemo had shown cloud items' emblems on bare files of
+// the same name. The daemon resets the file managers' states as the drive mounts or unmounts (onMountedChange).
+export function statesOnlyWhileMounted(source: FileManagerSource): FileManagerSource {
+    return {
+        root: () => source.root(),
+        states: (relPath) => {
+            const { mode, mounted } = source.root();
+            return mode === 'virtual' && !mounted ? null : source.states(relPath);
+        },
+        events: source.events,
+    };
+}
+
 export function fileManagerRoute(req: Request, url: URL, source: FileManagerSource | undefined): Response {
     if (req.method !== 'GET') {
         return Response.json({ error: 'Method not allowed' }, { status: 405 });

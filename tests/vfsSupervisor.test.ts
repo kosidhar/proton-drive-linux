@@ -173,6 +173,7 @@ function harness(opts: {
     runGate?: Promise<void>; // fusermount3 doesn't return until this settles
     nudge?: FakeNudge; // the supervisor nudges (#49), with this fake helper for it
     helperStarts?: boolean; // the supervisor is given onHelperStart, which counts in helperStarts
+    mountedChanges?: boolean; // the supervisor is given onMountedChange, which notes each in mountedChanges (#582)
 } = {}) {
     const root = tempRoot();
     const custom = opts.paths?.(root) ?? {};
@@ -200,6 +201,7 @@ function harness(opts: {
     const logs: string[] = [];
     // Each onHelperStart, with how many helpers had been spawned then (#64)
     const helperStarts: number[] = [];
+    const mountedChanges: boolean[] = [];
     const ours = (line: string) => line.includes(' - fuse.protondrive ');
     const at = (line: string) => line.split(' ')[4] === target.replace(/ /g, '\\040');
     // The nudge (#49): a hidden folder beside the control socket, holding the nudge's mount point and empty store
@@ -279,6 +281,7 @@ function harness(opts: {
         timing: { ...FAST, ...opts.timing },
         nudge: opts.nudge !== undefined,
         ...(opts.helperStarts ? { onHelperStart: () => helperStarts.push(procs.length) } : {}),
+        ...(opts.mountedChanges ? { onMountedChange: (mounted: boolean) => mountedChanges.push(mounted) } : {}),
     });
     cleanups.push(() => supervisor.stop());
     // The user ejects the drive in Files: the kernel ends the session, the helper exits 0
@@ -345,6 +348,7 @@ function harness(opts: {
         merged,
         logs,
         helperStarts,
+        mountedChanges,
         supervisor,
         eject,
         crash,
@@ -655,6 +659,19 @@ describe('VfsSupervisor: the helper session', () => {
         h.mounts.push(mountLine(50, h.mountpoint, 'fuse.protondrive', 'protondrive'));
         await until(() => h.supervisor.status().mounted);
         expect(h.supervisor.status()).toEqual({ mode: 'virtual', mounted: true, reason: null });
+    });
+
+    test('onMountedChange is told each time the drive mounts or stops being mounted, once each (#582)', async () => {
+        const h = harness({ mountedChanges: true });
+        await h.supervisor.start();
+        await until(() => h.supervisor.status().mounted);
+        expect(h.mountedChanges).toEqual([true]);
+        h.eject();
+        await until(() => h.supervisor.status().reason === 'ejected');
+        expect(h.mountedChanges).toEqual([true, false]);
+        await h.supervisor.mountAgain();
+        await until(() => h.supervisor.status().mounted);
+        expect(h.mountedChanges).toEqual([true, false, true]);
     });
 
     test('exit 0 (an eject) is ejected, restores 0555 and starts no new helper; mountAgain does', async () => {
