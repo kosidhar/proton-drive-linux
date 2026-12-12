@@ -2,6 +2,7 @@ import { existsSync, lstatSync, type Stats } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 
+import { BACKING_DIR_MOVING } from '../sync/backingStorage';
 import { LAYOUT_MOVING, SYNC_DIR_MOVING } from '../sync/layoutMigration';
 import { SyncStateDatabase } from '../sync/syncStateDb';
 
@@ -59,7 +60,7 @@ export async function daemonRunning(opts: { socketPath: string; statusUrl: strin
     }
 }
 
-// The move marker set in the state database (meta layoutMoving or syncDirMoving), or null when there is none or no
+// The move marker set in the state database (layout, sync folder or storage), or null when there is none or no
 // database yet
 export function pendingMoveMarker(dbPath: string): string | null {
     if (!existsSync(dbPath)) {
@@ -67,7 +68,7 @@ export function pendingMoveMarker(dbPath: string): string | null {
     }
     const stateDb = new SyncStateDatabase(dbPath);
     try {
-        return [LAYOUT_MOVING, SYNC_DIR_MOVING].find((key) => stateDb.getMeta(key) !== null) ?? null;
+        return [LAYOUT_MOVING, SYNC_DIR_MOVING, BACKING_DIR_MOVING].find((key) => stateDb.getMeta(key) !== null) ?? null;
     } finally {
         stateDb.close();
     }

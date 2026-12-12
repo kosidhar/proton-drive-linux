@@ -81,8 +81,8 @@ export interface ControlServerOptions {
     // Finish, move back or retry a move that stopped (see DriveController.resolveMove); its errors may carry an HTTP
     // status and the move waiting now
     driveMove?: (action: DriveMoveAction, from?: string, to?: string) => Promise<void>;
-    // Save settings, which may move the drive folder or switch the virtual drive (see driveSettings in settingsRoute.ts);
-    // the request is checked already, and the answer is the response
+    // Save settings, which may move the drive folder, move the storage folder or switch the virtual drive.
+    // The request is already checked by parseSettingsRequest.
     driveSettings?: (change: SettingsChange) => Promise<Response>;
     // Sharing an item (see ShareService, shareRoutes.ts), while signed in: absent, the /share routes are not found
     share?: ShareService;
@@ -540,11 +540,9 @@ async function driveMoveRoute(req: Request, driveMove: ControlServerOptions['dri
     }
 }
 
-// POST /drive/settings {ignorePatterns?, conflictStrategy?, notificationsEnabled?, syncDir?, virtualDriveWanted?}: the
-// only way to save settings. syncDir and virtualDriveWanted move every file, so they are reachable only here, never
-// through the TCP API. Every field is checked before any is stored (see parseSettingsRequest; an unknown key is
-// refused). Answers 200 { ok: true, settings, virtualDriveWanted, vfs, folderError, switchError } (an error is null or
-// why that change was refused or failed); 400 { error, code: 'EINVAL' } for an invalid request, with nothing stored.
+// POST /drive/settings saves settings only over the control socket. A request to move virtual drive storage
+// carries only { backingDir }. Every field is checked before any is stored (see parseSettingsRequest).
+// The settings handler reports any move errors. An invalid request gets 400 { error, code: 'EINVAL' } with nothing stored.
 async function driveSettingsRoute(req: Request, driveSettings: ControlServerOptions['driveSettings']): Promise<Response> {
     const invalid = (message: string) => Response.json({ error: message, code: 'EINVAL' }, { status: 400 });
     if (req.method !== 'POST') return jsonError('Method not allowed', 405);

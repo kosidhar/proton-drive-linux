@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
+import { randomUUID } from 'node:crypto';
 import {
     appendFileSync,
     chmodSync,
@@ -12,6 +13,7 @@ import {
     rmSync,
     statSync,
     symlinkSync,
+    unlinkSync,
     writeFileSync,
     writeSync,
     type Stats,
@@ -34,6 +36,7 @@ import {
     VfsSupervisor,
     type VfsTiming,
 } from '../src/daemon/vfsSupervisor';
+import { checkStorage } from '../src/sync/backingStorage';
 import { formatConflictFileName } from '../src/sync/conflictResolver';
 import { mountsUnder } from '../src/sync/mountPoint';
 
@@ -164,6 +167,7 @@ function harness(opts: {
     diesOn?: 'any-kill' | 'sigkill' | 'never';
     exitsOnUnmount?: boolean;
     mergeStray?: (fullPath: string, h: { mountpoint: string; backing: string }) => Promise<void>;
+    customStorage?: boolean;
     stat?: (p: string, runs: string[][]) => Stats;
     mountpointMode?: number;
     noMountpoint?: boolean;
@@ -179,13 +183,14 @@ function harness(opts: {
     const root = tempRoot();
     const custom = opts.paths?.(root) ?? {};
     const appDir = custom.appDir ?? path.join(root, 'app');
-    const backing = custom.backing ?? path.join(appDir, 'files');
+    const backing = custom.backing ?? (opts.customStorage ? path.join(root, '.protondrive-' + randomUUID()) : path.join(appDir, 'files'));
     const mountpoint = custom.mountpoint ?? path.join(root, 'Proton Drive');
     // mountinfo, the helper and fusermount3 use the canonical path
     const target = opts.linkedMountpoint ? path.join(root, 'real drive') : mountpoint;
     const logPath = path.join(appDir, 'vfs.log');
     mkdirSync(appDir, { recursive: true });
     mkdirSync(backing, { recursive: true });
+    if (opts.customStorage) writeFileSync(backing + '.id', '');
     if (!opts.noMountpoint) {
         mkdirSync(target, { recursive: true });
         chmodSync(target, opts.mountpointMode ?? 0o555);
@@ -225,6 +230,7 @@ function harness(opts: {
     const supervisor = new VfsSupervisor({
         mountpoint,
         backingDir: backing,
+        checkBacking: opts.customStorage ? () => checkStorage(backing) : undefined,
         appDir,
         socketPath: path.join(root, 'control.sock'),
         helperPath: '/fake/bin/protondrive-vfs',
@@ -718,6 +724,45 @@ describe('VfsSupervisor: the helper session', () => {
         expect(h.spawns[1]!.mountsAtSpawn).toBe(0);
         await until(() => h.supervisor.status().mounted);
     });
+
+    test('a crash restart verifies custom storage before moving a stray into it', async () => {
+        const h = harness({ customStorage: true });
+        await h.supervisor.start();
+        await until(() => h.supervisor.status().mounted);
+        unlinkSync(h.backing + '.id');
+        const stray = path.join(h.mountpoint, 'notes.txt');
+        writeFileSync(stray, 'keep');
+        h.crash();
+        await until(() => h.spawns.length > 1 || h.supervisor.status().reason === 'storage-unavailable');
+        expect(h.merged).toEqual([]);
+        expect(h.spawns).toHaveLength(1);
+        expect(h.supervisor.status().error).toMatch(/reconnect/i);
+        await expect(h.supervisor.mountAgain()).rejects.toThrow(/reconnect/i);
+        expect(readFileSync(stray, 'utf8')).toBe('keep');
+        writeFileSync(h.backing + '.id', '');
+        await h.supervisor.mountAgain();
+        expect(h.spawns).toHaveLength(2);
+        expect(readFileSync(path.join(h.backing, 'notes.txt'), 'utf8')).toBe('keep');
+    });
+
+    for (const files of [1, 2]) {
+        test(`custom storage lost during a merge stops the ${files === 1 ? 'helper launch' : 'next merge'}`, async () => {
+            const h = harness({
+                customStorage: true,
+                mountpointMode: 0o700,
+                mergeStray: async (fullPath, { mountpoint, backing }) => {
+                    mergeStrayInto(fullPath, mountpoint, backing);
+                    unlinkSync(backing + '.id');
+                },
+            });
+            for (let i = 0; i < files; i++) writeFileSync(path.join(h.mountpoint, String(i)), 'keep');
+            await h.supervisor.start();
+            expect(h.merged).toHaveLength(1);
+            expect(h.spawns).toEqual([]);
+            expect(h.supervisor.status().reason).toBe('storage-unavailable');
+            expect(modeOf(h.mountpoint)).toBe(0o555);
+        });
+    }
 
     test('a crash shows unmounted at once, while its dead mount is still being cleared', async () => {
         let release!: () => void;

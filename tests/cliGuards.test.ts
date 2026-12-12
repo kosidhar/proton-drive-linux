@@ -114,7 +114,7 @@ describe("the control socket's folder", () => {
 });
 
 describe('a move that the daemon has to finish', () => {
-    test('either move marker is found; none, or no database yet, is null', () => {
+    test('each move marker is found; none, or no database yet, is null', () => {
         const dir = tempDir();
         const dbPath = path.join(dir, 'state.sqlite');
         expect(pendingMoveMarker(dbPath)).toBeNull();
@@ -125,6 +125,9 @@ describe('a move that the daemon has to finish', () => {
         db.deleteMeta('layoutMoving');
         db.setMeta('syncDirMoving', JSON.stringify({ from: '/a', to: '/b' }));
         expect(pendingMoveMarker(dbPath)).toBe('syncDirMoving');
+        db.deleteMeta('syncDirMoving');
+        db.setMeta('backingDirMoving', JSON.stringify({ from: '/a', to: '/b' }));
+        expect(pendingMoveMarker(dbPath)).toBe('backingDirMoving');
         db.close();
     });
 

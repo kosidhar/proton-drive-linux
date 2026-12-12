@@ -10,6 +10,7 @@ export type StatusRouteDeps = {
     disclosure: string;
     getEngineStatus: () => Record<string, unknown>;
     getVfsStatus: () => unknown;
+    getBackingDir?: () => string | undefined; // where the virtual drive keeps the files, while it is on (#685)
     // The folders backed up under this computer (#514)
     getBackups?: () => unknown[];
     getComputer?: () => string | null; // this computer's name among Proton Drive's Computers
@@ -35,6 +36,7 @@ export function createStatusRoute(deps: StatusRouteDeps): {
                 backups: deps.getBackups?.() ?? [],
                 computer: deps.getComputer?.() ?? null,
                 vfs: deps.getVfsStatus(),
+                backingDir: deps.getBackingDir?.(),
                 virtualDriveWanted: deps.getVirtualDriveWanted(),
                 account,
                 ...deps.getSessionFields(),

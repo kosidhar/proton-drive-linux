@@ -9,6 +9,7 @@
 - [The app](#the-app)
 - [The tray menu](#the-tray-menu)
 - [The virtual drive and the plain folder](#the-virtual-drive-and-the-plain-folder)
+- [Moving downloaded files to another disk](#moving-downloaded-files-to-another-disk)
 - [Moving the sync folder](#moving-the-sync-folder)
 
 ## Your drive in Files
@@ -227,7 +228,7 @@ Files downloads more than 20 files in a minute, for example a code indexer or `r
   too, and so does `protondrive-gui --versions <full path>`, in the drive or in a backed-up folder.
 - **Settings:**
   - your account;
-  - the drive's location, the virtual-drive switch, and whether the drive shows Shared with me;
+  - the drive's location, where downloaded files are stored, the virtual-drive switch, and whether the drive shows Shared with me;
   - blocked apps, and what's hidden from this computer;
   - **Start Proton Drive when I log in**.
 
@@ -250,15 +251,14 @@ it back.
 
 ## The virtual drive and the plain folder
 
-With the virtual drive (the default), downloaded files are kept in a hidden store,
-`~/.local/share/proton-drive-ubuntu/files`, and `~/ProtonDrive` is a FUSE view of it. The `protondrive-vfs` helper,
-installed next to `protondrive`, serves that view.
+With the virtual drive, `~/ProtonDrive` is a FUSE view of your files. The `protondrive-vfs` helper, installed next
+to `protondrive`, serves that view. By default, downloads go to `~/.local/share/proton-drive-ubuntu/files`.
 
 Proton Drive is set up as an ordinary folder, with every file downloaded, when:
 - FUSE isn't available: no `/dev/fuse`, no `fusermount3`, or no helper;
 - you're running the Flatpak build;
 - **Show online-only files in Files (virtual drive)** is off in Settings;
-- the sync folder is on a different disk from `~/.local/share`.
+- the sync folder already contains files and is on a different disk from the default storage when first enabling the drive.
 
 Settings shows which applies. If FUSE goes away later on a computer that already uses the virtual drive, Home says the
 drive isn't mounted, rather than switching to a plain folder.
@@ -266,9 +266,30 @@ drive isn't mounted, rather than switching to a plain folder.
 **Before uninstalling or going back to an older version, switch the virtual drive off.** [INSTALL.md](INSTALL.md#uninstalling-or-going-back-to-an-older-version)
 explains why.
 
+## Moving downloaded files to another disk
+
+Use **Settings → Drive → Downloaded files → Change…** with the virtual drive on. This keeps your drive at the
+same location in Files, such as `~/ProtonDrive`.
+
+1. Connect the disk, make sure it has room for your downloads and close any open files in the drive.
+2. Click **Browse…** to select an empty folder you own, or enter its full path. You can also enter a new folder
+   under an existing directory, such as `/mnt/data/Drive storage`. Choose a folder outside the drive.
+3. Click **Move**. Sync pauses and the drive unmounts while your downloads and files kept offline move.
+   When copying between disks, Proton Drive checks each copy before removing the original. If the move stops,
+   Home lets you retry or move the files back.
+
+Keep the disk connected while using Proton Drive. Open and edit files through the drive in Files. Leave the hidden
+folder and its matching `.id` file together in the storage location. If the disk is unavailable, reconnect it at
+the same path and restart Proton Drive. To return to the default location, choose the original storage folder.
+
+Online-only files stay online-only. The sync database and the separate **Shared with me** cache stay in the app's
+data directory.
+
 ## Moving the sync folder
 
-**Move…** in Settings moves the drive to another folder, which must be empty or new. If a move stops partway, for
+**Settings → Drive → Location → Move…** changes where the drive appears in Files. With the virtual drive on,
+downloaded files stay in their storage location. With a plain folder, the files move too.
+The new folder must be empty or new. If a move stops partway, for
 example because the disk is full, Home lets you finish it, move it back, or retry.
 
 ## Backing up other folders

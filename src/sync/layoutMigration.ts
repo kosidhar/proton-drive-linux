@@ -82,7 +82,7 @@ function messageOf(error: unknown): string {
 }
 
 // Moves the files to the layout given, finishing first a move that was cut short (meta layoutMoving, which is set for
-// as long as files move). Moving into the backing store takes renames on one disk: a sync folder found on another disk
+// as long as files move). Moving into the default store takes renames on one disk: a sync folder found on another disk
 // before anything moves stays as it is ('different-disk'); a cross-device refusal once the move began throws
 // DifferentDiskError with the move still marked, for the caller to move everything back. Moving out copies across disks
 // when it has to, file by file, verifying each copy before its source goes. The engine and the drive must be stopped
@@ -95,6 +95,8 @@ export async function moveToLayout(opts: {
     target: DriveLayout;
     logger: Logger;
     appDir?: string; // never moved into or out of
+    // An explicitly chosen store may be on another disk. Never create it or commit a move if the disk is gone.
+    checkCustomStore?: () => void;
     now?: Date; // the time in conflict names
     seams?: MoveSeams;
 }): Promise<'moved' | 'already' | 'different-disk'> {
@@ -111,8 +113,9 @@ export async function moveToLayout(opts: {
     }
     // Either way: files moved into a mount go into the drive, and a listing of one isn't what is on disk
     refuseIfMounted(syncDir, seams.readMountInfo ?? readMountInfo);
+    opts.checkCustomStore?.();
     if (target === 'virtual' && !resuming) {
-        if (hasEntries(syncDir) && !onSameDisk(syncDir, backingDir, seams.deviceOf)) {
+        if (!opts.checkCustomStore && hasEntries(syncDir) && !onSameDisk(syncDir, backingDir, seams.deviceOf)) {
             logger.warn(`${syncDir} and ${backingDir} are on different disks: the files stay in ${syncDir}`);
             return 'different-disk';
         }
@@ -126,14 +129,20 @@ export async function moveToLayout(opts: {
     }
 
     const [from, to] = target === 'virtual' ? [syncDir, backingDir] : [backingDir, syncDir];
-    mkdirSync(to, target === 'virtual' ? { recursive: true, mode: 0o700 } : { recursive: true });
+    if (target === 'virtual') {
+        if (!opts.checkCustomStore) mkdirSync(to, { recursive: true, mode: 0o700 });
+    } else {
+        mkdirSync(to, { recursive: true });
+    }
     if (target === 'plain') {
         chmodSync(syncDir, 0o755); // the drive's mount point is 0555 while unmounted
     }
     refuseCaseClashes(from, to, seams, logger);
     stateDb.setMeta(LAYOUT_MOVING, target);
-    const mover = new Mover({ stateDb, logger, now: opts.now ?? new Date(), allowCopy: target === 'plain', seams, from, to });
+    const mover = new Mover({ stateDb, logger, now: opts.now ?? new Date(), allowCopy: target === 'plain' || !!opts.checkCustomStore, seams, from, to });
     const left = existsSync(from) ? mover.moveAll() : [];
+    opts.checkCustomStore?.();
+    if (opts.checkCustomStore && left.length) throw new Error(`Some files could not move from ${from}. Move back or retry after checking the disk.`);
     if (target === 'virtual') {
         mkdirSync(syncDir, { recursive: true });
         if (left.length === 0) {
@@ -249,7 +258,7 @@ function refuseIfMounted(syncDir: string, readInfo: () => string): void {
 
 // A destination that takes two names differing only in case for one (FAT, exFAT) can't hold both: the second would
 // take the first's place. Such names are refused, before anything moves, naming them.
-function refuseCaseClashes(from: string, to: string, seams: MoveSeams, logger: Logger): void {
+export function refuseCaseClashes(from: string, to: string, seams: MoveSeams, logger: Logger): void {
     if (!existsSync(from) || !(seams.destinationFoldsCase ?? (() => foldsCase(to)))()) return;
     const clashes = caseClashes(from);
     if (clashes.length > 0) {
@@ -727,7 +736,7 @@ function removeOwnCopy(copy: Buffer): void {
 }
 
 // So that a power cut after the source goes can't lose what the copy holds
-function syncToDisk(p: PathLike): void {
+export function syncToDisk(p: PathLike): void {
     const fd = openSync(p, 'r');
     try {
         fsyncSync(fd);

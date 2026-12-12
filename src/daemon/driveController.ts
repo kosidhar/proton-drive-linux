@@ -3,6 +3,17 @@ import path from 'node:path';
 
 import type { Logger } from '@protontech/drive-sdk';
 
+import {
+    BACKING_DIR,
+    BACKING_DIR_MOVING,
+    checkStorage,
+    moveStorage,
+    pendingStorageMove,
+    type StorageAction,
+    storageDestination,
+    storageFolder,
+    storageProblem,
+} from '../sync/backingStorage';
 import { type DriveLayout, readDriveLayout, virtualDriveWanted } from '../sync/driveMode';
 import {
     DifferentDiskError,
@@ -19,7 +30,7 @@ import {
     SYNC_DIR_MOVING,
 } from '../sync/layoutMigration';
 import { pathsOverlap } from '../sync/mountPoint';
-import { type ProtonDriveSyncEngine, resolveSyncDirInput } from '../sync/syncEngine';
+import { FILES_HOLD, type ProtonDriveSyncEngine, resolveSyncDirInput } from '../sync/syncEngine';
 import type { SyncStateDatabase } from '../sync/syncStateDb';
 import {
     type DriveMove,
@@ -52,7 +63,7 @@ export interface DriveControllerOptions {
     otherFolders?: () => string[];
     fuseOk: boolean; // FUSE and the helper, looked for once at start
     // A supervisor for the drive at a mount point (the daemon's: its helper, socket and stray merge)
-    makeSupervisor: (mountpoint: string) => DriveSupervisor;
+    makeSupervisor: (mountpoint: string, backingDir: string) => DriveSupervisor;
     holdTimeoutMs?: number;
     moveSeams?: MoveSeams; // for tests
 }
@@ -82,18 +93,33 @@ export class DriveController {
     // is finished or moved back
     private stuck = false;
     private moveError: string | null = null;
+    private unavailableAtStart: string | null = null;
     private differentDisk = false;
     private driveStarted = false;
     private socketUp = false; // whether the helper can reach this daemon
 
     constructor(private readonly opts: DriveControllerOptions) {}
 
+    // Settings shows the chosen folder. Only the engine and helper use its private subfolder.
+    backingDir(): string {
+        return storageFolder(this.storageRoot(), this.opts.backingDir);
+    }
+
+    private storageRoot(): string {
+        return this.opts.stateDb.getMeta(BACKING_DIR) ?? this.opts.backingDir;
+    }
+
     status(): VfsStatus {
         const { stateDb, fuseOk } = this.opts;
         const mode = readDriveLayout(stateDb);
         if (this.moving) return { mode, mounted: false, reason: 'moving' };
+        const unavailable = this.unavailableAtStart ?? storageProblem(stateDb);
+        if (unavailable && !this.layoutMovePending() && stateDb.getMeta(BACKING_DIR_MOVING) === null) {
+            return { mode, mounted: false, reason: 'storage-unavailable', error: unavailable };
+        }
         const move = this.currentMove();
         const withMove = (status: VfsStatus): VfsStatus => (move ? { ...status, move } : status);
+        if (unavailable) return withMove({ mode, mounted: false, reason: 'move-failed', error: unavailable });
         const live = this.supervisor?.status();
         if (live?.mounted) return withMove(live); // mounted again since a move failed: that is what matters now
         if (this.moveError !== null) return withMove({ mode, mounted: false, reason: 'move-failed', error: this.moveError });
@@ -115,6 +141,16 @@ export class DriveController {
         try {
             await engine.holdForMove();
             try {
+                if (stateDb.getMeta(BACKING_DIR_MOVING) !== null) {
+                    const blocked = await this.releaseMountPoint();
+                    if (blocked) throw new Error(blocked);
+                    moveStorage(this.opts, 'retry');
+                }
+                const unavailable = storageProblem(stateDb);
+                if (unavailable) {
+                    if (!this.layoutMovePending()) this.unavailableAtStart = unavailable;
+                    throw new Error(unavailable);
+                }
                 await finishRelocation({ stateDb, logger, seams: this.opts.moveSeams });
             } catch (error: unknown) {
                 logger.error(`Could not finish moving the Proton Drive folder: ${messageOf(error)}`);
@@ -145,7 +181,7 @@ export class DriveController {
                 // An older version knows nothing of the store: started now, it would sync the empty folder and trash
                 // the cloud copies; and an uninstall leaves the files there
                 logger.info(
-                    `The files are in the virtual drive's store, ${this.opts.backingDir}: switch the virtual drive off in Settings before uninstalling or installing an older version of Proton Drive`,
+                    `The files are in the virtual drive's store, ${this.storageRoot()}: switch the virtual drive off in Settings before uninstalling or installing an older version of Proton Drive`,
                 );
             }
         } finally {
@@ -199,7 +235,7 @@ export class DriveController {
     // folder overlapping the app's own files, or inside the old one or holding it, is refused, and so is any while a
     // move that stopped waits for an action.
     async relocate(raw: string): Promise<string> {
-        const { stateDb, engine, appDir, backingDir } = this.opts;
+        const { stateDb, engine, appDir } = this.opts;
         let newDir = resolveSyncDirInput(raw);
         const oldDir = stateDb.getSettings().syncDir;
         if (newDir === path.resolve(oldDir)) {
@@ -216,7 +252,7 @@ export class DriveController {
             newDir = realpathSync(newDir);
             if (newDir === path.resolve(oldDir)) return oldDir;
         }
-        for (const dir of [appDir, backingDir]) {
+        for (const dir of [appDir, this.backingDir()]) {
             if (pathsOverlap(newDir, dir)) {
                 throw new Error(`${newDir} overlaps ${dir}, where Proton Drive keeps its own files; choose another folder`);
             }
@@ -270,6 +306,50 @@ export class DriveController {
         }
     }
 
+    // A storage move leaves the drive at the same mount point. Wait for writes, release the helper, then check
+    // everything again before moving even one file. Once journalled, a failure keeps both sync and the helper down.
+    async relocateBacking(raw: string): Promise<void> {
+        if (this.moving) throw new Error(BUSY);
+        this.refuseWhileStopped();
+        if (readDriveLayout(this.opts.stateDb) !== 'virtual') throw new Error('Turn on the virtual drive before moving storage');
+        const to = storageDestination(this.opts, raw);
+        if (to.dir === this.backingDir()) return;
+        await this.changeStorage(to);
+    }
+
+    private async changeStorage(target: StorageAction): Promise<void> {
+        const { engine, stateDb } = this.opts;
+        this.moving = true;
+        try {
+            await engine.holdForMove({ timeoutMs: this.opts.holdTimeoutMs ?? HOLD_TIMEOUT_MS });
+            const blocked = await this.releaseMountPoint();
+            if (blocked) throw new Error(blocked);
+            if (stateDb.getMeta(BACKING_DIR_MOVING) === null) {
+                if (stateDb.getMeta(FILES_HOLD) !== null) throw new Error('Resolve missing files before moving storage');
+                engine.recoverLocalMove();
+            }
+            moveStorage(this.opts, target);
+            this.stuck = false;
+            this.moveError = null;
+        } catch (error) {
+            if (stateDb.getMeta(BACKING_DIR_MOVING) !== null) {
+                this.stuck = true;
+                this.moveError = messageOf(error);
+            }
+            throw error;
+        } finally {
+            try {
+                if (!this.stuck) {
+                    engine.releaseHold();
+                    await engine.start({ backgroundInitialReconcile: true });
+                    await this.superviseIfVirtual();
+                }
+            } finally {
+                this.moving = false;
+            }
+        }
+    }
+
     // Mount again: only mounts. Refused while a move that stopped waits for an action (resolveMove).
     async mountAgain(): Promise<void> {
         if (this.moving) throw new Error(BUSY);
@@ -291,7 +371,7 @@ export class DriveController {
         const move = this.currentMove();
         if (!move) throw new DriveMoveRefused('Nothing is waiting to be finished or moved back', 409, null);
         const same = (given: string | undefined, expected: string) => given !== undefined && resolveSyncDirInput(given) === path.resolve(expected);
-        if (move.kind === 'relocation') {
+        if (move.kind === 'relocation' || move.kind === 'storage') {
             if (action === 'finish') {
                 throw new DriveMoveRefused('A folder move that stopped can be moved back, or retried', 409, move);
             }
@@ -299,7 +379,8 @@ export class DriveController {
                 throw new DriveMoveRefused(`The folder move waiting is from ${move.from} to ${move.to}`, 409, move);
             }
             try {
-                await this.resumeRelocation(move, action === 'move-back' ? move.from : move.to);
+                if (move.kind === 'storage') await this.changeStorage(action);
+                else await this.resumeRelocation(move, action === 'move-back' ? move.from : move.to);
             } catch (error: unknown) {
                 throw new DriveMoveRefused(messageOf(error), 500, this.currentMove());
             }
@@ -343,8 +424,24 @@ export class DriveController {
 
     // What stopped and what can be done about it, for the status and resolveMove
     private currentMove(): DriveMove | null {
-        const { stateDb, backingDir } = this.opts;
+        const { stateDb } = this.opts;
+        const backingDir = this.storageRoot();
         if (this.moving) return null;
+        if (this.stuck && stateDb.getMeta(BACKING_DIR_MOVING) !== null) {
+            try {
+                const move = pendingStorageMove(stateDb);
+                if (!move) return null;
+                return {
+                    kind: 'storage',
+                    from: storageFolder(move.from, this.opts.backingDir),
+                    to: storageFolder(move.to, this.opts.backingDir),
+                    error: this.moveError,
+                    actions: ['move-back', 'retry'],
+                };
+            } catch {
+                return null; // unreadable move, as for a relocation
+            }
+        }
         if (this.stuck && stateDb.getMeta(SYNC_DIR_MOVING) !== null) {
             let stopped: { from: string; to: string } | null = null;
             try {
@@ -374,10 +471,11 @@ export class DriveController {
     // files into the store, and undoing that push them out again) and only with FUSE.
     private moveBackRefusal(toward: DriveLayout): string | null {
         if (toward === 'virtual') return null;
-        const { stateDb, backingDir, moveSeams, fuseOk } = this.opts;
+        const { stateDb, moveSeams, fuseOk } = this.opts;
         if (!fuseOk) return "The files can't move back into the drive: FUSE or protondrive-vfs isn't available";
+        if (stateDb.getMeta(BACKING_DIR) !== null) return null; // a custom store can copy across disks
         const syncDir = stateDb.getSettings().syncDir;
-        return onSameDisk(syncDir, backingDir, moveSeams?.deviceOf) ? null : this.freeSpaceFirst(syncDir, this.moveError);
+        return onSameDisk(syncDir, this.storageRoot(), moveSeams?.deviceOf) ? null : this.freeSpaceFirst(syncDir, this.moveError);
     }
 
     private freeSpaceFirst(syncDir: string, why: string | null): string {
@@ -385,6 +483,11 @@ export class DriveController {
     }
 
     private refuseWhileStopped(): void {
+        const unavailable = this.unavailableAtStart ?? storageProblem(this.opts.stateDb);
+        if (unavailable) throw new Error(unavailable);
+        if (this.opts.stateDb.getMeta(BACKING_DIR_MOVING) !== null) {
+            throw new Error('Moving virtual drive storage stopped. Retry or move files back first.');
+        }
         const stopped = this.stuck ? pendingRelocation(this.opts.stateDb) : null;
         if (stopped) {
             throw new Error(
@@ -471,7 +574,7 @@ export class DriveController {
                 return;
             }
             this.fail(messageOf(error));
-            if (target === 'virtual' && stateDb.getMeta(LAYOUT_MOVING) !== null) {
+            if (target === 'virtual' && stateDb.getMeta(LAYOUT_MOVING) !== null && stateDb.getMeta(BACKING_DIR) === null) {
                 await this.undoMoveIntoStore(error);
             }
         }
@@ -498,14 +601,18 @@ export class DriveController {
     }
 
     private move(target: DriveLayout) {
-        const { stateDb, backingDir, appDir, logger, moveSeams } = this.opts;
-        return moveToLayout({ stateDb, syncDir: stateDb.getSettings().syncDir, backingDir, appDir, target, logger, seams: moveSeams });
+        const { stateDb, appDir, logger, moveSeams } = this.opts;
+        const backingDir = this.storageRoot();
+        return moveToLayout({
+            stateDb, syncDir: stateDb.getSettings().syncDir, backingDir, appDir, target, logger, seams: moveSeams,
+            checkCustomStore: backingDir === this.opts.backingDir ? undefined : () => checkStorage(backingDir),
+        });
     }
 
     // Unmounts the drive at the sync folder, this session's or one an earlier session left; answers why something is
     // still mounted there, or null
     private async releaseMountPoint(): Promise<string | null> {
-        const supervisor = this.supervisor ?? this.opts.makeSupervisor(this.opts.stateDb.getSettings().syncDir);
+        const supervisor = this.supervisor ?? this.opts.makeSupervisor(this.opts.stateDb.getSettings().syncDir, this.storageRoot());
         this.supervisor = null;
         return supervisor.release();
     }
@@ -515,13 +622,14 @@ export class DriveController {
         if (!this.driveStarted || this.supervisor || this.stuck || !fuseOk || readDriveLayout(stateDb) !== 'virtual') {
             return;
         }
+        if (storageProblem(stateDb)) return;
         if (!this.socketUp) {
             // The helper can't reach this daemon, and a socket held by another daemon means that one runs the drive:
             // starting here would unmount it
             logger.error('Not mounting the drive: the control socket is unavailable');
             return;
         }
-        this.supervisor = this.opts.makeSupervisor(stateDb.getSettings().syncDir);
+        this.supervisor = this.opts.makeSupervisor(stateDb.getSettings().syncDir, this.storageRoot());
         await this.supervisor.start();
     }
 }

@@ -137,9 +137,18 @@ fn run() -> i32 {
             return 1;
         }
     };
-    if !args.backing.is_dir() {
-        log!("protondrive-vfs: the backing store {} isn't a folder", args.backing.display());
-        return 1;
+    // The kernel has already applied the app's umask to what it creates; the helper's own mustn't apply on top
+    unsafe { libc::umask(0) };
+    let daemon = daemon::DaemonClient::new(args.socket);
+    let drive = match fs::DriveFs::new(&args.backing, daemon, args.shared_cache, args.shared_work) {
+        Ok(drive) => drive,
+        Err(err) => {
+            log!("protondrive-vfs: can't open the backing store {}: {err}", args.backing.display());
+            return 1;
+        }
+    };
+    if let Some(dir) = args.stream_cache {
+        drive.stream_from(dir);
     }
     // Missing, or a dead mount ("Transport endpoint is not connected"), fails here
     let mountpoint = match args.mountpoint.canonicalize() {
@@ -154,8 +163,6 @@ fn run() -> i32 {
         return 2;
     }
 
-    // The kernel has already applied the app's umask to what it creates; the helper's own mustn't apply on top
-    unsafe { libc::umask(0) };
     let mut config = Config::default();
     config.mount_options = vec![
         MountOption::FSName("protondrive".into()),
@@ -164,10 +171,6 @@ fn run() -> i32 {
         MountOption::NoAtime,
     ];
     config.n_threads = Some(4);
-    let drive = fs::DriveFs::new(args.backing, daemon::DaemonClient::new(args.socket), args.shared_cache, args.shared_work);
-    if let Some(dir) = args.stream_cache {
-        drive.stream_from(dir);
-    }
     drive.start_space_refresh();
     drive.start_keepalive();
     // Started before the session opens /dev/fuse, so that the child never holds it

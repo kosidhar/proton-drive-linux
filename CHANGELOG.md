@@ -6,6 +6,10 @@ pre-release.
 
 ## [Unreleased]
 
+### Added
+
+- **Settings → Drive → Downloaded files → Change…** moves your virtual drive's downloaded and offline files to another folder or disk while keeping the drive in the same place in Files.
+
 ### Changed
 
 - **Backing up other folders has a page of its own:** **Backups**, in the app's left bar, with each folder and how it is,

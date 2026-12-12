@@ -36,6 +36,7 @@ import { defaultControlSocketPath } from '../daemon/controlServer';
 import { migrateExcludedFolders } from '../sync/availabilityMigration';
 import { forgetSharedCache } from '../daemon/sharedDrive';
 import { forgetStreamCache } from '../daemon/streams';
+import { storageProblem } from '../sync/backingStorage';
 import { backingDirFor } from '../sync/driveMode';
 import { formatBytes, ProtonDriveSyncEngine } from '../sync/syncEngine';
 import { SyncStateDatabase } from '../sync/syncStateDb';
@@ -122,6 +123,8 @@ export function createStandaloneSyncEngine(
     runtime: Pick<Awaited<ReturnType<typeof createStandaloneRuntime>>, 'sdk' | 'eventsManager' | 'auth' | 'config' | 'getLogger'>,
     stateDb: SyncStateDatabase,
 ): ProtonDriveSyncEngine {
+    const unavailable = storageProblem(stateDb);
+    if (unavailable) throw new Error(unavailable);
     const syncLogger = wireSyncLogging(runtime, stateDb);
     return new ProtonDriveSyncEngine(
         runtime.sdk,

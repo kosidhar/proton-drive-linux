@@ -8,7 +8,7 @@ import type { SettingsChange } from './settingsValidation';
 
 export interface SettingsRouteDeps {
     stateDb: SyncStateDatabase;
-    drive: Pick<DriveController, 'relocate' | 'setVirtualDriveWanted' | 'status'>;
+    drive: Pick<DriveController, 'relocate' | 'relocateBacking' | 'backingDir' | 'setVirtualDriveWanted' | 'status'>;
     engine: Pick<ProtonDriveSyncEngine, 'reconcileNow'>;
     // Puts the login entry in place or removes it, as startAtLogin asks (#92)
     applyStartAtLogin?: (on: boolean) => void;
@@ -27,20 +27,19 @@ interface DriveChange {
 // syncDir names another folder than the stored one (normalized: '~', trailing slashes); the same folder is nothing to
 // do, even while files move or a move waits for an action (those are finished, moved back or retried only by POST
 // /drive/move on the control socket). virtualDriveWanted moves the files when it changes.
-async function changeDrive(
-    req: { syncDir?: unknown; wanted?: unknown },
-    deps: SettingsRouteDeps,
-): Promise<DriveChange> {
+async function changeDrive(req: SettingsChange, deps: SettingsRouteDeps): Promise<DriveChange> {
     const { stateDb, drive, engine } = deps;
-    const { syncDir, wanted } = req;
+    const { syncDir, backingDir, virtualDriveWanted: wanted } = req;
     const prev = stateDb.getSettings();
     let folderError: string | null = null;
-    if (typeof syncDir === 'string' && syncDir.trim() && resolveSyncDirInput(syncDir.trim()) !== path.resolve(prev.syncDir)) {
-        try {
+    try {
+        if (backingDir !== undefined) {
+            await drive.relocateBacking(backingDir);
+        } else if (typeof syncDir === 'string' && syncDir.trim() && resolveSyncDirInput(syncDir.trim()) !== path.resolve(prev.syncDir)) {
             stateDb.updateSettings({ syncDir: await drive.relocate(syncDir.trim()) });
-        } catch (error: unknown) {
-            folderError = messageOf(error);
         }
+    } catch (error: unknown) {
+        folderError = messageOf(error);
     }
     if (prev.syncDir !== stateDb.getSettings().syncDir) {
         void engine.reconcileNow();
@@ -58,21 +57,20 @@ async function changeDrive(
 
 function answer(deps: SettingsRouteDeps, change: DriveChange): Response {
     const { stateDb, drive } = deps;
+    const vfs = drive.status();
     return Response.json({
         ok: true,
         settings: stateDb.getSettings(),
         virtualDriveWanted: virtualDriveWanted(stateDb),
-        vfs: drive.status(),
+        vfs,
+        backingDir: vfs.mode === 'virtual' ? drive.backingDir() : undefined,
         ...change,
     });
 }
 
-// POST /drive/settings (the user-only control socket, via startControlServer): saves every setting the app changes,
-// the plain ones (ignorePatterns, conflictStrategy, notificationsEnabled) and the ones that move the user's files, the
-// drive folder and the virtual drive switch. The caller has checked the whole request (parseSettingsRequest), so nothing
-// invalid is stored, and a bad field stops the others. Answers 200 { ok: true, settings, virtualDriveWanted, vfs,
-// folderError, switchError }: the plain settings are saved, and folderError / switchError are null or why that change
-// was refused or failed. 500 { error, code } when the settings themselves can't be saved.
+// POST /drive/settings receives only requests checked by parseSettingsRequest on the user-only control socket.
+// Save the plain settings first. A move of either folder or a switch can still fail, so the 200 response includes
+// folderError and switchError alongside the current settings. A failure to save the settings themselves returns 500.
 export async function driveSettings(change: SettingsChange, deps: SettingsRouteDeps): Promise<Response> {
     const { stateDb, engine } = deps;
     try {
@@ -93,7 +91,7 @@ export async function driveSettings(change: SettingsChange, deps: SettingsRouteD
         if (JSON.stringify(prev.ignorePatterns) !== JSON.stringify(stateDb.getSettings().ignorePatterns)) {
             void engine.reconcileNow();
         }
-        return answer(deps, await changeDrive({ syncDir: change.syncDir, wanted: change.virtualDriveWanted }, deps));
+        return answer(deps, await changeDrive(change, deps));
     } catch (error: unknown) {
         return Response.json({ error: messageOf(error), code: 'EIO' }, { status: 500 });
     }

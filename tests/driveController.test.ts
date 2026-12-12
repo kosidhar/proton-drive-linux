@@ -73,7 +73,7 @@ class FakeSupervisor implements DriveSupervisor {
     mounted = false;
     stopGate: Promise<void> | null = null;
     stillMounted: string | null = null; // what release() answers
-    constructor(readonly mountpoint: string) {}
+    constructor(readonly mountpoint: string, readonly backing: string) {}
     async start(): Promise<void> {
         this.events.push('start');
         this.mounted = true;
@@ -133,8 +133,8 @@ function setup(opts: { fuseOk?: boolean; wanted?: boolean; loggedIn?: boolean; m
             logger,
             fuseOk: more.fuseOk ?? opts.fuseOk ?? true,
             otherFolders: more.otherFolders,
-            makeSupervisor: (mountpoint) => {
-                const s = new FakeSupervisor(mountpoint);
+            makeSupervisor: (mountpoint, backing) => {
+                const s = new FakeSupervisor(mountpoint, backing);
                 supervisors.push(s);
                 return s;
             },
@@ -1268,4 +1268,245 @@ describe('The drive folder and the virtual drive change only over the control so
         const res = await api.socket({ syncDir: '' });
         expect([res.status, res.json.code]).toEqual([400, 'EINVAL']);
     });
+});
+
+describe('Virtual drive storage', () => {
+    test('a verified cross-disk move keeps the mount point, records and pins through a restart', async () => {
+        const s = setup({ loggedIn: true });
+        s.drive.add('Docs/a.txt', 'offline');
+        const { engine, controller } = await s.boot({ moveSeams: { moveSameDisk: () => { throw exdev(); } } });
+        engine.availability.setPin(s.drive.root.uid, 'pinned', false);
+        await engine.reconcileNow();
+        await engine.reconcileNow();
+        const downloads = [...s.drive.calls.downloads];
+        const to = path.join(s.root, 'Other disk');
+        mkdirSync(to);
+        await controller.relocateBacking(to);
+        await settled(engine);
+        expect(controller.backingDir()).toBe(to);
+        expect(s.stateDb.getSettings().syncDir).toBe(s.syncDir);
+        const store = engine.localRoot();
+        expect(path.dirname(store)).toBe(to);
+        expect(modeOf(store)).toBe(0o700);
+        expect(readFileSync(path.join(store, 'Docs/a.txt'), 'utf8')).toBe('offline');
+        expect(readdirSync(s.backingDir)).toEqual([]);
+        expect(s.supervisors.map((sup) => sup.events)).toEqual([['start', 'stop', 'release'], ['start']]);
+        expect(s.supervisors[1]!.mountpoint).toBe(s.syncDir);
+        expect(s.supervisors[1]!.backing).toBe(store);
+        await controller.stop();
+        const again = await s.boot();
+        expect(again.engine.localRoot()).toBe(store);
+        expect(again.engine.availability.isPinned('Docs/a.txt')).toBe(true);
+        expect(s.drive.calls.uploads).toEqual([]);
+        expect(s.drive.calls.trashed).toEqual([]);
+        expect(s.drive.calls.downloads).toEqual(downloads);
+        await again.controller.relocateBacking(s.backingDir);
+        await settled(again.engine);
+        expect(again.engine.localRoot()).toBe(s.backingDir);
+        expect(readdirSync(to)).toEqual([]);
+        expect(readFileSync(path.join(s.backingDir, 'Docs/a.txt'), 'utf8')).toBe('offline');
+    });
+
+    test('refuses overlap, an unsafe or occupied destination, and a switch in plain mode', async () => {
+        const s = setup();
+        const { controller } = await s.boot();
+        const other = path.join(s.root, 'other');
+        mkdirSync(other);
+        chmodSync(other, 0o777);
+        await expect(controller.relocateBacking(other)).rejects.toThrow(/other users/);
+        chmodSync(other, 0o700);
+        s.put(path.join(other, 'local'), 'keep me');
+        await expect(controller.relocateBacking(other)).rejects.toThrow(/empty/);
+        expect(readFileSync(path.join(other, 'local'), 'utf8')).toBe('keep me');
+        const alias = path.join(s.root, 'alias');
+        symlinkSync(s.syncDir, alias);
+        for (const dir of [s.root, path.join(s.syncDir, 'nested'), path.join(s.appDir, 'elsewhere'), alias]) {
+            await expect(controller.relocateBacking(dir)).rejects.toThrow(/overlap|inside|link/);
+        }
+        expect(s.supervisors).toHaveLength(1);
+        await controller.setVirtualDriveWanted(false);
+        await expect(controller.relocateBacking(other)).rejects.toThrow(/virtual drive/i);
+    });
+
+    for (const action of ['move-back', 'retry', 'restart'] as const) {
+        test(`an interrupted storage move holds sync until ${action}, without losing local edits`, async () => {
+            const s = setup();
+            let fail = true;
+            const { controller, engine } = await s.boot({ moveSeams: {
+                onStep: (step) => { if (step === 'entry' && fail) throw enospc(); },
+            } });
+            s.put(path.join(s.backingDir, 'a'), 'first');
+            s.put(path.join(s.backingDir, 'b'), 'second');
+            const to = path.join(s.root, 'elsewhere');
+            await expect(controller.relocateBacking(to)).rejects.toThrow('ENOSPC');
+            expect(controller.status().move).toMatchObject({ kind: 'storage', from: s.backingDir, to });
+            expect(controller.status().mounted).toBe(false);
+            expect(controller.backingDir()).toBe(s.backingDir);
+            expect(() => engine.vfsChildren('')).toThrow(/moving/);
+            expect(() => s.start().engine.vfsChildren('')).toThrow(/moving/);
+            await expect(controller.setVirtualDriveWanted(false)).rejects.toThrow(/moving|stopped/i);
+            await expect(controller.resolveMove('retry', 'wrong', to)).rejects.toThrow(/waiting/);
+            fail = false;
+            const done = action === 'restart' ? await s.boot() : { controller, engine };
+            if (action !== 'restart') await controller.resolveMove(action, s.backingDir, to);
+            expect(done.controller.status().mounted).toBe(true);
+            expect(done.controller.backingDir()).toBe(action === 'move-back' ? s.backingDir : to);
+            expect(readFileSync(path.join(done.engine.localRoot(), 'a'), 'utf8')).toBe('first');
+            expect(readFileSync(path.join(done.engine.localRoot(), 'b'), 'utf8')).toBe('second');
+        });
+    }
+
+    test('an absent disk is never recreated, mounted or used as an empty source, even without records', async () => {
+        const s = setup();
+        const { controller, engine } = await s.boot();
+        const to = path.join(s.root, 'storage');
+        await controller.relocateBacking(to);
+        const store = engine.localRoot();
+        await controller.stop();
+        await engine.stop();
+        expect(moveWithoutReplacing(to, to + '-offline')).toBe(true);
+        mkdirSync(to);
+        const count = s.supervisors.length;
+        const again = await s.boot({ fuseOk: false });
+        expect(again.controller.status().error).toMatch(/reconnect/i);
+        expect(readDriveLayout(s.stateDb)).toBe('virtual');
+        expect(existsSync(store)).toBe(false);
+        const withFuse = await s.boot();
+        expect(s.supervisors).toHaveLength(count);
+        expect(withFuse.controller.status().mounted).toBe(false);
+        expect(existsSync(store)).toBe(false);
+        expect(() => withFuse.engine.vfsChildren('')).toThrow();
+        expect(s.drive.calls.trashed).toEqual([]);
+    });
+});
+
+describe('Storage on another disk', () => {
+    test('a custom location survives a switch to plain and back, including across disks', async () => {
+        const s = setup();
+        const { controller, engine } = await s.boot({ moveSeams: {
+            moveSameDisk: () => { throw exdev(); },
+            deviceOf: (dir) => dir === s.syncDir ? 1 : 2,
+        } });
+        const to = path.join(s.root, 'storage');
+        s.put(path.join(s.backingDir, 'work.txt'), 'local edit');
+        await controller.relocateBacking(to);
+        const store = engine.localRoot();
+        await controller.setVirtualDriveWanted(false);
+        expect(engine.localRoot()).toBe(s.syncDir);
+        expect(readFileSync(path.join(s.syncDir, 'work.txt'), 'utf8')).toBe('local edit');
+        await controller.setVirtualDriveWanted(true);
+        expect(controller.status().mounted).toBe(true);
+        expect(engine.localRoot()).toBe(store);
+        expect(readFileSync(path.join(store, 'work.txt'), 'utf8')).toBe('local edit');
+    });
+
+    test('losing a destination mid-move never lets retry or move back mistake an empty disk for it', async () => {
+        const s = setup();
+        let fail = true;
+        const { controller } = await s.boot({ moveSeams: {
+            onStep: (step) => { if (step === 'entry' && fail) throw enospc(); },
+        } });
+        s.put(path.join(s.backingDir, 'a'), 'only edit');
+        const to = path.join(s.root, 'storage');
+        await expect(controller.relocateBacking(to)).rejects.toThrow('ENOSPC');
+        fail = false;
+        expect(moveWithoutReplacing(to, to + '-away')).toBeTrue();
+        mkdirSync(to);
+        for (const action of ['retry', 'move-back'] as const) {
+            await expect(controller.resolveMove(action, s.backingDir, to)).rejects.toThrow(/reconnect/i);
+            expect(readdirSync(to)).toEqual([]);
+            expect(controller.status().mounted).toBeFalse();
+        }
+        await controller.stop();
+        const { engine, controller: restarted } = await s.boot();
+        expect(restarted.status().move?.kind).toBe('storage');
+        expect(restarted.status().mounted).toBeFalse();
+        expect(moveWithoutReplacing(to, to + '-empty')).toBeTrue();
+        expect(moveWithoutReplacing(to + '-away', to)).toBeTrue();
+        await restarted.resolveMove('retry', s.backingDir, to);
+        expect(readFileSync(path.join(engine.localRoot(), 'a'), 'utf8')).toBe('only edit');
+    });
+});
+
+describe('Disconnecting a storage disk', () => {
+    test('a running daemon and a standalone sync ignore an empty replacement until the disk is back', async () => {
+        const s = setup({ loggedIn: true });
+        s.drive.add('a.txt', 'offline');
+        const { controller, engine } = await s.boot();
+        engine.availability.setPin(s.drive.root.uid, 'pinned', false);
+        await engine.reconcileNow();
+        const to = path.join(s.root, 'storage');
+        await controller.relocateBacking(to);
+        await settled(engine);
+        await engine.start();
+        const store = engine.localRoot();
+        expect(readFileSync(path.join(store, 'a.txt'), 'utf8')).toBe('offline');
+        expect(moveWithoutReplacing(to, to + '-away')).toBeTrue();
+        mkdirSync(store, { recursive: true });
+        s.put(path.join(store, 'unrelated'), 'wrong disk');
+        await engine.reconcileNow();
+        expect(controller.status()).toMatchObject({ mounted: false, reason: 'storage-unavailable' });
+        expect(controller.status().move).toBeUndefined();
+        expect(engine.getStatus().filesMissing).toBeNull();
+        expect(engine.getStatus().lastError).toMatch(/reconnect/i);
+        await expect(controller.setVirtualDriveWanted(false)).rejects.toThrow(/reconnect/i);
+        const standalone = s.start().engine;
+        await standalone.reconcileNow();
+        expect(s.drive.calls.uploads).toEqual([]);
+        expect(s.drive.calls.trashed).toEqual([]);
+        expect(readdirSync(store)).toEqual(['unrelated']);
+        expect(s.stateDb.getItemByPath('a.txt')).not.toBeNull();
+    });
+});
+
+describe('Storage changes while work is in flight', () => {
+    test('a different empty folder at the same path while unmounting is refused', async () => {
+        const s = setup();
+        const { controller, engine } = await s.boot();
+        const to = path.join(s.root, 'storage');
+        mkdirSync(to);
+        s.put(path.join(s.backingDir, 'edit'), 'keep');
+        const moving = controller.relocateBacking(to);
+        expect(moveWithoutReplacing(to, to + '-away')).toBeTrue();
+        mkdirSync(to);
+        await expect(moving).rejects.toThrow(/changed/);
+        expect(readdirSync(to)).toEqual([]);
+        expect(controller.status().mounted).toBeTrue();
+        expect(engine.localRoot()).toBe(s.backingDir);
+        expect(readFileSync(path.join(s.backingDir, 'edit'), 'utf8')).toBe('keep');
+    });
+
+    for (const direction of ['download', 'upload'] as const) {
+        test(`losing storage during ${direction} leaves no false sync record`, async () => {
+            const s = setup({ loggedIn: true });
+            const { controller, engine } = await s.boot();
+            await controller.relocateBacking(path.join(s.root, 'storage'));
+            await settled(engine);
+            const store = engine.localRoot();
+            const detach = () => moveWithoutReplacing(store + '.id', store + '.offline');
+            const local = path.join(store, 'edit');
+            const sdk = s.drive.sdk;
+            if (direction === 'download') {
+                s.drive.add('edit', 'cloud');
+                engine.availability.setPin(s.drive.root.uid, 'pinned', false);
+                const download = sdk.getFileRevisionDownloader.bind(sdk);
+                sdk.getFileRevisionDownloader = async (...args) => {
+                    detach();
+                    return download(...args);
+                };
+            } else {
+                s.put(local, 'work');
+                const upload = sdk.getFileUploader.bind(sdk);
+                sdk.getFileUploader = async (...args) => {
+                    detach();
+                    return upload(...args);
+                };
+            }
+            await engine.start();
+            expect(controller.status().reason).toBe('storage-unavailable');
+            expect(s.stateDb.getItemByPath('edit')).toBeNull();
+            expect(s.drive.calls.trashed).toEqual([]);
+            if (direction === 'download') expect(existsSync(local)).toBeFalse();
+        });
+    }
 });
