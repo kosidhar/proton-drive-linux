@@ -81,20 +81,27 @@ pub fn status_summary(status: &DaemonStatus, daemon_online: bool, connecting: bo
 
 fn syncing_headline(status: &DaemonStatus) -> String {
     let transfers = &status.active_transfers;
+    if transfers.is_empty() {
+        return "Checking for changes…".to_string();
+    }
     let uploads = transfers.iter().filter(|t| t.direction == "upload").count();
-    let downloads = transfers.len() - uploads;
-    match (uploads, downloads) {
-        (0, 0) => "Checking for changes…".to_string(),
-        (_, 0) | (0, _) => {
-            let verb = if downloads == 0 { "Uploading" } else { "Downloading" };
-            if transfers.len() == 1 {
-                let name = transfers[0].rel_path.rsplit('/').next().unwrap_or("");
-                format!("{verb} {name}")
-            } else {
-                format!("{verb} {} files", transfers.len())
-            }
+    let downloads = transfers.iter().filter(|t| t.direction == "download").count();
+    let verb = if uploads == transfers.len() {
+        "Uploading"
+    } else if downloads == transfers.len() {
+        "Downloading"
+    } else {
+        "Syncing"
+    };
+    if transfers.len() == 1 {
+        let name = transfers[0].rel_path.rsplit('/').next().unwrap_or("");
+        if name.is_empty() {
+            format!("{verb} 1 file")
+        } else {
+            format!("{verb} {name}")
         }
-        _ => format!("Syncing {} files", transfers.len()),
+    } else {
+        format!("{verb} {} files", transfers.len())
     }
 }
 
@@ -1586,6 +1593,15 @@ mod tests {
                 "Syncing 3 files",
             ),
             (vec![transfer("download", "a"), transfer("download", "b")], "Downloading 2 files"),
+            // #198: unknown directions aren't counted as downloads; empty or trailing-slash paths fall back to "1 file"
+            (vec![transfer("other", "a.txt")], "Syncing a.txt"),
+            (vec![transfer("other", "a"), transfer("other", "b")], "Syncing 2 files"),
+            (vec![transfer("upload", "a"), transfer("other", "b")], "Syncing 2 files"),
+            (vec![transfer("upload", "")], "Uploading 1 file"),
+            (vec![transfer("upload", "docs/")], "Uploading 1 file"),
+            (vec![transfer("download", "")], "Downloading 1 file"),
+            (vec![transfer("download", "docs/")], "Downloading 1 file"),
+            (vec![transfer("other", "")], "Syncing 1 file"),
             (vec![], "Checking for changes…"),
         ];
         for (transfers, want) in cases {
@@ -2230,10 +2246,15 @@ mod tests {
     #[test]
     fn ago_in_plain_words() {
         assert_eq!(ago(30_000), "just now");
+        assert_eq!(ago(59_000), "just now");
+        assert_eq!(ago(60_000), "1 min ago");
         assert_eq!(ago(120_000), "2 min ago");
+        assert_eq!(ago(3_599_000), "59 min ago");
+        assert_eq!(ago(3_600_000), "1 h ago");
         assert_eq!(ago(2 * 3_600_000), "2 h ago");
-        assert_eq!(ago(3 * 86_400_000), "3 days ago");
+        assert_eq!(ago(86_399_000), "23 h ago");
         assert_eq!(ago(86_400_000), "1 day ago");
+        assert_eq!(ago(3 * 86_400_000), "3 days ago");
         assert_eq!(ago(-5_000), "just now");
     }
 }
