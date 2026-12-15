@@ -6,6 +6,12 @@ pre-release.
 
 ## [Unreleased]
 
+### Fixed
+
+- Settings' **About & help** card no longer flashes an older-service warning before the first status arrives; a disabled **Open logs folder** button explains why on hover; the sidebar version is now a link with an **About & help** tooltip and a larger click target; `--tab about` opens Settings at the card; and checking the drive helper's version no longer holds up daemon startup (#625).
+- **Copy Link**'s refusal for an older link now points to **Share…** instead of `drive.proton.me`, and the user guide explains expired and older-link refusals (#223).
+- Log masking now hides every email address in a line or URL (including UTF-8 URL-encoded ones) and masks addresses in Share error messages, stops masking `@2x` image file names, and Share's invite check matches the same address rules (#219).
+
 ## [0.2.0] - 2026-12-07
 
 ### Added
