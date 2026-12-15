@@ -82,7 +82,9 @@ On one item:
 
 - **Share…:** opens the app's Share window, with the item's link (with an optional password and expiry), inviting
   people as viewer or editor, and who has access.
-- **Copy Link:** copies the item's link, making one if it has none. An existing link is never changed.
+- **Copy Link:** copies the item's link, making one if it has none. An existing link is never changed. It won't copy
+  an expired link (set a new expiry date in **Share…**) or an older link whose password sits in the URL (copy it from
+  **Share…**, so you can send the password separately).
 
 In Files and Nemo these are in the menu itself, and only for items in Proton Drive. In Dolphin they are in the
 **Proton Drive** submenu, next to **Sync Now** and **Status & Settings…**; Dolphin can't show a submenu for one folder

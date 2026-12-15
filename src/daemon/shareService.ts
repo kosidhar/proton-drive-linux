@@ -218,7 +218,7 @@ export function createShareService(deps: ShareServiceDeps): ShareService {
     // Copy Link hands out a link only as it works, and never renews or rewrites one: that is for the Share window
     function refuseUnusable(link: URLAccess, name: string): void {
         if (isOlderLink(link.url)) {
-            throw new ShareError('This link was made with an older Proton Drive: open it on drive.proton.me to copy it');
+            throw new ShareError('Copy this link from Share…: it needs its password sent separately');
         }
         if (link.expirationTime && link.expirationTime.getTime() <= deps.now()) {
             throw new ShareError(`The link to ${name} has expired: set a new expiry in Share… to use it again`);

@@ -641,7 +641,7 @@ describe("links Copy Link doesn't hand out", () => {
             expect(await t.svc.password('a.txt')).toBeNull();
             const e = await rejects(t.svc.ensureLink('a.txt'));
             expect(e).toBeInstanceOf(ShareError);
-            expect(e.message).toBe('This link was made with an older Proton Drive: open it on drive.proton.me to copy it');
+            expect(e.message).toBe('Copy this link from Share…: it needs its password sent separately');
             expect(linkWrites(t.fake)).toEqual([]);
             expect(t.logs).toEqual([]);
         }
