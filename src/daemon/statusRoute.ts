@@ -1,0 +1,47 @@
+import { APP_PACKAGE_VERSION } from '../version';
+import { runHelperVersion as defaultRunHelperVersion, startHelperVersionProbe } from './versionInfo';
+
+export type StatusRouteDeps = {
+    helperPath: string | null;
+    runHelperVersion?: (path: string) => Promise<string | null>;
+    logDir: string;
+    appVersion: string | undefined;
+    sdkVersion: string | undefined;
+    disclosure: string;
+    getEngineStatus: () => Record<string, unknown>;
+    getVfsStatus: () => unknown;
+    getVirtualDriveWanted: () => boolean;
+    getAccount: () => Promise<unknown>;
+    getSessionFields: () => Record<string, unknown>;
+    getSystemdStatus: () => Promise<unknown>;
+};
+
+/** GET /api/status handler (#96, #625): probes the helper's version once asynchronously at start so neither daemon
+ *  startup nor status requests ever block on a hung helper. */
+export function createStatusRoute(deps: StatusRouteDeps): {
+    handle(): Promise<Response>;
+    helperVersionReady: Promise<string | null>;
+} {
+    const helperProbe = startHelperVersionProbe(deps.helperPath, deps.runHelperVersion ?? defaultRunHelperVersion);
+    return {
+        helperVersionReady: helperProbe.ready,
+        async handle(): Promise<Response> {
+            const [account, systemd] = await Promise.all([deps.getAccount(), deps.getSystemdStatus()]);
+            return Response.json({
+                ...deps.getEngineStatus(),
+                vfs: deps.getVfsStatus(),
+                virtualDriveWanted: deps.getVirtualDriveWanted(),
+                account,
+                ...deps.getSessionFields(),
+                appVersion: deps.appVersion,
+                sdkVersion: deps.sdkVersion,
+                disclosure: deps.disclosure,
+                // This build's version, the helper's, and where the logs are, for About & help (#96)
+                version: APP_PACKAGE_VERSION,
+                helperVersion: helperProbe.current(),
+                logDir: deps.logDir,
+                systemd,
+            });
+        },
+    };
+}
