@@ -6216,6 +6216,8 @@ mod tests {
         scene: Option<Scene>,
         /// Whether the window tells egui it is minimized
         minimized: bool,
+        /// Synthetic clock (seconds) fed into `RawInput::time`, advanced per frame and between clicks (#207)
+        time: f64,
     }
 
     /// Widgets added to a bare panel, frame after frame
@@ -6315,7 +6317,7 @@ mod tests {
             apply_proton_visuals(&ctx, false);
             // Widgets then say what they are, and `widget_at` finds them by name, as a screen reader would
             ctx.enable_accesskit();
-            let mut h = Self { ctx, app, commands, events, last: None, screen: Vec2::new(1440.0, 900.0), scene: None, minimized: false };
+            let mut h = Self { ctx, app, commands, events, last: None, screen: Vec2::new(1440.0, 900.0), scene: None, minimized: false, time: 0.0 };
             h.frames(3);
             h
         }
@@ -6359,8 +6361,10 @@ mod tests {
         }
 
         fn frame(&mut self, events: Vec<egui::Event>) {
+            self.time += 1.0 / 60.0;
             let mut input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.screen)),
+                time: Some(self.time),
                 events,
                 ..Default::default()
             };
@@ -6423,7 +6427,9 @@ mod tests {
         }
 
         /// A left click as the windowing system sends it: move there, press, release, each in its own frame.
+        /// Advances the harness clock past egui's double-click window so separate clicks aren't merged (#207).
         fn click(&mut self, pos: egui::Pos2) {
+            self.time += 0.5;
             let button = |pressed| egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
@@ -7792,6 +7798,34 @@ mod tests {
             assert_eq!(h.sent(), vec!["paused false".to_string()]);
             assert!(h.text_at("For 1 hour").is_none(), "Resume is one button");
         }
+    }
+
+    #[test]
+    fn harness_click_after_clicking_plain_text_still_reaches_a_button() {
+        // #207: clicking plain text then a button sends the button's command on the first try
+        let mut h = home_with(|_| {});
+        h.click(h.text_at("Up to date").unwrap());
+        h.click(h.text_at("Sync now").unwrap());
+        assert_eq!(h.sent(), vec!["sync now".to_string()]);
+
+        // Two separate clicks in the harness must not be mistaken for a double-click by egui
+        let clicked = std::rc::Rc::new(std::cell::Cell::new(false));
+        let double_clicked = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (clicked_c, double_clicked_c) = (clicked.clone(), double_clicked.clone());
+        let mut w = Harness::widget(move |ui| {
+            ui.label("Plain text");
+            let resp = ui.button("Action");
+            if resp.clicked() {
+                clicked_c.set(true);
+            }
+            if resp.double_clicked() {
+                double_clicked_c.set(true);
+            }
+        });
+        w.click(w.text_at("Plain text").unwrap());
+        w.click(w.text_at("Action").unwrap());
+        assert!(clicked.get(), "second click should register as a click");
+        assert!(!double_clicked.get(), "separate Harness::click calls must not count as a double-click");
     }
 
     #[test]
