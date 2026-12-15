@@ -174,8 +174,11 @@ impl ProtonDriveNativeApp {
             ui.add_space(10.0);
             let app = env!("CARGO_PKG_VERSION");
             let (daemon, helper) = (self.status.version.as_deref(), self.status.helper_version.as_deref());
-            // Offline, the status is the last one seen or none: nothing to compare
-            match self.daemon_online.then(|| version_warning(app, daemon, helper)).flatten() {
+            // Offline or before the first status arrives, the status is cached or empty: nothing to compare (#625)
+            match (self.daemon_online && !self.initial_connecting)
+                .then(|| version_warning(app, daemon, helper))
+                .flatten()
+            {
                 None => {
                     ui.label(RichText::new(format!("Version {app}")).color(TEXT_PRIMARY()));
                 }
@@ -194,10 +197,18 @@ impl ProtonDriveNativeApp {
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
                 let log_dir = self.status.log_dir.clone();
-                let open_logs = ui.add_enabled_ui(log_dir.is_some(), |ui| {
-                    action_button(ui, ButtonKind::Secondary, None, "Open logs folder", 32.0)
-                });
-                if let (true, Some(dir)) = (open_logs.inner.clicked(), log_dir.as_deref()) {
+                let logs_disabled_reason = if self.daemon_online && !self.initial_connecting {
+                    "The background service is too old to say where its logs are"
+                } else {
+                    "The background service isn't reachable"
+                };
+                let open_logs = ui
+                    .add_enabled_ui(log_dir.is_some(), |ui| {
+                        action_button(ui, ButtonKind::Secondary, None, "Open logs folder", 32.0)
+                    })
+                    .inner
+                    .on_disabled_hover_text(logs_disabled_reason);
+                if let (true, Some(dir)) = (open_logs.clicked(), log_dir.as_deref()) {
                     open_externally(std::ffi::OsStr::new(dir), screenshot());
                 }
                 if action_button(ui, ButtonKind::Secondary, None, "Copy diagnostics", 32.0).clicked() {

@@ -178,26 +178,55 @@ impl ProtonDriveNativeApp {
         let account = self.status.account.as_ref();
         let storage = home::storage(account);
         let meter_text = storage_meter_text(account);
-        let text_h = ui
+        let row_h = ui
             .fonts(|f| f.row_height(&FontId::proportional(11.5)))
-            .max(ui.spacing().interact_size.y);
+            .max(ui.spacing().interact_size.y)
+            .max(24.0);
         let bar_storage = storage.filter(|_| meter_text.is_some());
         let meter_h = if bar_storage.is_some() {
             // Usage bar (4 pt) + item spacing after the bar + 6 pt space + the text row
-            4.0 + ui.spacing().item_spacing.y + 6.0 + text_h
+            4.0 + ui.spacing().item_spacing.y + 6.0 + row_h
         } else {
-            text_h
+            row_h
         };
         let weak = |text: &str| RichText::new(text).size(11.5).color(SIDEBAR_WEAK());
         let render_row = |ui: &mut egui::Ui| {
-            ui.horizontal(|ui| {
-                let meter = meter_text.as_deref().map(|text| ui.label(weak(text)));
-                let version = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add(egui::Label::new(weak(env!("CARGO_PKG_VERSION"))).sense(Sense::click()))
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                });
-                (meter, version.inner.clicked())
-            })
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), row_h),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    let meter = meter_text.as_deref().map(|text| ui.label(weak(text)));
+                    let version = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let label = env!("CARGO_PKG_VERSION");
+                        let font = FontId::proportional(11.5);
+                        let text_w = crate::text_width(ui.painter(), label, &font);
+                        // Generous hit target around the version text, announced as a link (#625)
+                        let size = Vec2::new((text_w + 12.0).max(36.0), row_h);
+                        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Link,
+                                true,
+                                format!("About & help ({label})"),
+                            )
+                        });
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        let color = if resp.hovered() { SIDEBAR_TEXT() } else { SIDEBAR_WEAK() };
+                        ui.painter().text(
+                            egui::pos2(rect.right() - 6.0, rect.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            label,
+                            font,
+                            color,
+                        );
+                        crate::focus_ring_colored(ui, &resp, 4.0, crate::SIDEBAR_FOCUS());
+                        resp.on_hover_text("About & help")
+                    });
+                    (meter, version.inner.clicked())
+                },
+            )
             .inner
         };
 

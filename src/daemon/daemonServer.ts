@@ -24,7 +24,6 @@ import { DriveOpError } from '../sync/driveOps';
 import { backingDirFor, virtualDriveWanted } from '../sync/driveMode';
 import { drivePathOrNull, ProtonDriveSyncEngine } from '../sync/syncEngine';
 import { SyncStateDatabase } from '../sync/syncStateDb';
-import { APP_PACKAGE_VERSION } from '../version';
 import { NodeWithSameNameExistsValidationError, RevisionState, type Logger, type NodeEntity, type Revision } from '@protontech/drive-sdk';
 import { defaultControlSocketPath, startControlServer } from './controlServer';
 import { controlServerOptions } from './controlWiring';
@@ -38,8 +37,8 @@ import { createSharedEdits, currentNode, withPendingEdits } from './sharedEdits'
 import { createSharedWithMeService, redactingLogger } from './sharedWithMe';
 import { createShareService, ShareError } from './shareService';
 import { refuseOnTcp } from './tcpRefusals';
+import { createStatusRoute } from './statusRoute';
 import { findHelper, fuseAvailable, mergeStrayInto, VfsSupervisor } from './vfsSupervisor';
-import { helperVersion } from './versionInfo';
 
 // How long the shutdown waits for a look at a file just written that is uploading it (see waitForRunningLooks)
 const SHUTDOWN_LOOK_WAIT_MS = 5000;
@@ -127,8 +126,6 @@ export async function startSyncDaemon(options: {
     const appDir = runtime.config.appDir;
     const backingDir = backingDirFor(appDir);
     const helperPath = findHelper();
-    // Asked once, as the helper is found once: the About & help card compares it with the app's version (#96)
-    const helperVer = helperVersion(helperPath);
     const drive = new DriveController({
         stateDb,
         engine,
@@ -540,6 +537,32 @@ export async function startSyncDaemon(options: {
     // Listening before any file moves: a second daemon fails here (the port is taken) instead of moving files too, and
     // the app sees this one answer, busy, rather than starting another
     let lastRejectionLogAt = 0;
+    // Asked once asynchronously at start so a hanging helper never delays startup (#96, #625)
+    const statusRoute = createStatusRoute({
+        helperPath,
+        logDir: runtime.config.logDir,
+        appVersion: runtime.config.appVersion,
+        sdkVersion: runtime.config.sdkVersion,
+        disclosure: THIRD_PARTY_DISCLOSURE,
+        getEngineStatus: () => engine.getStatus() as unknown as Record<string, unknown>,
+        getVfsStatus: () => drive.status(),
+        getVirtualDriveWanted: () => virtualDriveWanted(stateDb),
+        getAccount: async () => {
+            if (!cachedAccount && runtime.auth.isLoggedIn()) {
+                await Promise.race([
+                    refreshAccountInfo(),
+                    new Promise((resolve) => setTimeout(resolve, 600)),
+                ]);
+            } else if (runtime.auth.isLoggedIn()) {
+                void refreshAccountInfo();
+            }
+            return cachedAccount;
+        },
+        // Where the session is kept: 'keyring' or 'file' (with its path), null when signed out (#537)
+        getSessionFields: () => sessionFields(runtime.auth.isLoggedIn() ? runtime.credentials.sessionLocation() : null),
+        getSystemdStatus: getSystemdServiceStatus,
+    });
+
     const server = Bun.serve({
         hostname: host,
         port,
@@ -572,31 +595,7 @@ export async function startSyncDaemon(options: {
                 }
 
                 if (req.method === 'GET' && pathname === '/api/status') {
-                    if (!cachedAccount && runtime.auth.isLoggedIn()) {
-                        await Promise.race([
-                            refreshAccountInfo(),
-                            new Promise((resolve) => setTimeout(resolve, 600)),
-                        ]);
-                    } else if (runtime.auth.isLoggedIn()) {
-                        void refreshAccountInfo();
-                    }
-                    const systemd = await getSystemdServiceStatus();
-                    return Response.json({
-                        ...engine.getStatus(),
-                        vfs: drive.status(),
-                        virtualDriveWanted: virtualDriveWanted(stateDb),
-                        account: cachedAccount,
-                        // Where the session is kept: 'keyring' or 'file' (with its path), null when signed out (#537)
-                        ...sessionFields(runtime.auth.isLoggedIn() ? runtime.credentials.sessionLocation() : null),
-                        appVersion: runtime.config.appVersion,
-                        sdkVersion: runtime.config.sdkVersion,
-                        disclosure: THIRD_PARTY_DISCLOSURE,
-                        // This build's version, the helper's, and where the logs are, for About & help (#96)
-                        version: APP_PACKAGE_VERSION,
-                        helperVersion: helperVer,
-                        logDir: runtime.config.logDir,
-                        systemd,
-                    });
+                    return statusRoute.handle();
                 }
 
                 if (req.method === 'POST' && pathname === '/api/quit') {

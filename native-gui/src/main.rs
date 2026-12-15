@@ -287,11 +287,16 @@ enum NavTab {
 fn parse_tab(name: &str) -> NavTab {
     match name {
         "activity" | "overview" => NavTab::Activity,
-        "settings" => NavTab::Settings,
+        "settings" | "about" => NavTab::Settings,
         "shared" => NavTab::Shared,
         "shared-with-me" => NavTab::SharedWithMe,
         _ => NavTab::Home,
     }
+}
+
+/// Whether `--tab` asks to scroll Settings to the About & help card (#625).
+fn opens_about(name: &str) -> bool {
+    name == "about"
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -1381,6 +1386,8 @@ static SCREENSHOT_MODE: AtomicBool = AtomicBool::new(false);
 static SHOW_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// The section a later start asked for, opened with the window (#203)
 static SECTION_REQUESTED: std::sync::Mutex<Option<NavTab>> = std::sync::Mutex::new(None);
+/// A later start asked for `--tab about`: scroll Settings to the About & help card (#625)
+static ABOUT_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// What a later start asked to share (or why it can't be), opened with the window (#216)
 static SHARE_REQUESTED: std::sync::Mutex<Option<single_instance::Request>> = std::sync::Mutex::new(None);
 /// The running app's context, so the single-instance listener can wake it
@@ -3877,6 +3884,9 @@ impl ProtonDriveNativeApp {
         if let Some(tab) = SECTION_REQUESTED.lock().map(|mut s| s.take()).unwrap_or(None) {
             self.open_tab(tab);
         }
+        if ABOUT_REQUESTED.swap(false, AtomicOrdering::SeqCst) {
+            self.scroll_to_about = true;
+        }
         if let Some(request) = SHARE_REQUESTED.lock().map(|mut s| s.take()).unwrap_or(None) {
             self.open_share_request(request);
         }
@@ -5199,7 +5209,7 @@ USAGE:
   protondrive-gui [OPTIONS]
 
 OPTIONS:
-  --tab <TAB>           initial section (home | shared | activity | settings)
+  --tab <TAB>           initial section (home | shared | shared-with-me | activity | settings | about)
   --screenshot <PATH>   render UI, save a PNG screenshot to PATH, and exit
   --search <QUERY>      pre-fill the activity search
   --share <PATH>        open the share window for the item at the absolute PATH (in a running app too)
@@ -5287,6 +5297,7 @@ fn main() -> eframe::Result {
     let mut cli_confirm_accept_unverified: Option<String> = None;
     let mut cli_confirm_leave: Option<String> = None;
     let mut cli_zoom: Option<f32> = None;
+    let mut cli_scroll_to_about = false;
     // The arguments as the system gives them: one that isn't UTF-8 (a file's name can be anything) mustn't stop the app
     // (#216). --share's path is kept as it is; every other value is read as text, as near as it can be
     let text = |arg: Option<std::ffi::OsString>| arg.map(|a| a.to_string_lossy().into_owned());
@@ -5401,6 +5412,7 @@ fn main() -> eframe::Result {
             "--tab" => {
                 if let Some(t) = text(args.next()) {
                     initial_tab = parse_tab(&t);
+                    cli_scroll_to_about = opens_about(&t);
                     cli_tab = Some(t);
                 }
             }
@@ -5538,6 +5550,7 @@ fn main() -> eframe::Result {
                                 if let Ok(mut requested) = SECTION_REQUESTED.lock() {
                                     *requested = section.as_deref().map(parse_tab);
                                 }
+                                ABOUT_REQUESTED.store(section.as_deref().is_some_and(opens_about), AtomicOrdering::SeqCst);
                             }
                             share @ (single_instance::Request::Share(_) | single_instance::Request::ShareRefused { .. }) => {
                                 if let Ok(mut requested) = SHARE_REQUESTED.lock() {
@@ -5620,6 +5633,7 @@ fn main() -> eframe::Result {
                 saved_geom,
             );
             app.exit_shares = Some(exit_shares_app);
+            app.scroll_to_about = cli_scroll_to_about;
             if let Some(q) = cli_search {
                 app.search_query = q;
             }
@@ -5909,6 +5923,7 @@ mod tests {
         assert_eq!(parse_tab("home"), NavTab::Home);
         assert_eq!(parse_tab("activity"), NavTab::Activity);
         assert_eq!(parse_tab("settings"), NavTab::Settings);
+        assert_eq!(parse_tab("about"), NavTab::Settings);
         assert_eq!(parse_tab("shared"), NavTab::Shared);
         // The old Sync Activity tab is Activity now
         assert_eq!(parse_tab("overview"), NavTab::Activity);
@@ -6645,6 +6660,16 @@ mod tests {
         SHOW_REQUESTED.store(true, AtomicOrdering::SeqCst);
         h.app.answer_show_request(&h.ctx);
         assert_eq!(h.app.tab, NavTab::Activity);
+
+        // #625: `--tab about` opens Settings and scrolls to the About & help card
+        assert!(opens_about("about") && !opens_about("settings"));
+        *SECTION_REQUESTED.lock().unwrap() = Some(parse_tab("about"));
+        ABOUT_REQUESTED.store(opens_about("about"), AtomicOrdering::SeqCst);
+        SHOW_REQUESTED.store(true, AtomicOrdering::SeqCst);
+        h.app.answer_show_request(&h.ctx);
+        assert_eq!(h.app.tab, NavTab::Settings);
+        assert!(h.app.scroll_to_about);
+        assert!(!ABOUT_REQUESTED.load(AtomicOrdering::SeqCst), "taken once");
         assert!(!SHOW_REQUESTED.load(AtomicOrdering::SeqCst));
     }
 
@@ -16949,14 +16974,44 @@ mod tests {
     }
 
     #[test]
+    fn the_about_card_waits_for_the_first_status_before_warning_about_an_older_daemon() {
+        // #625: cached status before the first reply has no version; don't flash "older version"
+        let mut h = about(None, None, None);
+        h.app.initial_connecting = true;
+        h.frames(3);
+        assert!(h.texts(|t| t.galley.text().contains("an older version than the app")).is_empty(), "must not flash before first status");
+        h.app.initial_connecting = false;
+        h.frames(3);
+        assert!(!h.texts(|t| t.galley.text().contains("an older version than the app")).is_empty(), "warns once the daemon has answered");
+    }
+
+    #[test]
     fn open_logs_folder_opens_the_daemons_log_folder_and_waits_for_one() {
         let _ = about_launched();
         let mut h = about(Some(APP), Some(APP), Some("/home/u/.local/state/logs"));
         h.click(h.widget_at("Open logs folder").expect("the button"));
         assert_eq!(about_launched(), ["/home/u/.local/state/logs"]);
         let mut h = about(None, None, None);
-        h.click(h.widget_at("Open logs folder").expect("the button"));
+        tooltips_at_once(&h);
+        let open_btn = h.widget_at("Open logs folder").expect("the button");
+        hover(&mut h, open_btn);
+        assert!(
+            h.text_at("The background service is too old to say where its logs are").is_some(),
+            "disabled Open logs folder explains why (#625)"
+        );
+        h.click(open_btn);
         assert!(about_launched().is_empty(), "an older daemon doesn't say where its logs are");
+        let mut h = about(None, None, None);
+        h.app.daemon_online = false;
+        h.app.scroll_to_about = true;
+        tooltips_at_once(&h);
+        h.frames(4);
+        let offline_btn = h.widget_at("Open logs folder").expect("the button while offline");
+        hover(&mut h, offline_btn);
+        assert!(
+            h.text_at("The background service isn't reachable").is_some(),
+            "disabled Open logs folder says when the service is unreachable (#625)"
+        );
     }
 
     #[test]
@@ -16997,11 +17052,21 @@ mod tests {
 
     #[test]
     fn clicking_the_sidebar_version_opens_settings_at_the_about_card() {
+        use egui::accesskit::Role;
         let mut h = Harness::new();
         h.app.status.version = Some(APP.into());
+        tooltips_at_once(&h);
         h.frames(2);
         assert_eq!(h.app.tab, NavTab::Home);
-        h.click(h.text_at(APP).expect("the version in the sidebar"));
+        // #625: announced as a link with hover text and a comfortable hit target
+        let link_nodes: Vec<_> = h.nodes_named(&format!("About & help ({APP})")).into_iter().filter(|n| n.role() == Role::Link).collect();
+        assert_eq!(link_nodes.len(), 1, "sidebar version is announced as a link");
+        let bounds = node_rect(&link_nodes[0]);
+        assert!(bounds.height() >= 24.0 && bounds.width() >= 36.0, "comfortable target: {bounds:?}");
+        let pos = h.text_at(APP).expect("the version in the sidebar");
+        hover(&mut h, pos);
+        assert!(h.text_at("About & help").is_some(), "hover text names About & help");
+        h.click(pos);
         h.frames(4);
         assert_eq!(h.app.tab, NavTab::Settings);
         let card = h.text_rect("About & help").expect("the card's title");
@@ -17011,12 +17076,18 @@ mod tests {
     #[test]
     fn the_about_card_fits_a_narrow_window() {
         let mut h = about(Some("0.0.9"), Some("0.0.8"), None);
-        h.resize_zoomed(Vec2::new(840.0, 540.0), 1.0);
+        h.resize_zoomed(Vec2::new(840.0, 540.0), 1.2);
         h.app.scroll_to_about = true;
         h.frames(4);
-        for start in ["The background service is", "Not made by"] {
+        let title = h.text_rect("About & help").expect("About & help title");
+        let card = card_rects(&h)
+            .into_iter()
+            .find(|r| r.contains(title.center()))
+            .expect("About & help card frame")
+            .shrink2(Vec2::new(card_frame().inner_margin.leftf(), 0.0));
+        for start in ["App ", "The background service is", "Not made by"] {
             let rect = h.text_rect_starting(start).expect(start);
-            assert!(rect.max.x <= h.screen.x, "{start} ends at {} in {}", rect.max.x, h.screen.x);
+            assert!(rect.max.x <= card.max.x + 1.0, "{start} ends at {} past card edge {}", rect.max.x, card.max.x);
         }
     }
 }
