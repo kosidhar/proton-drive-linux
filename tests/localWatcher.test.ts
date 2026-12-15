@@ -228,4 +228,51 @@ describe('LocalFolderWatcher', () => {
 
         expect(await waitFor(() => changes.includes('AB/f.txt'))).toBe(true);
     });
+
+    // #173: a throwing onLocalChange is logged at warn level with the path, once per repeated error
+    test('logs a failing onLocalChange at warn level with the path without spamming on repeats (#173)', async () => {
+        const warnings: string[] = [];
+        let shouldThrow: Error | null = new Error('network down');
+        let calls = 0;
+        watcher = new LocalFolderWatcher(
+            () => root,
+            () => false,
+            async (ev) => {
+                calls += 1;
+                changes.push(ev.relPath);
+                if (shouldThrow) {
+                    throw shouldThrow;
+                }
+            },
+            30,
+            { warn: (msg: string) => warnings.push(msg) },
+        );
+        await watcher.start();
+
+        await writeFile(path.join(root, 'a.txt'), 'v1');
+        expect(await waitFor(() => calls >= 1)).toBe(true);
+        await Bun.sleep(60);
+        const callsAfterFirst = calls;
+        await writeFile(path.join(root, 'a.txt'), 'v2');
+        expect(await waitFor(() => calls > callsAfterFirst)).toBe(true);
+        await Bun.sleep(60);
+        // Same path, same error: logged only once
+        expect(warnings.length).toBe(1);
+        expect(warnings[0]).toContain('a.txt');
+        expect(warnings[0]).toContain('network down');
+
+        // Succeeding clears the dedup entry so a later failure logs again
+        shouldThrow = null;
+        const callsBeforeOk = calls;
+        await writeFile(path.join(root, 'a.txt'), 'v3');
+        expect(await waitFor(() => calls > callsBeforeOk)).toBe(true);
+        await Bun.sleep(60);
+
+        shouldThrow = new Error('network down');
+        const callsBeforeRetry = calls;
+        await writeFile(path.join(root, 'a.txt'), 'v4');
+        expect(await waitFor(() => calls > callsBeforeRetry)).toBe(true);
+        await Bun.sleep(60);
+        expect(warnings.length).toBe(2);
+    });
 });

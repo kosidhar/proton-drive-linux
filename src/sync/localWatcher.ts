@@ -73,6 +73,7 @@ export class LocalFolderWatcher {
     private suppressedPaths = new Map<string, number>();
     private renamedPaths = new Set<string>();
     private reportablePaths = new Set<string>();
+    private lastErrorLogged = new Map<string, string>();
     private running = false;
 
     constructor(
@@ -81,6 +82,7 @@ export class LocalFolderWatcher {
         private readonly shouldIgnore: (relPath: string) => boolean,
         private readonly onLocalChange: (event: LocalFileChangeEvent) => void | Promise<void>,
         private readonly debounceMs = 450,
+        private readonly logger?: { warn(message: string): void },
     ) {}
 
     suppressPath(relPath: string, durationMs = 3000): void {
@@ -117,6 +119,7 @@ export class LocalFolderWatcher {
         this.debounceTimers.clear();
         this.renamedPaths.clear();
         this.reportablePaths.clear();
+        this.lastErrorLogged.clear();
         for (const watcher of this.watchers.values()) {
             try {
                 watcher.close();
@@ -238,7 +241,20 @@ export class LocalFolderWatcher {
             if (report) {
                 try {
                     await this.onLocalChange({ relPath, fullPath, eventType });
-                } catch {}
+                    this.lastErrorLogged.delete(relPath);
+                } catch (error) {
+                    const message = error instanceof Error ? error.message : String(error);
+                    if (this.lastErrorLogged.get(relPath) !== message) {
+                        if (this.lastErrorLogged.size >= 1024 && !this.lastErrorLogged.has(relPath)) {
+                            const oldest = this.lastErrorLogged.keys().next().value;
+                            if (oldest !== undefined) {
+                                this.lastErrorLogged.delete(oldest);
+                            }
+                        }
+                        this.lastErrorLogged.set(relPath, message);
+                        this.logger?.warn(`Local watcher failed on ${relPath}: ${message}`);
+                    }
+                }
             }
         }, this.debounceMs);
 
