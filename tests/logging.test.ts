@@ -8,7 +8,7 @@ import { LogLevel } from '@protontech/drive-sdk/telemetry';
 import { createStandaloneSyncEngine } from '../src/cli/main';
 import { activityLogLine, wireSyncLogging } from '../src/daemon/daemonServer';
 import { getConfig } from '../src/sdk/config';
-import { maskedLogRecord, maskEmails } from '../src/sdk/telemetry/logMasking';
+import { isValidEmail, maskedLogRecord, maskEmails } from '../src/sdk/telemetry/logMasking';
 import * as sentry from '../src/sdk/telemetry/sentry';
 import { initTelemetry } from '../src/sdk/telemetry/telemetry';
 import { SyncStateDatabase } from '../src/sync/syncStateDb';
@@ -111,14 +111,42 @@ describe('addresses in the log', () => {
         expect(maskEmails('Error loading public keys for email Alex.Doe+drive@mail.proton.me')).toBe('Error loading public keys for email <email>');
         expect(maskEmails('to <josé@exemple.fr>, "a@b.co" and (x_y@sub.example.co.uk).')).toBe('to <<email>>, "<email>" and (<email>).');
         const url = maskEmails('Request failed with status code 422: GET https://mail-api.proton.me/core/v4/keys/all?Email=sam%40example.com&InternalOnly=1');
-        expect(url).not.toContain('sam');
-        expect(url).not.toContain('example.com');
-        expect(url).toContain('<email>');
+        expect(url).toBe('Request failed with status code 422: GET https://mail-api.proton.me/core/v4/keys/all?Email=<email>&InternalOnly=1');
         expect(maskEmails('Docs/me@home.pdf uploaded')).toBe('Docs/<email> uploaded');
+        // #219: multiple addresses in one token with query/list separators keep the separators and prefixes
+        expect(maskEmails('to=a@x.com&cc=b@y.com')).toBe('to=<email>&cc=<email>');
+        expect(maskEmails('owner=me@proton.me')).toBe('owner=<email>');
+        expect(maskEmails('a@x.com|b@y.com')).toBe('<email>|<email>');
+        expect(maskEmails('a@x.com%2Cb@y.com')).toBe('<email>%2C<email>');
+        expect(maskEmails('a@x.com+b@y.com')).toBe('<email>+<email>');
+        expect(maskEmails('a@x.com#b@y.com?c@z.com!d@w.com')).toBe('<email>#<email>?<email>!<email>');
+        // Interior apostrophe is masked while surrounding single quotes stay
+        expect(maskEmails("for o'neil@example.com and 'sam@example.com'")).toBe("for <email> and '<email>'");
+        // URL-encoded UTF-8 local parts (e.g. account-SDK query strings) are masked in full (#219)
+        expect(maskEmails('GET https://x/keys/all?Email=jos%C3%A9%40exemple.fr&InternalOnly=1')).toBe(
+            'GET https://x/keys/all?Email=<email>&InternalOnly=1',
+        );
+        expect(maskEmails('Email=fran%C3%A7ois%40example.fr')).toBe('Email=<email>');
+        // Surrogate pairs (emoji delimiter and astral-plane letter)
+        expect(maskEmails('😀user@example.com😀 and 𝐚@example.com')).toBe('😀<email>😀 and <email>');
+        // Real domain starting with 2x is still masked
+        expect(maskEmails('user@2x.com')).toBe('<email>');
+        // isValidEmail matches what maskEmails recognises (#219)
+        for (const valid of ['user@2x.com', 'Alex.Doe+drive@mail.proton.me', 'josé@exemple.fr', 'u@xn--d1acpjx3f.xn--p1ai']) {
+            expect(isValidEmail(valid)).toBe(true);
+            expect(maskEmails(valid)).toBe('<email>');
+        }
+        for (const invalid of ['icon@2x.png', 'sam@gmail.c', 'a(b)@example.com', "o'neil@example.com", 'first/last@example.com']) {
+            expect(isValidEmail(invalid)).toBe(false);
+        }
         for (const kept of [
             'Version: CLI=external-drive-ubuntu_sync@0.1.0-alpha, SDK=js@0.0.1',
             'no address: user@localhost, @home, user@, node_modules/@protontech/drive-sdk/x.ts',
             'GET https://drive-api.proton.me/drive/shares/abc: 200 (12ms)',
+            'Pictures/icon@2x.png',
+            'assets/hero@3x.webp',
+            'icons/sprite@1.5x.svg',
+            'name@2x.ext',
         ]) {
             expect(maskEmails(kept)).toBe(kept);
         }
@@ -131,6 +159,10 @@ describe('addresses in the log', () => {
         expect(maskEmails(`token ${blob}@host end, then sam@example.com`)).toBe(`token ${blob}@host end, then <email>`);
         const encoded = 'a%40'.repeat(50_000);
         expect(maskEmails(encoded)).toBe(encoded);
+        const manyDots = 'a@b.'.repeat(50_000);
+        expect(maskEmails(manyDots)).toBe(manyDots);
+        const manyValid = 'a@x.com&'.repeat(10_000);
+        expect(maskEmails(manyValid)).toBe('<email>&'.repeat(10_000));
         expect(performance.now() - started).toBeLessThan(1000);
     });
 
@@ -147,6 +179,57 @@ describe('addresses in the log', () => {
         expect(maskedLogRecord({ ...record, error: 'for sam@example.com' }).error).toBe('for <email>');
         expect(String(maskedLogRecord({ ...record, error: [new Error('a@b.co'), new Error('c@d.co')] }).error)).toBe('Error: <email>,Error: <email>');
         expect(maskedLogRecord({ ...record, error: undefined }).error).toBeUndefined();
+
+        // #219: keep non-address Error fields (code, statusCode, cause, debug) and structured non-Error objects
+        const rich = Object.assign(new Error('Failed for sam@example.com'), {
+            code: 2501,
+            statusCode: 422,
+            cause: new Error('inner alex@proton.me'),
+            debug: { endpoint: 'keys/all?Email=sam%40example.com', retryable: false },
+        });
+        const maskedRich = maskedLogRecord({ ...record, error: rich }).error as Error & Record<string, unknown>;
+        expect(maskedRich).toBeInstanceOf(Error);
+        expect(maskedRich.message).toBe('Failed for <email>');
+        expect(maskedRich.code).toBe(2501);
+        expect(maskedRich.statusCode).toBe(422);
+        expect((maskedRich.cause as Error).message).toBe('inner <email>');
+        expect(maskedRich.debug).toEqual({ endpoint: 'keys/all?Email=<email>', retryable: false });
+        // Original error is untouched
+        expect((rich.debug as { endpoint: string }).endpoint).toContain('sam%40example.com');
+        // Non-Error plain object is preserved with keys and strings masked instead of becoming "[object Object]"
+        const shared = { info: 'for sam@example.com' };
+        const plainWithMethods = {
+            status: 422,
+            'sam@example.com': 'key not found',
+            a: shared,
+            b: shared,
+            toString() {
+                return 'custom';
+            },
+        };
+        const maskedPlain = maskedLogRecord({ ...record, error: plainWithMethods }).error as Record<string, unknown>;
+        expect(maskedPlain).toEqual({
+            status: 422,
+            '<email>': 'key not found',
+            a: { info: 'for <email>' },
+            b: { info: 'for <email>' },
+        });
+        // Dropping own function properties keeps String(maskedPlain) safe for log formatters
+        expect(() => String(maskedPlain)).not.toThrow();
+
+        // Cyclic error / cause / debug object terminates cleanly with '[Circular]'
+        const cyclic: Error & { cause?: unknown; debug?: Record<string, unknown> } = new Error('cycle sam@example.com');
+        cyclic.cause = cyclic;
+        const loop: Record<string, unknown> = { email: 'alex@proton.me' };
+        loop.self = loop;
+        cyclic.debug = loop;
+        const maskedCyclic = maskedLogRecord({ ...record, error: cyclic }).error as Error & {
+            cause?: unknown;
+            debug?: Record<string, unknown>;
+        };
+        expect(maskedCyclic.message).toBe('cycle <email>');
+        expect(maskedCyclic.cause).toBe('[Circular]');
+        expect(maskedCyclic.debug).toEqual({ email: '<email>', self: '[Circular]' });
     });
 
     // #544: a name from Proton Drive can hold a line break or a terminal escape: in the log it can't make a line of its own

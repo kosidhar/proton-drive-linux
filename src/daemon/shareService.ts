@@ -9,6 +9,8 @@ import {
     type URLAccess,
 } from '@protontech/drive-sdk';
 
+import { isValidEmail, maskEmails } from '../sdk/telemetry/logMasking';
+
 export type ShareRole = 'viewer' | 'editor';
 
 export interface ShareInfo {
@@ -66,8 +68,6 @@ export interface ShareServiceDeps {
     logActivity(entry: { action: 'share'; localRelPath: string; details: string }): void;
     now(): number;
 }
-
-const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const sdkRole = (role: ShareRole): MemberRole => (role === 'editor' ? MemberRole.Editor : MemberRole.Viewer);
 
@@ -129,7 +129,7 @@ const isBusy = (e: unknown) => inChain(e, isSdkLimit);
 export function plainError(e: unknown): ShareError {
     if (e instanceof ShareError) return e;
     if (isOffline(e)) return new ShareError('Proton Drive is offline: try again when you are connected');
-    const message = e instanceof Error ? e.message : String(e);
+    const message = maskEmails(e instanceof Error ? e.message : String(e));
     return new ShareError(`Proton Drive refused: ${message}`);
 }
 
@@ -472,7 +472,7 @@ export function createShareService(deps: ShareServiceDeps): ShareService {
         },
 
         async invite(path, emails, role) {
-            const bad = emails.find((e) => !EMAIL.test(e));
+            const bad = emails.find((e) => !isValidEmail(e));
             if (bad !== undefined) throw new ShareError(`Not a valid email address: ${bad}`);
             return run(path, async (n) => {
                 // The SDK matches an address already on the list exactly as written, and changes that person's role

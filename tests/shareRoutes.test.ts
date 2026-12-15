@@ -310,6 +310,15 @@ describe('shared with me routes', () => {
 
     test('a ShareError is 400 with its message, signed out is refused, and the routes are absent without the service', async () => {
         expect(await goWith(fakeWithMe(new ShareError('Nope')).withMe, 'POST', '/share/with-me/leave', { uid: 'n' })).toEqual({ status: 400, json: { error: 'Nope' } });
+        // #219: any address inside a share route's error text is masked before returning to clients
+        expect(
+            await goWith(
+                fakeWithMe(new ShareError('Proton Drive refused: GET https://x/keys/all?Email=sam%40example.com')).withMe,
+                'POST',
+                '/share/with-me/leave',
+                { uid: 'n' },
+            ),
+        ).toEqual({ status: 400, json: { error: 'Proton Drive refused: GET https://x/keys/all?Email=<email>' } });
         const { withMe, calls } = fakeWithMe();
         expect((await goWith(withMe, 'GET', '/share/with-me', undefined, false)).status).toBe(400);
         expect(calls).toEqual([]);
