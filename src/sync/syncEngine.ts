@@ -705,6 +705,8 @@ export class ProtonDriveSyncEngine {
             async (ev) => {
                 await this.handleLocalFileChange(ev.relPath);
             },
+            undefined,
+            this.logger,
         );
     }
 
