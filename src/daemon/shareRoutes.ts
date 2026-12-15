@@ -1,3 +1,4 @@
+import { maskEmails } from '../sdk/telemetry/logMasking';
 import type { SharedWithMeService } from './sharedWithMe';
 import { ShareError, type ShareRole, type ShareService } from './shareService';
 
@@ -179,7 +180,7 @@ export async function shareRoute(
         if (withMe) return Response.json(await withMe(sharedWithMe!, req));
         return Response.json(await own!(share!, req, url));
     } catch (e) {
-        if (e instanceof BadRequest || e instanceof ShareError) return bad(e.message);
+        if (e instanceof BadRequest || e instanceof ShareError) return bad(maskEmails(e.message));
         log(`Sharing failed: ${e instanceof Error ? e.name : typeof e}`);
         return bad('Sharing failed', 500);
     }

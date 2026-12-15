@@ -178,6 +178,12 @@ describe('ShareService', () => {
         e = await rejects(svc.info('a.txt'));
         expect(e).toBeInstanceOf(ShareError);
         expect(e.message).toBe('Proton Drive refused: Nope');
+        // #219: SDK errors carrying a query-string address are masked before leaving the daemon
+        const { svc: svc2, fake: fake2 } = setup(shared());
+        fake2.fail(new Error('Request failed: GET https://mail-api.proton.me/core/v4/keys/all?Email=sam%40example.com&InternalOnly=1'));
+        const e2 = await rejects(svc2.info('a.txt'));
+        expect(e2).toBeInstanceOf(ShareError);
+        expect(e2.message).toBe('Proton Drive refused: Request failed: GET https://mail-api.proton.me/core/v4/keys/all?Email=<email>&InternalOnly=1');
         expect(logs).toEqual([]);
     });
 
@@ -303,6 +309,12 @@ describe('ShareService', () => {
         const e = await rejects(svc.invite('a.txt', ['a@b.co', 'not-an-email'], 'viewer'));
         expect(e).toBeInstanceOf(ShareError);
         expect(e.message).toBe('Not a valid email address: not-an-email');
+        // #219: reject addresses that logMasking does not recognise as valid emails
+        for (const bad of ['sam@gmail.c', 'a(b)@example.com', "o'neil@example.com", 'first/last@example.com']) {
+            const err = await rejects(svc.invite('a.txt', [bad], 'viewer'));
+            expect(err).toBeInstanceOf(ShareError);
+            expect(err.message).toContain('Not a valid email address:');
+        }
         expect(fake.calls).toEqual([]);
         await svc.invite('a.txt', ['a@b.co', 'c@d.co'], 'editor');
         const s = fake.calls.find((c) => c.fn === 'shareNode')!;
