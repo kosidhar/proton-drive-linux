@@ -40,6 +40,7 @@ import { StateEvents } from './stateEvents';
 import { PIN_ROOT_ON_FIRST_SYNC } from './availabilityMigration';
 import { createLocalConflictCopy, formatConflictFileName, formatNotFullyWrittenName } from './conflictResolver';
 import { isTransient, permanentRefusal, unmappedApiCode } from './remoteErrors';
+import { type CloudVersion, cloudChangedSince, RecentOwnChanges } from './ownChanges';
 import { homeTrash, type MoveToDesktopTrash } from './desktopTrash';
 import { readDriveLayout } from './driveMode';
 import { LAYOUT_MOVING, type MoveSeams, relocateFiles, SYNC_DIR_MOVING } from './layoutMigration';
@@ -576,6 +577,9 @@ export class ProtonDriveSyncEngine {
     // Items that keep failing in sync passes (#18), by path: the error last logged for each (logged once until it
     // changes), and how many times in a row each failed and when a pass tries it again (backoff). Both go when the item
     // syncs, or changes here.
+    // What this computer changed in Proton Drive in the last few minutes, so that an answer from before it isn't taken
+    // for a change made elsewhere (#567)
+    private readonly recentOwnChanges = new RecentOwnChanges();
     private readonly loggedFailures = new Map<string, string>();
     private readonly failingItems = new Map<string, { message: string; failures: number; retryAt: number }>();
     // Local files waiting to stay as they are before they upload (see stillBeingWritten): what they were at the last look
@@ -2060,6 +2064,12 @@ export class ProtonDriveSyncEngine {
         if (this.awaitsRemoteOp(relPath, remoteNode?.uid)) {
             return; // A rename, move or delete through the drive is on its way to Proton Drive: looked at once it is there
         }
+        if (remoteNode && this.recentOwnChanges.trashedRecently(remoteNode.uid)) {
+            // Put in the Proton Drive trash from here minutes ago, and still listed: a late answer (#567). Never brought
+            // back, nor taken for what is here now (a file or folder made again under its name); a later look decides
+            this.logger.info(`Proton Drive still lists ${relPath}, which this computer put in its trash; looking again next sync`);
+            return;
+        }
         const localFullPath = this.localPath(relPath);
         const symlinkRel = this.symlinkIn(relPath);
         if (symlinkRel !== null) {
@@ -2316,6 +2326,14 @@ export class ProtonDriveSyncEngine {
                     mtimeMs: remoteMtimeMs,
                     size: getClaimedSize(remoteNode) ?? remoteAtSync?.size ?? 0,
                 };
+                // Proton Drive answering with a version this computer replaced minutes ago is a late answer, not a change
+                // made elsewhere (#567): nothing is downloaded over the newer one, uploaded, made a conflict of, or
+                // recorded as synced (a file here holding that version, an edit undone, is uploaded once it answers on
+                // time); a later look decides
+                if ((!remoteAtSync || cloudChangedSince(remoteAtSync, remoteNow)) && this.recentOwnChanges.isLateVersion(remoteNode.uid, remoteNow)) {
+                    this.logger.info(`Proton Drive still answers with an earlier version of ${relPath}; looking again next sync`);
+                    return;
+                }
 
                 // Fast path: the local file's time and size match the record, and the cloud hasn't changed since it: no
                 // SHA1 recomputation needed
@@ -3074,6 +3092,20 @@ export class ProtonDriveSyncEngine {
             if (result.nodeUid && (result.status === 'uploaded' || result.status === 'updated-revision')) {
                 this.indexUploaded(result.nodeUid, parentNode.uid, result.remoteName, result);
             }
+            if (result.nodeUid && result.replaced) {
+                // What Proton Drive had just before this revision: answering with it for a while is a late answer, whatever
+                // the record said (a conflict kept as here replaces another device's version, say) (#567)
+                this.recentOwnChanges.noteRecorded(result.nodeUid, result.replaced, { sha1: result.sha1, mtimeMs: Date.now(), size: result.size });
+            }
+            if (
+                result.nodeUid &&
+                result.status === 'skipped-identical' &&
+                this.recentOwnChanges.isLateVersion(result.nodeUid, { sha1: result.sha1, mtimeMs: result.mtimeMs, size: result.size })
+            ) {
+                // Proton Drive said it already holds this content, but that is a version this computer replaced minutes
+                // ago: a late answer. Not recorded as synced (an edit undone here would never upload); a later look decides
+                return result;
+            }
             // A name taken by another file (with 'skip') is left to the caller
             if (result.nodeUid && result.status !== 'skipped') {
                 const item: Omit<SyncedItemRecord, 'updatedAt'> = {
@@ -3285,6 +3317,7 @@ export class ProtonDriveSyncEngine {
                     throw res.error;
                 }
             }
+            this.recentOwnChanges.noteTrashed(remoteNode.uid);
             this.stateDb.removeItemByPath(relPath);
             this.stateDb.logActivity({
                 action: 'trash-remote',
@@ -3504,6 +3537,7 @@ export class ProtonDriveSyncEngine {
                     this.logger.warn(`Failed to trash remote node for ${item.relPath}: ${res.error}`);
                     continue;
                 }
+                this.recentOwnChanges.noteTrashed(res.uid);
                 this.stateDb.removeItemByPath(item.relPath);
                 this.stateDb.logActivity({
                     action: 'trash-remote',
@@ -3539,6 +3573,22 @@ export class ProtonDriveSyncEngine {
             !this.localItemExists(relPath)
         ) {
             return false;
+        }
+        if (item.type === 'file') {
+            // The version its record (else the drive's edit baseline) held is replaced: Proton Drive answering with it for
+            // a while is a late answer (#567)
+            const atPath = this.stateDb.getItemByPath(relPath);
+            const before = atPath?.nodeUid === item.nodeUid ? atPath : this.stateDb.getItemByNodeUid(item.nodeUid);
+            const edit = before ? null : this.stateDb.getEditBaseline(relPath);
+            const was: CloudVersion | null =
+                before?.type === 'file'
+                    ? { sha1: before.remoteSha1, mtimeMs: before.remoteMtimeMs, size: before.size }
+                    : edit?.nodeUid === item.nodeUid
+                      ? edit
+                      : null;
+            if (was) {
+                this.recentOwnChanges.noteRecorded(item.nodeUid, was, { sha1: item.remoteSha1, mtimeMs: item.remoteMtimeMs, size: item.size });
+            }
         }
         this.stateDb.upsertItem(item);
         if (item.type === 'folder' && !isProvisional(item.nodeUid)) {
@@ -5240,7 +5290,8 @@ export class ProtonDriveSyncEngine {
         if (dbRecord) {
             return (
                 dbRecord.nodeUid !== remoteNode.uid ||
-                cloudChangedSince({ sha1: dbRecord.remoteSha1, mtimeMs: dbRecord.remoteMtimeMs, size: dbRecord.size }, now(dbRecord.size))
+                (cloudChangedSince({ sha1: dbRecord.remoteSha1, mtimeMs: dbRecord.remoteMtimeMs, size: dbRecord.size }, now(dbRecord.size)) &&
+                    !this.recentOwnChanges.isLateVersion(remoteNode.uid, now(dbRecord.size))) // A late answer is no move on (#567)
             );
         }
         const edit = this.stateDb.getEditBaseline(relPath);
@@ -8159,6 +8210,7 @@ export class ProtonDriveSyncEngine {
             }
             return this.replayFailed(op, op.path, error);
         }
+        this.recentOwnChanges.noteTrashed(op.nodeUid);
         this.journal.complete(op.id);
         this.givenUpMoves.delete(op.nodeUid);
         this.indexWrite(() => this.index.removeSubtree(op.nodeUid));
@@ -9545,6 +9597,12 @@ export class ProtonDriveSyncEngine {
                     continue; // Nor what is in it: a rename, move or delete through the drive is on its way to Proton Drive
                 }
 
+                const listedChild = remoteChildByName.get(name);
+                if (listedChild && this.recentOwnChanges.trashedRecently(listedChild.uid)) {
+                    // Put in the Proton Drive trash from here minutes ago, still listed: a late answer, nothing of it (nor
+                    // in it) is brought back, nor what is here now taken for it (#567); a later pass decides
+                    continue;
+                }
                 const backingOff = this.failingItems.get(relPath);
                 if (backingOff && Date.now() < backingOff.retryAt) {
                     failed.push({ relPath, message: backingOff.message }); // Still failing, as far as this pass knows
@@ -10001,24 +10059,6 @@ function isWithin(relPath: string, dir: string): boolean {
 
 function messageOf(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
-}
-
-// A version of a cloud file, as its active revision claims it: its SHA1 (null when the uploader gave none), modified
-// time and size
-interface CloudVersion {
-    sha1: string | null;
-    mtimeMs: number;
-    size: number;
-}
-
-// Whether the cloud's file has changed since a version of it seen before: what the drive showed (an edit baseline), or
-// what a record says it held. Two checksums decide it alone. A missing checksum never makes it the same (#24): then the
-// checksums, the time and the size must all match.
-function cloudChangedSince(seen: CloudVersion, now: CloudVersion): boolean {
-    if (seen.sha1 !== null && now.sha1 !== null) {
-        return now.sha1 !== seen.sha1;
-    }
-    return now.sha1 !== seen.sha1 || now.mtimeMs !== seen.mtimeMs || now.size !== seen.size;
 }
 
 // Whether a local file holds what Proton Drive has of it, as far as can be told without reading it (#300): 'same',
