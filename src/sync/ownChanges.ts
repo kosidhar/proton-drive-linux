@@ -32,7 +32,8 @@ export class RecentOwnChanges {
     // Nodes this computer put in the Proton Drive trash, and when
     private readonly trashed = new Map<string, number>();
 
-    constructor(private readonly now: () => number = Date.now) {}
+    // A monotonic clock: a step of the wall clock (an NTP correction at boot, say) neither stretches nor ends the window
+    constructor(private readonly now: () => number = () => performance.now()) {}
 
     // A node's record moved on from `was` to `is`: an answer with `was` from now on is a late one, for a while
     noteRecorded(nodeUid: string, was: CloudVersion, is: CloudVersion): void {

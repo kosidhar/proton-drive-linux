@@ -1,7 +1,7 @@
 // #567, reported with the first three tests below
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { readdirSync } from 'node:fs';
-import { mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -106,6 +106,81 @@ describe("a pass meeting Proton Drive's answer from before this computer's own c
         expect(d.calls.uploads).toEqual(['Docs/a.txt']);
         expect(d.nodes.get(d.uid('Docs/a.txt'))?.content).toBe('third edit');
         expect(await readFile(d.local('Docs/a.txt'), 'utf8')).toBe('third edit');
+    });
+
+    test('an edit here undone while Proton Drive answers with what it undid to: the undo uploads, nothing is downloaded over it', async () => {
+        const d = await setup();
+        const original = { ...d.nodes.get(d.uid('Docs/a.txt'))! };
+        await d.editHere('first edit');
+        const edited = { ...d.nodes.get(d.uid('Docs/a.txt'))! };
+        d.nodes.set(original.uid, original as never); // The server still answers with the version before the edit
+        await writeFile(d.local('Docs/a.txt'), 'original'); // and the user undoes the edit here, back to that version
+        await utimes(d.local('Docs/a.txt'), new Date(), new Date(Date.now() + 10_000));
+        await d.engine.reconcileNow();
+        d.nodes.set(edited.uid, edited as never); // Caught up
+        d.calls.downloads.length = 0;
+        await d.engine.reconcileNow();
+        expect(await readFile(d.local('Docs/a.txt'), 'utf8')).toBe('original');
+        expect(d.nodes.get(d.uid('Docs/a.txt'))?.content).toBe('original'); // The undo reached Proton Drive
+        expect(d.calls.downloads).toEqual([]);
+    });
+
+    test('a file made again here, where one it just trashed is still listed, is neither replaced nor bound to the trashed one', async () => {
+        const d = await setup();
+        const node = { ...d.nodes.get(d.uid('Docs/other.txt'))! };
+        await rm(d.local('Docs/other.txt'));
+        await d.engine.reconcileNow();
+        expect(d.calls.trashed.flat()).toContain(node.uid);
+        d.nodes.set(node.uid, node as never); // Still listed, as before the trash
+        await writeFile(d.local('Docs/other.txt'), 'made again');
+        await d.engine.reconcileNow();
+        expect(await readFile(d.local('Docs/other.txt'), 'utf8')).toBe('made again');
+        expect(readdirSync(d.local('Docs')).sort()).toEqual(['a.txt', 'other.txt']); // No conflict copy
+        expect(stateDb.getItemByPath('Docs/other.txt')?.nodeUid ?? null).not.toBe(node.uid);
+        d.nodes.delete(node.uid); // Caught up: in the trash
+        await d.engine.reconcileNow();
+        expect(await readFile(d.local('Docs/other.txt'), 'utf8')).toBe('made again');
+        expect(stateDb.getItemByPath('Docs/other.txt')?.nodeUid).not.toBe(node.uid);
+        expect(d.calls.uploads).toContain('Docs/other.txt');
+    });
+
+    test('a folder made again here, while what it just trashed from it is still listed, gets none of that back', async () => {
+        const d = await setup();
+        d.add('Docs/Sub/s.txt', 's');
+        await d.engine.reconcileNow();
+        expect(await readFile(d.local('Docs/Sub/s.txt'), 'utf8')).toBe('s');
+        const before = [d.uid('Docs/Sub'), d.uid('Docs/Sub/s.txt')].map((uid) => ({ ...d.nodes.get(uid)! }));
+        await rm(d.local('Docs/Sub'), { recursive: true });
+        await d.engine.reconcileNow();
+        expect(d.calls.trashed.flat().length).toBeGreaterThan(0);
+        for (const n of before) d.nodes.set(n.uid, n as never); // Still listed, as before the trash
+        await mkdir(d.local('Docs/Sub'));
+        await writeFile(d.local('Docs/Sub/new.txt'), 'new');
+        d.calls.downloads.length = 0;
+        await d.engine.reconcileNow();
+        expect(readdirSync(d.local('Docs/Sub')).sort()).toEqual(['new.txt']);
+        expect(d.calls.downloads).toEqual([]);
+    });
+
+    test("Keep this computer's version over a change made elsewhere: that change, answered late, isn't downloaded over it", async () => {
+        const d = await setup();
+        stateDb.updateSettings({ conflictStrategy: 'prompt' });
+        const old = d.nodes.get(d.uid('Docs/a.txt'))!;
+        const elsewhere = makeMockNode({ uid: old.uid, parentUid: old.parentUid, nameStr: 'a.txt', type: NodeType.File, content: 'edited elsewhere' });
+        const theirs = { ...elsewhere, activeRevision: { ...elsewhere.activeRevision!, uid: `${old.uid}~rev9` } };
+        d.nodes.set(theirs.uid, theirs as never);
+        await writeFile(d.local('Docs/a.txt'), 'edited here');
+        await utimes(d.local('Docs/a.txt'), new Date(), new Date(Date.now() + 10_000));
+        await d.engine.reconcileNow();
+        const [conflict] = stateDb.listConflicts();
+        expect(conflict?.localRelPath).toBe('Docs/a.txt');
+        await d.engine.resolveConflictManually(conflict!.id, 'keep-local');
+        expect(d.nodes.get(d.uid('Docs/a.txt'))?.content).toBe('edited here');
+        d.nodes.set(theirs.uid, theirs as never); // The server still answers with the other device's version
+        d.calls.downloads.length = 0;
+        await d.engine.reconcileNow();
+        expect(await readFile(d.local('Docs/a.txt'), 'utf8')).toBe('edited here');
+        expect(d.calls.downloads).toEqual([]);
     });
 
     test('(control) a change made elsewhere after its own uploads still comes down', async () => {

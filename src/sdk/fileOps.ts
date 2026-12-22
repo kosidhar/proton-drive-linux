@@ -92,6 +92,8 @@ export interface UploadResult {
     sha1: string;
     size: number;
     mtimeMs: number;
+    // For a new revision: the version Proton Drive answered it had just before, as far as it could be asked (#567)
+    replaced?: { sha1: string | null; mtimeMs: number; size: number };
 }
 
 export async function uploadLocalFileToDrive(options: {
@@ -134,11 +136,17 @@ export async function uploadLocalFileToDrive(options: {
 
     let targetName = options.remoteName ?? path.basename(localPath);
     let revisionTargetNodeUid = options.existingNodeUid;
+    let replaced: UploadResult['replaced'];
 
     if (revisionTargetNodeUid) {
         try {
             const existing = await sdk.getNode(revisionTargetNodeUid);
             const existingSha1 = existing.activeRevision?.claimedDigests?.sha1;
+            replaced = {
+                sha1: existingSha1 ?? null,
+                mtimeMs: (existing.activeRevision?.claimedModificationTime ?? existing.modificationTime).getTime(),
+                size: existing.activeRevision?.claimedSize ?? 0,
+            };
             if (existingSha1 && existingSha1 === expectedSha1) {
                 return {
                     status: 'skipped-identical',
@@ -190,6 +198,7 @@ export async function uploadLocalFileToDrive(options: {
                 sha1: expectedSha1,
                 size: st.size,
                 mtimeMs,
+                ...(revisionTargetNodeUid && replaced ? { replaced } : {}),
             };
         } catch (error: unknown) {
             if (!(error instanceof NodeWithSameNameExistsValidationError)) {
