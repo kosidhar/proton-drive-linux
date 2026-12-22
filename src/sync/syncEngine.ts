@@ -24,6 +24,7 @@ import {
     createRemoteFolder,
     downloadDriveNodeToLocal,
     downloadRevisionToFile,
+    FileChangedWhileUploadingError,
     isSameFileAs,
     isUnsupportedRemoteNode,
     listFolderChildren,
@@ -9824,9 +9825,17 @@ export class ProtonDriveSyncEngine {
         }
         const message = messageOf(error);
         const failures = (this.failingItems.get(relPath)?.failures ?? 0) + 1;
-        const waitMs = Math.min(2 ** (failures - 1) * 60_000, MAX_ITEM_BACKOFF_MS);
+        // Written to as it uploaded (#325): the first time, tried again at the next pass, as it's no fault of the file;
+        // one written to through upload after upload waits between passes as any failing item does. (A write the
+        // watcher reports still has it looked at again sooner: #702)
+        const waitMs =
+            error instanceof FileChangedWhileUploadingError && failures === 1
+                ? 0
+                : Math.min(2 ** (failures - 1) * 60_000, MAX_ITEM_BACKOFF_MS);
         this.failingItems.set(relPath, { message, failures, retryAt: Date.now() + waitMs });
-        this.logger.warn(`Could not sync ${relPath}; trying again in ${Math.round(waitMs / 60_000)} min: ${message}`);
+        this.logger.warn(
+            `Could not sync ${relPath}; trying again ${waitMs === 0 ? 'at the next look' : `in ${Math.round(waitMs / 60_000)} min`}: ${message}`,
+        );
         if (this.stateDb.getItemByPath(relPath)) {
             this.stateDb.setItemStatus(relPath, 'error', message);
         }

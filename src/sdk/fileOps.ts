@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { lstatSync } from 'node:fs';
-import { lstat, mkdir, rename, unlink, utimes } from 'node:fs/promises';
+import { type BigIntStats, constants as fsConstants, lstatSync } from 'node:fs';
+import { type FileHandle, lstat, mkdir, open, rename, unlink, utimes } from 'node:fs/promises';
 import path from 'node:path';
 
 import {
@@ -85,6 +85,92 @@ export function isUnsupportedRemoteNode(node: NodeEntity): boolean {
 
 export type UploadCollisionMode = 'new-revision' | 'rename' | 'skip';
 
+// The file was written to while an upload read it: what was read may mix two of its versions, so nothing was committed,
+// and a later look uploads it as it is then (#325)
+export class FileChangedWhileUploadingError extends Error {
+    override name = 'FileChangedWhileUploadingError';
+    constructor(options?: { cause?: unknown }) {
+        super("the file changed while it was uploading, so that upload wasn't kept", options);
+    }
+}
+
+// The file an upload reads, open once (#325). Closed only once no read of it is under way: the SDK can still be reading
+// a stream it gave up on, and nothing reads it after that
+interface OpenFile {
+    handle: FileHandle;
+    closed: boolean;
+    reading: Promise<unknown>;
+}
+
+async function closeFile(file: OpenFile): Promise<void> {
+    file.closed = true;
+    await file.reading;
+    await file.handle.close().catch(() => {});
+}
+
+// Whether the open file was written to since `before`: its size, and modification and change times to the nanosecond.
+// Asked of the file read, not of its path, so a file written to and then renamed or deleted as it uploads is caught too:
+// a rename or a delete changes its change time as well, and is taken as a change
+async function changedSince(file: OpenFile, before: BigIntStats): Promise<boolean> {
+    const now = await file.handle.stat({ bigint: true });
+    return now.size !== before.size || now.mtimeNs !== before.mtimeNs || now.ctimeNs !== before.ctimeNs;
+}
+
+const READ_CHUNK = 1024 * 1024;
+
+// Reads the open file from its start, a chunk at a time, up to the size it had before it was read: one that grows as it
+// is read ends there, and is then found changed, never read on and on
+async function* chunksOf(file: OpenFile, size: number): AsyncGenerator<Uint8Array> {
+    let position = 0;
+    while (position < size) {
+        if (file.closed) {
+            throw new Error('the upload of this file has ended');
+        }
+        const buffer = new Uint8Array(Math.min(READ_CHUNK, size - position));
+        const read = file.handle.read(buffer, 0, buffer.length, position);
+        file.reading = read.catch(() => {});
+        const { bytesRead } = await read;
+        if (bytesRead === 0) {
+            return; // Shorter now: found changed
+        }
+        position += bytesRead;
+        yield buffer.subarray(0, bytesRead);
+    }
+}
+
+async function sha1Of(file: OpenFile, size: number): Promise<string> {
+    const hasher = new Bun.CryptoHasher('sha1');
+    for await (const chunk of chunksOf(file, size)) {
+        hasher.update(chunk);
+    }
+    return hasher.digest('hex');
+}
+
+// The file's bytes for the SDK, ending in an error rather than their end if the file changed since `before`: the SDK
+// reads to the end before it commits, so nothing read then is committed (#325). The SDK's own check that what it read
+// is what was hashed misses a write both reads saw alike, as one an app stopped halfway through.
+function readUnchanged(file: OpenFile, before: BigIntStats, onChanged: () => void): ReadableStream<Uint8Array> {
+    const chunks = chunksOf(file, Number(before.size));
+    return new ReadableStream<Uint8Array>({
+        async pull(controller) {
+            const { done, value } = await chunks.next();
+            if (!done) {
+                controller.enqueue(value);
+                return;
+            }
+            if (await changedSince(file, before)) {
+                onChanged();
+                controller.error(new FileChangedWhileUploadingError());
+                return;
+            }
+            controller.close();
+        },
+        async cancel() {
+            await chunks.return(undefined);
+        },
+    });
+}
+
 export interface UploadResult {
     status: 'uploaded' | 'updated-revision' | 'skipped-identical' | 'skipped';
     nodeUid?: string;
@@ -96,7 +182,7 @@ export interface UploadResult {
     replaced?: { sha1: string | null; mtimeMs: number; size: number };
 }
 
-export async function uploadLocalFileToDrive(options: {
+type UploadOptions = {
     sdk: ProtonDriveClient;
     logger: Logger;
     parentNode: NodeEntity | string;
@@ -107,17 +193,10 @@ export async function uploadLocalFileToDrive(options: {
     existingNodeUid?: string;
     collisionMode?: UploadCollisionMode;
     onProgress?: (uploadedBytes: number, totalBytes: number) => void;
-}): Promise<UploadResult> {
-    const {
-        sdk,
-        logger,
-        parentNode,
-        localPath,
-        rootDir,
-        collisionMode = 'new-revision',
-        onProgress,
-    } = options;
+};
 
+export async function uploadLocalFileToDrive(options: UploadOptions): Promise<UploadResult> {
+    const { localPath, rootDir } = options;
     if (rootDir) {
         const relInRoot = path.relative(rootDir, localPath).split(path.sep).join('/');
         const link = findSymlinkInPath(rootDir, relInRoot);
@@ -125,12 +204,29 @@ export async function uploadLocalFileToDrive(options: {
             throw new SymlinkPathError(rootDir, relInRoot, link);
         }
     }
-    const st = await lstat(localPath);
+    if (!(await lstat(localPath)).isFile()) {
+        throw new Error(`Not a regular file: ${localPath}`);
+    }
+    // Read through one open file from here: its stat, its hash and its upload all see the same file, even one renamed
+    // or deleted as it uploads (#325). Never a link put there since, nor a pipe to wait on.
+    const handle = await open(localPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+    const file: OpenFile = { handle, closed: false, reading: Promise.resolve() };
+    try {
+        return await uploadOpenFile(file, options);
+    } finally {
+        await closeFile(file);
+    }
+}
+
+async function uploadOpenFile(file: OpenFile, options: UploadOptions): Promise<UploadResult> {
+    const { sdk, logger, parentNode, localPath, collisionMode = 'new-revision', onProgress } = options;
+    // As it is before anything reads it (#325)
+    const before = await file.handle.stat({ bigint: true });
+    const st = await file.handle.stat();
     if (!st.isFile()) {
         throw new Error(`Not a regular file: ${localPath}`);
     }
-    const file = Bun.file(localPath);
-    const expectedSha1 = await computeLocalFileSha1(localPath);
+    const expectedSha1 = await sha1Of(file, Number(before.size));
     const mediaType = detectMediaType(localPath);
     const mtimeMs = st.mtimeMs || Date.now();
 
@@ -170,13 +266,14 @@ export async function uploadLocalFileToDrive(options: {
     };
 
     while (true) {
+        let changed = false;
         try {
             const uploader = revisionTargetNodeUid
                 ? await sdk.getFileRevisionUploader(revisionTargetNodeUid, metadata)
                 : await sdk.getFileUploader(parentNode, targetName, metadata);
 
             const controller = await uploader.uploadFromStream(
-                file.stream(),
+                readUnchanged(file, before, () => (changed = true)),
                 [],
                 onProgress
                     ? (uploadedBytes: number) => {
@@ -201,6 +298,19 @@ export async function uploadLocalFileToDrive(options: {
                 ...(revisionTargetNodeUid && replaced ? { replaced } : {}),
             };
         } catch (error: unknown) {
+            // Refused by the SDK as not what was hashed (#325): written to meanwhile, if the file says so
+            if (changed || (error instanceof IntegrityError && (await changedSince(file, before)))) {
+                // Gone from its path meanwhile, deleted or moved: said so, as a file gone before it was read is, for the
+                // caller to judge as it always has
+                const gone = await lstat(localPath).then(
+                    () => null,
+                    (e: NodeJS.ErrnoException) => (e.code === 'ENOENT' ? e : null),
+                );
+                if (gone) {
+                    throw gone;
+                }
+                throw error instanceof FileChangedWhileUploadingError ? error : new FileChangedWhileUploadingError({ cause: error });
+            }
             if (!(error instanceof NodeWithSameNameExistsValidationError)) {
                 throw error;
             }
