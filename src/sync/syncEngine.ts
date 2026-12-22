@@ -431,6 +431,21 @@ export interface AvailabilityResult {
 // The account-wide events' scope (see sdk/events/manager.ts)
 const CORE_SCOPE_ID = 'core';
 
+// A move given up because a trash of the item came while it was on its way (#244): nothing more is sent to move it, and it
+// goes to the trash from where Proton Drive has it. Never moved into the other folder, where it would be seen (by those
+// the folder is shared with, say) until its trash lands.
+class MoveGivenUpForTrash extends Error {
+    constructor() {
+        super('Not moved in Proton Drive: deleted here meanwhile');
+    }
+}
+
+// Where Proton Drive has a node as far as a run of a move has moved or renamed it (see placeNode)
+interface NodeWhere {
+    parentUid: string | undefined;
+    name: string;
+}
+
 export class ProtonDriveSyncEngine {
     private state: EngineState = 'idle';
     private currentAction: string | null = null;
@@ -8288,9 +8303,20 @@ export class ProtonDriveSyncEngine {
         // Deleted here while this runs (a trash of it follows now), the item takes no conflict name, which the user never
         // gave it, and a refusal of it isn't told: given up on (see replayFailed), it goes to the trash as Proton Drive has it
         let placedAs: string;
+        const where: NodeWhere = { parentUid: node.parentUid, name: getName(node) };
         try {
-            placedAs = await this.placeNode(node, parentUid, op.toPath, () => !this.trashFollows(op));
+            placedAs = await this.placeNode(node, parentUid, op.toPath, () => this.trashFollows(op), where);
         } catch (error: unknown) {
+            // Deleted here while its move was on its way (#244). Renamed by this run in the folder it had, and not moved:
+            // its trash takes it from there under that name, whatever stopped the run, once the move is over (not kept for
+            // a try after the network)
+            const renamedInPlace = where.parentUid === node.parentUid && where.name !== getName(node) ? where.name : null;
+            if (error instanceof MoveGivenUpForTrash) {
+                return renamedInPlace === null ? this.renameBeforeTrash(op, node) : this.renamedBeforeTrash(op, renamedInPlace);
+            }
+            if (renamedInPlace !== null && this.trashFollows(op) && !(isTransient(error) && !permanentRefusal(error) && !unmappedApiCode(error))) {
+                return this.renamedBeforeTrash(op, renamedInPlace);
+            }
             if (error instanceof ValidationError && !(error instanceof NodeWithSameNameExistsValidationError) && !this.trashFollows(op)) {
                 const gone = await this.isGoneFromCloud(op.nodeUid);
                 if (gone === true) {
@@ -8370,20 +8396,24 @@ export class ProtonDriveSyncEngine {
     // and a name taken there gives no conflict name: the refusal gives the rename up (see replayFailed).
     private async renameBeforeTrash(op: Exclude<RemoteOp, { kind: 'trash' }>, node: NodeEntity): Promise<'next' | 'stop'> {
         const name = path.posix.basename(op.toPath);
-        if (getName(node) === name) {
-            this.journal.complete(op.id);
-            return 'next';
+        if (getName(node) !== name) {
+            try {
+                await this.sdk.renameNode(node.uid, name);
+            } catch (error: unknown) {
+                return this.replayFailed(op, op.toPath, error);
+            }
         }
-        try {
-            await this.sdk.renameNode(node.uid, name);
-        } catch (error: unknown) {
-            return this.replayFailed(op, op.toPath, error);
-        }
-        // What follows names the item where Proton Drive has it now: in its folder there, under its new name
+        // Also when it had that name already: a run of this move cut short may have renamed it there (#244)
+        return this.renamedBeforeTrash(op, name);
+    }
+
+    // The item is named `nameThere` in the folder Proton Drive had it in before `op`, and not moved: what follows (its
+    // trash) names it there. One moved elsewhere meanwhile isn't found there, and so isn't trashed (#460).
+    private renamedBeforeTrash(op: Exclude<RemoteOp, { kind: 'trash' }>, nameThere: string): 'next' {
         const at = this.journal.cloudPathOf(op.id);
         this.stateDb.connection.transaction(() => {
             if (at !== null) {
-                this.journal.setCloudPathAfter(op.id, op.nodeUid, joinRel(parentOf(at), name));
+                this.journal.setCloudPathAfter(op.id, op.nodeUid, joinRel(parentOf(at), nameThere));
             }
             this.journal.complete(op.id);
         })();
@@ -8502,56 +8532,84 @@ export class ProtonDriveSyncEngine {
     }
 
     // Puts a node into its new folder under its new name, as far as Proton Drive lets it, and returns the name it got: a
-    // conflict name when the one asked for is taken there, if `conflictName` says so at that moment (otherwise that
-    // refusal is thrown). It looks at where the node is first, so running it again after an interruption carries on from
-    // there.
-    private async placeNode(node: NodeEntity, parentUid: string, toPath: string, conflictName: () => boolean): Promise<string> {
+    // conflict name when the one asked for is taken there. It looks at where the node is first, so running it again after
+    // an interruption carries on from there. `where` follows what it got done, a move or a rename at a time. When
+    // `trashFollows` says a trash of the item came while it was on its way (#244), nothing more is sent to move it
+    // (MoveGivenUpForTrash), and one already in its new folder takes no conflict name (that refusal is thrown, #704).
+    private async placeNode(
+        node: NodeEntity,
+        parentUid: string,
+        toPath: string,
+        trashFollows: () => boolean,
+        where: NodeWhere,
+    ): Promise<string> {
         const name = path.posix.basename(toPath);
         const currentName = getName(node);
-        const underConflictName = (taken: unknown, inParent: boolean): Promise<string> => {
-            if (!conflictName()) {
-                throw taken;
+        const givenUpIfTrashed = (): void => {
+            if (trashFollows()) {
+                throw new MoveGivenUpForTrash();
             }
-            return this.placeUnderConflictName(node.uid, parentUid, toPath, inParent);
         };
         if (node.parentUid !== parentUid) {
             try {
                 await this.moveNodeTo(node.uid, parentUid);
+                where.parentUid = parentUid;
             } catch (error: unknown) {
                 if (!(error instanceof NodeWithSameNameExistsValidationError)) {
                     throw error;
                 }
+                givenUpIfTrashed();
                 // Its present name is taken in the new folder, which the new name may not be: renamed first, then moved
                 if (currentName === name) {
-                    return underConflictName(error, false);
+                    return this.placeUnderConflictName(node.uid, parentUid, toPath, false, givenUpIfTrashed, where);
                 }
                 try {
                     await this.sdk.renameNode(node.uid, name);
+                    where.name = name;
+                    givenUpIfTrashed();
                     await this.moveNodeTo(node.uid, parentUid);
+                    where.parentUid = parentUid;
                     return name;
                 } catch (retryError: unknown) {
                     if (!(retryError instanceof NodeWithSameNameExistsValidationError)) {
                         throw retryError;
                     }
-                    return underConflictName(retryError, false);
+                    givenUpIfTrashed();
+                    return this.placeUnderConflictName(node.uid, parentUid, toPath, false, givenUpIfTrashed, where);
                 }
             }
         }
         if (currentName !== name) {
             try {
                 await this.sdk.renameNode(node.uid, name);
+                where.name = name;
             } catch (error: unknown) {
                 if (!(error instanceof NodeWithSameNameExistsValidationError)) {
                     throw error;
                 }
-                return underConflictName(error, true);
+                // In its new folder already: a trash of it that came meanwhile gives no conflict name, and that refusal is
+                // thrown (where its trash then looks for it: #704)
+                if (trashFollows()) {
+                    throw error;
+                }
+                return this.placeUnderConflictName(node.uid, parentUid, toPath, true, () => {}, where);
             }
         }
         return name;
     }
 
     // The name being taken in Proton Drive, the item gets the usual conflict name there instead (one free here too)
-    private async placeUnderConflictName(uid: string, parentUid: string, toPath: string, inParent: boolean): Promise<string> {
+    // `beforeMove` runs once the item has the conflict name, before a move into its new folder: it throws
+    // MoveGivenUpForTrash when a trash of the item came meanwhile (#244), and the item stays where it is under that name.
+    // `where` follows what it got done (see placeNode).
+    private async placeUnderConflictName(
+        uid: string,
+        parentUid: string,
+        toPath: string,
+        inParent: boolean,
+        beforeMove: () => void,
+        where: NodeWhere,
+    ): Promise<string> {
         const parentRel = parentOf(toPath);
         const baseName = path.posix.basename(toPath);
         const when = new Date();
@@ -8567,8 +8625,11 @@ export class ProtonDriveSyncEngine {
             }
             try {
                 await this.sdk.renameNode(uid, candidate);
+                where.name = candidate;
                 if (!inParent) {
+                    beforeMove();
                     await this.moveNodeTo(uid, parentUid);
+                    where.parentUid = parentUid;
                 }
                 return candidate;
             } catch (error: unknown) {
