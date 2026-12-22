@@ -8,18 +8,26 @@
 // that one, and while the daemon can't take it (not there, stuck, or failing on its side with a 5xx) it is sent
 // again, with what came after it waiting behind it. A daemon that answers it with a 4xx understood it and said no,
 // and would say no again: it is dropped then, and logged, so it can't hold up every notice after it.
+//
+// Nor does the drive ending lose one (#322): an orderly eject (a remount, a layout switch) ends the drive while the
+// daemon goes on. Refused closes still queued then are sent for up to NOTICE_DRAIN more, best-effort notices are
+// dropped, and the end (finish, or the last handle going) waits for that.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::daemon::DaemonError;
+use crate::daemon::{DaemonError, NOTICE_TIMEOUT};
 
 /// How many best-effort notices wait at most; past that, the oldest one goes.
 pub const NOTICE_QUEUE_MAX: usize = 1024;
 /// How soon a refused close the daemon couldn't take is sent again.
 pub const NOTICE_RETRY: Duration = Duration::from_secs(2);
 /// How often at most the sender logs that a refused close still can't reach the daemon.
+/// How long refused closes still queued when the drive ends are still sent for (#322): a daemon that didn't answer one
+/// in time is given one more try.
+pub const NOTICE_DRAIN: Duration = Duration::from_secs(NOTICE_TIMEOUT.as_secs() + NOTICE_RETRY.as_secs());
 const NOTICE_STUCK_LOG_EVERY: Duration = Duration::from_secs(60);
 
 /// One post to the daemon. Paths are relative to the drive's top, as in /vfs/rename.
@@ -78,8 +86,10 @@ struct Queue {
     notices: VecDeque<Notice>,
     /// How many of them are best effort
     best_effort: usize,
-    /// The last Notices is gone: the sender stops
+    /// The drive ended (finish, or the last Notices gone): the sender sends only refused closes still queued, until
+    /// `drain_until`, then stops
     ended: bool,
+    drain_until: Option<Instant>,
 }
 
 /// When the sender logs a refused close the daemon can't take yet: at its first failed try, then at most every
@@ -114,30 +124,65 @@ struct Shared {
     changed: Condvar,
 }
 
-/// The queue of notices, and the thread that sends them. The thread ends when the last Arc<Notices> goes.
+/// The queue of notices, and the thread that sends them. The thread ends once finish is called or the last
+/// Arc<Notices> goes, as soon as no refused close is left to send, and at most NOTICE_DRAIN later.
 pub struct Notices {
     shared: Arc<Shared>,
+    drain: Duration,
+    sender: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Notices {
     /// Starts the sender, which posts each notice through `send`.
     pub fn start(send: impl Fn(&Notice) -> Result<(), DaemonError> + Send + 'static) -> Arc<Notices> {
-        Notices::start_retrying_every(NOTICE_RETRY, send)
+        Notices::start_draining(NOTICE_RETRY, NOTICE_DRAIN, send)
     }
 
-    /// start, with refused closes sent again every `retry` (a test's, shorter than NOTICE_RETRY).
+    /// start, with refused closes sent again every `retry` (a test's, shorter than NOTICE_RETRY), and none sent once
+    /// the drive ends.
+    #[cfg(test)]
     pub(crate) fn start_retrying_every(
         retry: Duration,
         send: impl Fn(&Notice) -> Result<(), DaemonError> + Send + 'static,
     ) -> Arc<Notices> {
-        let queue = Queue { notices: VecDeque::new(), best_effort: 0, ended: false };
+        Notices::start_draining(retry, Duration::ZERO, send)
+    }
+
+    /// start, with refused closes sent again every `retry`, and for up to `drain` once the drive ends.
+    pub(crate) fn start_draining(
+        retry: Duration,
+        drain: Duration,
+        send: impl Fn(&Notice) -> Result<(), DaemonError> + Send + 'static,
+    ) -> Arc<Notices> {
+        let queue = Queue { notices: VecDeque::new(), best_effort: 0, ended: false, drain_until: None };
         let shared = Arc::new(Shared { queue: Mutex::new(queue), changed: Condvar::new() });
         let sending = shared.clone();
         let started = std::thread::Builder::new().name("notices".into()).spawn(move || sending.run(retry, send));
-        if let Err(err) = started {
-            log!("protondrive-vfs: couldn't start telling the daemon about writes ({err}): it watches files instead");
+        let sender = match started {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                log!("protondrive-vfs: couldn't start telling the daemon about writes ({err}): it watches files instead");
+                None
+            }
+        };
+        Arc::new(Notices { shared, drain, sender: Mutex::new(sender) })
+    }
+
+    /// The drive ended: waits until the refused closes still queued have gone out, at most NOTICE_DRAIN (and a send
+    /// under way). Nothing queued after this goes out. Later calls return at once.
+    pub fn finish(&self) {
+        {
+            let mut queue = lock(&self.shared.queue);
+            if !queue.ended {
+                queue.ended = true;
+                queue.drain_until = Some(Instant::now() + self.drain);
+            }
         }
-        Arc::new(Notices { shared })
+        self.shared.changed.notify_all();
+        let sender = lock(&self.sender).take();
+        if let Some(sender) = sender {
+            let _ = sender.join();
+        }
     }
 
     /// Queues `notice` for the daemon. Never waits on the daemon: it only takes the queue's lock, which the sender
@@ -161,8 +206,7 @@ impl Notices {
 
 impl Drop for Notices {
     fn drop(&mut self) {
-        lock(&self.shared.queue).ended = true;
-        self.shared.changed.notify_all();
+        self.finish();
     }
 }
 
@@ -207,12 +251,18 @@ impl Shared {
         }
     }
 
-    /// The notice at the head of the queue, taken off it, once there is one; None once the last Notices has gone.
+    /// The notice at the head of the queue, taken off it, once there is one; once the drive ended, only a refused
+    /// close, and None once there is none left or the drain is over.
     fn next(&self) -> Option<Notice> {
         let mut queue = lock(&self.queue);
         loop {
             if queue.ended {
-                return None;
+                if queue.drain_until.is_none_or(|until| Instant::now() >= until) {
+                    return None;
+                }
+                queue.notices.retain(Notice::never_dropped);
+                queue.best_effort = 0;
+                return queue.notices.pop_front();
             }
             if let Some(notice) = queue.notices.pop_front() {
                 if !notice.never_dropped() {
@@ -229,13 +279,16 @@ impl Shared {
         lock(&self.queue).notices.push_front(notice);
     }
 
-    /// Waits `retry`, whatever is queued meanwhile; false if the last Notices goes first.
+    /// Waits `retry`, whatever is queued meanwhile; false if the drive ends and its drain is over first.
     fn wait(&self, retry: Duration) -> bool {
-        let until = Instant::now() + retry;
+        let mut until = Instant::now() + retry;
         let mut queue = lock(&self.queue);
         loop {
             if queue.ended {
-                return false;
+                match queue.drain_until {
+                    Some(drain_until) if Instant::now() < drain_until => until = until.min(drain_until),
+                    _ => return false,
+                }
             }
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -540,6 +593,59 @@ mod tests {
         // Once it got through, the next one that fails is logged at once
         let mut log = StuckLog::default();
         assert_eq!(log.failed(start + s(122)), Some(1));
+    }
+
+    /// A daemon that answers the refused close of "cut.bin" only at its third try (late), and takes everything else.
+    fn answering_late() -> (impl Fn(&Notice) -> Result<(), DaemonError> + Send + 'static, Delivered) {
+        let sent = Delivered::default();
+        let (recorded, tries) = (sent.clone(), Arc::new(Mutex::new(0)));
+        let send = move |notice: &Notice| {
+            if *notice == refused_close("cut.bin") {
+                let mut tries = tries.lock().unwrap();
+                *tries += 1;
+                if *tries < 3 {
+                    return Err(failed());
+                }
+            }
+            recorded.lock().unwrap().push(notice.clone());
+            Ok(())
+        };
+        (send, sent)
+    }
+
+    #[test]
+    fn a_refused_close_still_queued_goes_out_after_the_last_handle() {
+        // An orderly eject: the drive's session ends with a refused close the daemon hasn't taken yet (#322)
+        let (send, sent) = answering_late();
+        let notices = Notices::start_draining(Duration::from_millis(10), Duration::from_secs(5), send);
+        notices.send(refused_close("cut.bin"));
+        notices.send(writing("best effort"));
+        drop(notices); // waits for it
+        assert_eq!(delivered(&sent), [refused_close("cut.bin")], "the refused close, never what's best effort");
+    }
+
+    #[test]
+    fn finishing_waits_for_queued_refused_closes_with_handles_left() {
+        let (send, sent) = answering_late();
+        let notices = Notices::start_draining(Duration::from_millis(10), Duration::from_secs(5), send);
+        let other = notices.clone(); // a thread of the drive's, say
+        notices.send(refused_close("cut.bin"));
+        notices.finish();
+        assert_eq!(delivered(&sent), [refused_close("cut.bin")]);
+        notices.send(refused_close("later.bin")); // after the end: nothing goes out, nothing waits
+        drop(notices);
+        drop(other);
+        assert_eq!(delivered(&sent), [refused_close("cut.bin")]);
+    }
+
+    #[test]
+    fn the_wait_for_queued_refused_closes_is_bounded() {
+        assert_eq!(NOTICE_DRAIN, NOTICE_TIMEOUT + NOTICE_RETRY);
+        let notices = Notices::start_draining(Duration::from_millis(10), Duration::from_millis(200), |_| Err(failed()));
+        notices.send(refused_close("cut.bin"));
+        let started = Instant::now();
+        drop(notices);
+        assert!(started.elapsed() < Duration::from_secs(2), "gave up once the drain was over");
     }
 
     #[test]
