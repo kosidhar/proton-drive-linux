@@ -8,6 +8,7 @@ pre-release.
 
 ### Fixed
 
+- **Keep Both** no longer uploads a conflict copy of a file found not fully written (disk nearly full) while it runs: it stops, and the file waits for your choice as any such file does (#335).
 - A file moved to another folder and deleted while the move was still on its way to Proton Drive is no longer moved into that folder (where people it's shared with could see it) before going to the trash, when the move first met a name already taken there; and when such a move stopped partway, the deleted file no longer comes back instead of going to the trash (#244).
 - A file an app writes to while it uploads is no longer at risk of reaching Proton Drive half old and half new: the upload checks the file is unchanged once it has read it all, keeps nothing if it changed, and uploads it again at the next sync, waiting longer each time only if it keeps changing (#325).
 - Right after this computer changes something in Proton Drive, Proton's servers can still answer for a few seconds with the state from before. A newer edit here is no longer overwritten by the version it replaced, and a file deleted here no longer comes back, when a sync meets such an answer (#567).
