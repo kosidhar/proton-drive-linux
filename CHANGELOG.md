@@ -8,6 +8,7 @@ pre-release.
 
 ### Fixed
 
+- A file saved over another through the drive just as the app stopped (a crash, a power cut), and that still couldn't be moved when it started again, is no longer counted as moved: both files keep their state as before, so the one that was moved isn't sent to the Proton Drive trash, nor uploaded again as a new file (#334).
 - A file found not fully written (disk nearly full) while it was already uploading is no longer committed to Proton Drive as its latest version: the upload checks again just before Proton Drive gets it (#331).
 - **Keep Both** no longer uploads a conflict copy of a file found not fully written (disk nearly full) while it runs: it stops, and the file waits for your choice as any such file does (#335).
 - A file moved to another folder and deleted while the move was still on its way to Proton Drive is no longer moved into that folder (where people it's shared with could see it) before going to the trash, when the move first met a name already taken there; and when such a move stopped partway, the deleted file no longer comes back instead of going to the trash (#244).
