@@ -2601,24 +2601,32 @@ export class ProtonDriveSyncEngine {
             const st = await lstat(localFullPath).catch(() => null);
             return st?.isFile() ? { size: st.size, mtimeMs: st.mtimeMs, sha1 } : null;
         };
+        // Held as cut short since the caller's checks, or being replaced through the drive now (#335): what it holds may
+        // be half written, so no copy of it uploads and it isn't replaced; it waits, as a held file does, for the user
+        const heldSince = () => this.stateDb.getCutShort(relPath) !== null || this.beingReplaced(relPath);
         const unchangedSince = (copied: { size: number; mtimeMs: number; sha1: string } | null) => async () => {
             const asCopied = async () => {
                 const st = await lstat(localFullPath).catch(() => null);
                 return Boolean(copied && st?.isFile() && st.size === copied.size && st.mtimeMs === copied.mtimeMs);
             };
-            if (!(await asCopied())) {
+            if (heldSince() || !(await asCopied())) {
                 return false;
             }
             const sha1 = await computeLocalFileSha1(localFullPath).catch(() => null);
             // Looked at again after reading it all: a write while it was being read is a change too
-            return sha1 === copied!.sha1 && (await asCopied());
+            return sha1 === copied!.sha1 && (await asCopied()) && !heldSince();
         };
         const changedMeanwhile = async (madeAs?: string, copySha1?: string) => {
             if (madeAs !== undefined && copySha1 !== undefined) {
+                // The file itself still holds what the copy does: nothing is lost
                 await this.dropUntrackedCopy(madeAs, copySha1);
                 this.keepBothCopies.delete(relPath);
             }
-            this.logger.info(`Keeping both versions of ${relPath} next time: it changed after its conflict copy was made`);
+            this.logger.info(
+                heldSince()
+                    ? `Not keeping both versions of ${relPath}: it wasn't fully written, and waits for you to choose what to do with it`
+                    : `Keeping both versions of ${relPath} next time: it changed after its conflict copy was made`,
+            );
             return null;
         };
         const earlier = await this.earlierKeepBothCopy(relPath, localSha1);
@@ -2634,6 +2642,10 @@ export class ProtonDriveSyncEngine {
                     () => false,
                     (error: NodeJS.ErrnoException) => error.code === 'ENOENT',
                 );
+            if (heldSince()) {
+                // Its earlier copy holds what the file does, which may be half written: it goes, and the file waits (#335)
+                return changedMeanwhile(earlier.relPath, localSha1);
+            }
             if (await this.trashHold(parentNode)) {
                 // In a folder in the Proton Drive trash: the copy stays here unrecorded, as uploadConflictCopy leaves one
                 // (#160), and the folder's removal here keeps it
@@ -2938,6 +2950,7 @@ export class ProtonDriveSyncEngine {
                 this.refuseUploadOfHeld(conflict.localRelPath); // Again, as it was read: its copy uploads
                 const kept = await this.keepBoth(conflict.localRelPath, localFullPath, localSha1, remoteNode, remoteMap, since);
                 if (kept === null) {
+                    this.refuseUploadOfHeld(conflict.localRelPath); // Held as it ran: said so (#335)
                     throw new ConflictRefusedError(409, `${conflict.localRelPath} changed while both were being kept; try again`);
                 }
                 // A null copy path leaves the row's as it is (COALESCE), which a waiting row never has set

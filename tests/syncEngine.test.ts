@@ -5683,6 +5683,72 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
                 expect(d.nodes.get(d.uid('a.txt'))?.content).toBe('a cloud edit');
             });
 
+            // #335: held as cut short after Keep Both's checks, while it makes the copy and downloads Proton Drive's
+            // version (a refused close for writes that ended before it read the file): no copy of it uploads
+            describe('Keep Both on a file held as cut short while it runs (#335)', () => {
+                // The refused close comes as Proton Drive's version of `rel` starts downloading
+                const heldAsItDownloads = (d: Awaited<ReturnType<typeof started>>, rel: string) => {
+                    const real = (d.sdk as any).getFileRevisionDownloader;
+                    let held = false;
+                    (d.sdk as any).getFileRevisionDownloader = async (revisionUid: string) => {
+                        if (!held && revisionUid.startsWith(d.uid(rel))) {
+                            held = true;
+                            d.engine.driveWriting(rel, true);
+                            await d.engine.driveClosed(rel, refused);
+                        }
+                        return real(revisionUid);
+                    };
+                    return () => held;
+                };
+                const keptAsItWas = async (d: Awaited<ReturnType<typeof started>>, rel: string, content: string) => {
+                    expect(d.calls.uploads).toEqual([]);
+                    expect(await readFile(path.join(d.engine.localRoot(), rel), 'utf8')).toBe(content);
+                    expect(stateDb.getCutShort(rel)).not.toBeNull();
+                    expect((await d.localNames(path.posix.dirname(rel))).filter((n) => n.includes('conflict'))).toEqual([]);
+                };
+                // Then, as time and passes go by: still nothing uploads nor is copied as a conflict, and what it held is
+                // kept here (put aside as not fully written, once Proton Drive's version comes back: #300)
+                const neverUploaded = async (d: Awaited<ReturnType<typeof started>>, rel: string, content: string) => {
+                    await everythingRuns(d, rel);
+                    expect(d.calls.uploads).toEqual([]);
+                    const dir = path.posix.dirname(rel);
+                    const names = await d.localNames(dir);
+                    expect(names.filter((n) => n.includes('conflict'))).toEqual([]);
+                    const held = await Promise.all(names.map((n) => readFile(path.join(d.engine.localRoot(), dir, n), 'utf8').catch(() => '')));
+                    expect(held).toContain(content);
+                    expect(d.nodes.get(d.uid(rel))?.content).toBe('b cloud edit');
+                };
+
+                test('by hand: refused as not fully written, and nothing uploads', async () => {
+                    const d = await inConflict();
+                    const held = heldAsItDownloads(d, 'Docs/b.txt');
+                    const refusal = await d.engine.resolveConflictManually(d.conflict('Docs/b.txt').id, 'keep-both').catch((e: unknown) => e);
+                    expect(held()).toBe(true);
+                    expect(refusal).toMatchObject({ name: 'ConflictRefusedError', status: 409 });
+                    expect((refusal as Error).message).toMatch(/wasn't fully written/);
+                    expect(d.conflict('Docs/b.txt').resolved).toBe(0);
+                    await keptAsItWas(d, 'Docs/b.txt', 'b local edit');
+                    expect(d.nodes.get(d.uid('Docs/b.txt'))?.content).toBe('b cloud edit');
+                    await neverUploaded(d, 'Docs/b.txt', 'b local edit');
+                });
+
+                test('by a sync pass: nothing uploads, and the file waits as held', async () => {
+                    const d = await started();
+                    stateDb.updateSettings({ conflictStrategy: 'keep-both' });
+                    d.cloudEdit('Docs/b.txt', 'b cloud edit');
+                    await d.files.writeLocal('Docs/b.txt', 'b local edit');
+                    d.calls.uploads.length = 0;
+                    const held = heldAsItDownloads(d, 'Docs/b.txt');
+                    await d.changed('Docs/b.txt');
+                    await d.advance(2000);
+                    await d.engine.reconcileNow();
+                    expect(held()).toBe(true);
+                    expect(d.calls.uploads).toEqual([]);
+                    expect((await d.localNames('Docs')).filter((n) => n.includes('conflict'))).toEqual([]);
+                    await neverUploaded(d, 'Docs/b.txt', 'b local edit');
+                });
+            });
+
             test('a look held up asking Proton Drive, as the file is cut short, never uploads it', async () => {
                 const d = await started();
                 await d.files.writeLocal('a.txt', 'a whole new version, longer than before');
