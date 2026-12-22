@@ -26,6 +26,35 @@ test('a node whose name fails to decrypt has no name on this computer', () => {
     expect(syncableName(node)).toBeNull();
 });
 
+test("a record drops a name hold only when it is that hold's own node again, and the user didn't choose Keep only here", () => {
+    const db = new SyncStateDatabase(':memory:');
+    const record = (localRelPath: string, nodeUid: string) =>
+        db.upsertItem({
+            localRelPath,
+            nodeUid,
+            parentNodeUid: 'vol~root',
+            type: 'folder',
+            localSha1: null,
+            remoteSha1: null,
+            localMtimeMs: 0,
+            remoteMtimeMs: 0,
+            size: 0,
+            syncStatus: 'synced',
+            lastError: null,
+        });
+    db.holdForName({ relPath: 'Held', type: 'folder', detectedAt: 1, nodeUid: 'vol~held' });
+    db.holdForName({ relPath: 'Kept', type: 'folder', detectedAt: 1, nodeUid: 'vol~kept' });
+    db.keepNameHold('Kept');
+    db.holdForName({ relPath: 'Old', type: 'folder', detectedAt: 1 }); // held before holds kept their node
+    record('Held', 'vol~other'); // another node under the same name: a folder made with the old name, say
+    record('Kept', 'vol~kept');
+    record('Old', 'vol~old');
+    expect(db.listNameHolds({ kept: true }).map((h) => h.relPath).sort()).toEqual(['Held', 'Kept', 'Old']);
+    record('Held', 'vol~held'); // its own node again
+    expect(db.listNameHolds({ kept: true }).map((h) => h.relPath).sort()).toEqual(['Kept', 'Old']);
+    db.close();
+});
+
 describe('a synced item whose name stops decrypting (#697)', () => {
     let tempDir: string;
     let stateDb: SyncStateDatabase;
@@ -42,7 +71,7 @@ describe('a synced item whose name stops decrypting (#697)', () => {
     });
 
     for (const layout of ['plain', 'virtual'] as const) {
-        test(`${layout} layout: keeps its local copy and name, changes nothing in Proton Drive, and syncs again once it decrypts`, async () => {
+        const setup = async () => {
             if (layout === 'virtual') stateDb.setMeta('driveLayout', 'virtual');
             const backingDir = path.join(tempDir, 'files');
             const root = layout === 'virtual' ? backingDir : stateDb.getSettings().syncDir;
@@ -69,12 +98,17 @@ describe('a synced item whose name stops decrypting (#697)', () => {
             await engine.reconcileNow();
             expect(await readFile(local('Docs/a.txt'), 'utf8')).toBe('a');
             expect(await readFile(local('Folder/f.txt'), 'utf8')).toBe('f');
-            const downloads = [...drive.calls.downloads];
-
             setName('Docs/a.txt', nameFails);
             setName('Folder', nameFails);
             await engine.reconcileNow();
             await engine.reconcileNow();
+            return { ...drive, engine, root, local, setName, desktopTrash };
+        };
+
+        test(`${layout} layout: keeps its local copy and name, changes nothing in Proton Drive, and syncs again once it decrypts`, async () => {
+            const { engine, root, local, setName, desktopTrash, ...drive } = await setup();
+            const downloads = [...drive.calls.downloads];
+
 
             // Kept under their own names: nothing renamed to a uid, deleted, or put in the desktop's trash
             expect(readdirSync(root).sort()).toEqual(['Docs', 'Folder']);
@@ -110,6 +144,19 @@ describe('a synced item whose name stops decrypting (#697)', () => {
             expect(drive.nodes.has(drive.uid('Docs/a.txt'))).toBe(true);
             expect(drive.nodes.has(drive.uid('Folder/f.txt'))).toBe(true);
             await engine.stop();
+        });
+
+        test(`${layout} layout: a copy kept only here stays held when its name decrypts again`, async () => {
+            const d = await setup();
+            await d.engine.keepNameHeld(['Folder']);
+            d.setName('Folder', { ok: true, value: 'Folder' });
+            await d.engine.reconcileNow();
+            await d.engine.reconcileNow();
+            expect(stateDb.listNameHolds({ kept: true }).map((h) => [h.relPath, h.kept])).toContainEqual(['Folder', true]);
+            await writeFile(d.local('Folder/new.txt'), 'new');
+            await d.engine.reconcileNow();
+            expect(d.calls.uploads).toEqual([]);
+            await d.engine.stop();
         });
     }
 });

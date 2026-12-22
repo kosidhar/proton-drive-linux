@@ -1124,7 +1124,7 @@ export class ProtonDriveSyncEngine {
             return null;
         }
         const there = !node.trashTime && node.type === NodeType.File && node.parentUid === parentUid;
-        return there && getName(node) === path.posix.basename(relPath) ? node : null;
+        return there && syncableName(node) === path.posix.basename(relPath) ? node : null;
     }
 
     getStatus() {
@@ -3167,7 +3167,8 @@ export class ProtonDriveSyncEngine {
         if (now === null) {
             return null;
         }
-        return now.node !== null && now.node.parentUid === listed.parentUid && getName(now.node) === getName(listed);
+        const name = now.node === null ? null : syncableName(now.node);
+        return name !== null && now.node!.parentUid === listed.parentUid && name === syncableName(listed);
     }
 
     // A node as Proton Drive has it now; null when it is gone or in its trash. A network failure isn't an answer: it
@@ -3249,8 +3250,8 @@ export class ProtonDriveSyncEngine {
 
     // A node's path in My files now, from the root down, looking up each folder above it in Proton Drive (`folders`
     // keeps what was looked up, for the next item). Null when a folder above it is gone or in the trash, or the chain
-    // doesn't reach the root. A name that can't be read stands as the node's uid, so it matches no path here. Null too
-    // when it or a folder above it has a name that can't be one on this computer (#536): it is at no path here.
+    // doesn't reach the root. Null too when it or a folder above it has a name that can't be decrypted (#697) or can't be
+    // one on this computer (#536): it is at no path here.
     private async livePathOf(node: NodeEntity, rootUid: string, folders: Map<string, NodeEntity | null>): Promise<string | null> {
         const names = [syncableName(node)];
         let parentUid = node.parentUid;
@@ -3910,7 +3911,7 @@ export class ProtonDriveSyncEngine {
                 }
                 // Moved in Proton Drive: the sync pass follows the move (#16), then compares. Where the file is now in
                 // the cloud is told by the folder it is in here, not by the record's parent, which a move leaves as it was
-                if (getName(node) !== path.posix.basename(relPath) || node.parentUid !== parentNode.uid) {
+                if (syncableName(node) !== path.posix.basename(relPath) || node.parentUid !== parentNode.uid) {
                     return;
                 }
                 // Read again: a sync pass may have recorded an upload of this file while Proton Drive was asked
@@ -4500,7 +4501,7 @@ export class ProtonDriveSyncEngine {
                 // Held in the same step as its records go: it never looks like a new item to upload (#541)
                 this.stateDb.connection.transaction(() => {
                     records.dropSubtree(relPath);
-                    this.stateDb.holdForName({ relPath, type, detectedAt: Date.now() });
+                    this.stateDb.holdForName({ relPath, type, detectedAt: Date.now(), nodeUid });
                 })();
             });
             return true;
@@ -9223,7 +9224,7 @@ export class ProtonDriveSyncEngine {
                 if (!node) {
                     const parentUid = currentParent.uid;
                     const madeSince = (await listFolderChildren(this.sdk, currentParent)).find(
-                        (child) => child.type === NodeType.Folder && getName(child) === seg && child.parentUid === parentUid,
+                        (child) => child.type === NodeType.Folder && syncableName(child) === seg && child.parentUid === parentUid,
                     );
                     if (!madeSince) {
                         throw new Error(`${currentRel} is gone from Proton Drive: nothing is put there`);

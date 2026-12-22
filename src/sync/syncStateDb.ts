@@ -64,6 +64,8 @@ export interface NameHold {
     type: 'file' | 'folder';
     detectedAt: number;
     kept: boolean;
+    // The node whose copy it was, null for one held before this was kept (#697)
+    nodeUid: string | null;
 }
 
 export interface ConflictRecord {
@@ -311,6 +313,10 @@ export class SyncStateDatabase {
                 kept INTEGER NOT NULL DEFAULT 0
             )
         `);
+        const holdCols = this.db.query('PRAGMA table_info(name_holds)').all() as Array<{ name: string }>;
+        if (!holdCols.some((c) => c.name === 'nodeUid')) {
+            this.db.run('ALTER TABLE name_holds ADD COLUMN nodeUid TEXT');
+        }
     }
 
     // A stored value that fails the settings rules (saved before they existed) is never used as it is: it would stop
@@ -459,15 +465,18 @@ export class SyncStateDatabase {
     }
 
     // A record written for a path consumes the edit baseline there: the record is what it syncs by from then on. So does
-    // a name hold at that path (not one below it): the copy there is a node's again, as when a name that couldn't be
-    // decrypted can be again, and waits for no one (#697). A path that could lead outside the folder, or names no item in
-    // it, is refused (#536)
+    // a name hold at that path (not one below it) when it was that same node's copy and the user hasn't chosen Keep only
+    // here: the copy is that node's again, as when a name that couldn't be decrypted can be again (#697). Another node
+    // there (a folder made with the old name, say) leaves the hold as it is. A path that could lead outside the folder,
+    // or names no item in it, is refused (#536)
     upsertItem(item: Omit<SyncedItemRecord, 'updatedAt'> & { updatedAt?: number }): void {
         refuseUnsafePath(item.localRelPath);
         this.topLevelNames = null;
         const updatedAt = item.updatedAt ?? Date.now();
         this.db.query('DELETE FROM drive_edit_baselines WHERE relPath = $relPath').run({ $relPath: item.localRelPath });
-        this.db.query('DELETE FROM name_holds WHERE relPath = $relPath').run({ $relPath: item.localRelPath });
+        this.db
+            .query('DELETE FROM name_holds WHERE relPath = $relPath AND nodeUid = $nodeUid AND kept = 0')
+            .run({ $relPath: item.localRelPath, $nodeUid: item.nodeUid });
         this.db
             .query(`
                 INSERT OR REPLACE INTO synced_items (
@@ -745,12 +754,19 @@ export class SyncStateDatabase {
 
     // Holds a copy kept after a rename to a name that can't be one here (see NameHold), on the list for the user; any
     // hold under it goes, as this one covers it
-    holdForName(hold: { relPath: string; type: 'file' | 'folder'; detectedAt: number }): void {
+    holdForName(hold: { relPath: string; type: 'file' | 'folder'; detectedAt: number; nodeUid?: string | null }): void {
         this.db.transaction(() => {
             this.dropNameHolds(hold.relPath);
             this.db
-                .query('INSERT INTO name_holds (relPath, type, detectedAt, kept) VALUES ($relPath, $type, $detectedAt, 0)')
-                .run({ $relPath: hold.relPath, $type: hold.type, $detectedAt: Math.round(hold.detectedAt) });
+                .query(
+                    'INSERT INTO name_holds (relPath, type, detectedAt, kept, nodeUid) VALUES ($relPath, $type, $detectedAt, 0, $nodeUid)',
+                )
+                .run({
+                    $relPath: hold.relPath,
+                    $type: hold.type,
+                    $detectedAt: Math.round(hold.detectedAt),
+                    $nodeUid: hold.nodeUid ?? null,
+                });
         })();
     }
 
