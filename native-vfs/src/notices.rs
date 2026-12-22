@@ -93,6 +93,9 @@ struct Queue {
     drain_until: Option<Instant>,
     /// The sender has stopped (or never started): nothing queued would go out
     stopped: bool,
+    /// How many notices were queued, and how many of them are done with (sent, or dropped): see wait_until_sent
+    queued: u64,
+    done: u64,
 }
 
 /// When the sender logs a refused close the daemon can't take yet: at its first failed try, then at most every
@@ -157,7 +160,8 @@ impl Notices {
         drain: Duration,
         send: impl Fn(&Notice) -> Result<(), DaemonError> + Send + 'static,
     ) -> Arc<Notices> {
-        let queue = Queue { notices: VecDeque::new(), best_effort: 0, ended: false, drain_until: None, stopped: false };
+        let queue =
+            Queue { notices: VecDeque::new(), best_effort: 0, ended: false, drain_until: None, stopped: false, queued: 0, done: 0 };
         let shared = Arc::new(Shared { queue: Mutex::new(queue), changed: Condvar::new() });
         let sending = shared.clone();
         let started = std::thread::Builder::new().name("notices".into()).spawn(move || {
@@ -166,6 +170,9 @@ impl Notices {
             queue.stopped = true;
             queue.notices.clear();
             queue.best_effort = 0;
+            queue.done = queue.queued;
+            drop(queue);
+            sending.changed.notify_all();
         });
         let sender = match started {
             Ok(handle) => Some(handle),
@@ -209,13 +216,35 @@ impl Notices {
                 if let Some(oldest) = queue.notices.iter().position(|n| !n.never_dropped()) {
                     queue.notices.remove(oldest);
                     queue.best_effort -= 1;
+                    queue.done += 1;
                 }
             }
             queue.best_effort += 1;
         }
         queue.notices.push_back(notice);
+        queue.queued += 1;
         drop(queue);
         self.shared.changed.notify_all();
+    }
+}
+
+impl Notices {
+    /// Waits until every notice queued so far is done with (sent, or dropped), at most `bound`: what was queued then
+    /// reaches the daemon ahead of a request sent after this (a rename, #323).
+    pub fn wait_until_sent(&self, bound: Duration) {
+        let until = Instant::now() + bound;
+        let mut queue = lock(&self.shared.queue);
+        let target = queue.queued;
+        while queue.done < target && !queue.stopped {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            queue = match self.shared.changed.wait_timeout(queue, left) {
+                Ok((queue, _)) => queue,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
     }
 }
 
@@ -235,14 +264,20 @@ impl Shared {
             // Sent without the queue's lock: queueing never waits on the daemon
             let Err(err) = send(&notice) else {
                 stuck = StuckLog::default();
+                self.done_with_one();
                 continue;
             };
             // Best effort: dropped
             if !notice.never_dropped() {
+                self.done_with_one();
                 continue;
             }
-            let Notice::Closed { path, .. } = &notice else { continue };
+            let Notice::Closed { path, .. } = &notice else {
+                self.done_with_one();
+                continue;
+            };
             if !worth_retrying(&err) {
+                self.done_with_one();
                 let status = err.status.unwrap_or_default();
                 log!(
                     "protondrive-vfs: the daemon declined to hear that a write to {path:?} was refused ({status}: {}): \
@@ -275,7 +310,9 @@ impl Shared {
                 if queue.drain_until.is_none_or(|until| Instant::now() >= until) {
                     return None;
                 }
+                let before = queue.notices.len();
                 queue.notices.retain(Notice::never_dropped);
+                queue.done += (before - queue.notices.len()) as u64;
                 queue.best_effort = 0;
                 // Refused closes first: a working copy's close (#635) waiting on a stuck daemon mustn't use up the drain
                 let refused = queue.notices.iter().position(|n| matches!(n, Notice::Closed { refused: true, .. }));
@@ -292,6 +329,12 @@ impl Shared {
             }
             queue = self.changed.wait(queue).unwrap_or_else(|e| e.into_inner());
         }
+    }
+
+    /// A notice taken off the queue went out, or was dropped.
+    fn done_with_one(&self) {
+        lock(&self.queue).done += 1;
+        self.changed.notify_all();
     }
 
     /// A refused close, back at the head of the queue: what was queued behind it stays behind it.
@@ -692,6 +735,21 @@ mod tests {
         let started = Instant::now();
         drop(notices);
         assert!(started.elapsed() < Duration::from_secs(2), "gave up once the drain was over");
+    }
+
+    #[test]
+    fn waiting_until_sent_lets_what_was_queued_reach_the_daemon_first() {
+        // A refused close queued just before a rename reaches the daemon ahead of it (#323)
+        let (notices, sent, _) = failing_once(failed());
+        notices.send(refused_close("cut.bin"));
+        notices.wait_until_sent(Duration::from_secs(5));
+        assert_eq!(delivered(&sent), [refused_close("cut.bin")]);
+        // Bounded: a daemon that never takes it doesn't hold the rename up for ever
+        let notices = Notices::start_retrying_every(Duration::from_millis(10), |_| Err(failed()));
+        notices.send(refused_close("cut.bin"));
+        let started = Instant::now();
+        notices.wait_until_sent(Duration::from_millis(100));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

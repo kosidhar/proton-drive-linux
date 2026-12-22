@@ -21,7 +21,7 @@ use fuser::{
     ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
 
-use crate::daemon::{DaemonClient, DaemonError, Removal, Space};
+use crate::daemon::{DaemonClient, DaemonError, Removal, Space, NOTICE_TIMEOUT};
 use crate::events::{self, DriveEvent};
 use crate::inodes::{Inodes, ROOT_INO};
 use crate::listing::{self, Entry, Kind, VOLUME_INFO_CONTENT, VOLUME_INFO_NAME};
@@ -94,8 +94,7 @@ impl DriveFs {
             sessions: Mutex::new(HashMap::new()),
             writing_fhs: Mutex::new(HashSet::new()),
             notices,
-            renaming: Mutex::new(Vec::new()),
-            rename_ids: AtomicU64::new(0),
+            renaming: Mutex::new(Renames::default()),
             seen_dirs: Mutex::new(SeenDirs::default()),
             announced_gone: Mutex::new(HashMap::new()),
             announced_added: Mutex::new(HashMap::new()),
@@ -171,6 +170,16 @@ impl DriveFs {
         self.state.notices.clone()
     }
 
+    /// For main once the session ends: sends what renames still under way hold back (#323), before the notices finish.
+    pub fn held_releaser(&self) -> impl Fn() {
+        let state = Arc::downgrade(&self.state);
+        move || {
+            if let Some(state) = state.upgrade() {
+                state.release_all_held();
+            }
+        }
+    }
+
     /// Hands the drive the child that unlinks what the trash drops (see unlinker.rs). Before the session runs.
     pub fn use_unlinker(&self, unlinker: Unlinker) {
         self.state.unlinker_pid.store(unlinker.pid(), Ordering::SeqCst);
@@ -221,8 +230,7 @@ struct State {
     /// What the daemon is told of the sessions, sent on a thread of their own
     notices: Arc<Notices>,
     /// The renames through the drive the daemon is answering, each with the session notices it holds back (#323)
-    renaming: Mutex<Vec<RenameInFlight>>,
-    rename_ids: AtomicU64,
+    renaming: Mutex<Renames>,
     /// Recently opened folders and the entries last shown for them, to diff against external daemon changes (#408)
     seen_dirs: Mutex<SeenDirs>,
     /// Entry currently being announced as removed through the mount by the unlinker child (#408)
@@ -758,13 +766,38 @@ fn start_unlinker(state: Weak<State>, actions: Receiver<MountAction>) {
     });
 }
 
-/// A rename through the drive while the daemon answers it (#323): what it moves still has its old path in the inode
-/// table until then, so a session notice for anything at or under it waits, and goes out with the path the rename
-/// gives it, or the old one if it doesn't happen.
-struct RenameInFlight {
-    id: u64,
-    from: PathBuf,
-    held: Vec<Notice>,
+/// What the daemon is told of a write session (#64), before the path it is told by: that path is read when it goes
+/// out, which a rename under way delays (#323).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionNotice {
+    Writing { replacing: bool },
+    Closed { refused: bool, replaced: bool },
+}
+
+impl SessionNotice {
+    fn at(self, path: String) -> Notice {
+        match self {
+            SessionNotice::Writing { replacing } => Notice::Writing { path, replacing },
+            SessionNotice::Closed { refused, replaced } => Notice::Closed { path, refused, replaced },
+        }
+    }
+}
+
+/// The renames through the drive the daemon is answering, and the session notices waiting on them (#323). What a
+/// rename moves, and what it replaces, keeps its old path in the inode table until the daemon has answered: a notice
+/// for a file at or under either path waits, and so does every later one for that file, in order. Each goes out once
+/// no rename covers it, with the file's path read then, whatever the renames did; nothing for a file gone meanwhile.
+#[derive(Default)]
+struct Renames {
+    in_flight: Vec<(u64, PathBuf, PathBuf)>,
+    held: Vec<(u64, SessionNotice)>,
+    next_id: u64,
+}
+
+impl Renames {
+    fn covers(&self, rel: &Path) -> bool {
+        self.in_flight.iter().any(|(_, from, to)| rel.starts_with(from) || rel.starts_with(to))
+    }
 }
 
 /// A rename through the drive while the daemon answers it (#323): ended with where it put the item, or dropped if it
@@ -784,9 +817,11 @@ impl Drop for Renaming<'_> {
 }
 
 impl State {
-    fn start_rename(&self, from: &Path) -> Renaming<'_> {
-        let id = self.rename_ids.fetch_add(1, Ordering::Relaxed);
-        lock(&self.renaming).push(RenameInFlight { id, from: from.to_path_buf(), held: Vec::new() });
+    fn start_rename(&self, from: &Path, to: &Path) -> Renaming<'_> {
+        let mut renames = lock(&self.renaming);
+        let id = renames.next_id;
+        renames.next_id += 1;
+        renames.in_flight.push((id, from.to_path_buf(), to.to_path_buf()));
         Renaming { state: self, id, ended: false }
     }
 
@@ -795,39 +830,51 @@ impl State {
         self.finish_rename(renaming.id, moved);
     }
 
-    /// The inode table follows the rename and the notices it held go out, under its lock: a notice read after this
-    /// names the new path, and none goes out ahead of those held.
+    /// The inode table follows the rename, and the notices no rename covers any more go out, under the renames' lock:
+    /// none read after this goes out ahead of them.
     fn finish_rename(&self, id: u64, moved: Option<(&Path, &Path)>) {
-        let mut renaming = lock(&self.renaming);
+        let mut renames = lock(&self.renaming);
         if let Some((from, to)) = moved {
             self.moved(from, to);
         }
-        let Some(at) = renaming.iter().position(|r| r.id == id) else { return };
-        let ended = renaming.remove(at);
-        for mut notice in ended.held {
-            if let (Some((from, to)), Notice::Writing { path, .. } | Notice::Closed { path, .. }) = (moved, &mut notice) {
-                if let Ok(rest) = Path::new(path.as_str()).strip_prefix(from) {
-                    if let Some(moved_to) = to.join(rest).to_str() {
-                        *path = moved_to.trim_end_matches('/').to_string();
-                    }
-                }
+        renames.in_flight.retain(|(at, ..)| *at != id);
+        self.release_held(&mut renames, false);
+    }
+
+    /// The held notices that can go out now (all of them when `all`), in order, each with its file's path as it is.
+    fn release_held(&self, renames: &mut Renames, all: bool) {
+        let held = std::mem::take(&mut renames.held);
+        let mut waiting: HashSet<u64> = HashSet::new();
+        for (ino, notice) in held {
+            let rel = self.path_of(INodeNo(ino));
+            let covered = rel.as_deref().is_some_and(|rel| renames.covers(rel));
+            if !all && (covered || waiting.contains(&ino)) {
+                waiting.insert(ino);
+                renames.held.push((ino, notice));
+            } else if let Some(path) = rel.as_deref().and_then(Path::to_str) {
+                self.notices.send(notice.at(path.to_string()));
             }
-            self.notices.send(notice);
         }
     }
 
-    /// Sends a session notice for the file numbered `ino`, made with its path, or holds it while a rename of it or of
-    /// a folder it is in is under way (#323). Called under the sessions' lock, so the daemon hears of a session's
+    /// The drive ended: what renames still under way hold goes out now, with the paths as they are (#323).
+    pub(crate) fn release_all_held(&self) {
+        let mut renames = lock(&self.renaming);
+        self.release_held(&mut renames, true);
+    }
+
+    /// Sends a session notice for the file numbered `ino`, with its path, or holds it while a rename covers it, or an
+    /// earlier one for the file is held (#323). Called under the sessions' lock, so the daemon hears of a session's
     /// start and end in the order they happened. Nothing goes out for a file deleted or replaced through the drive (no
     /// path), nor one whose path isn't UTF-8 (the daemon can't sync it).
-    fn session_notice(&self, ino: u64, make: impl FnOnce(String) -> Notice) {
-        let mut renaming = lock(&self.renaming);
-        let Some(rel) = self.path_of(INodeNo(ino)) else { return };
-        let Some(path) = rel.to_str().map(String::from) else { return };
-        let notice = make(path);
-        match renaming.iter_mut().find(|r| rel.starts_with(&r.from)) {
-            Some(r) => r.held.push(notice),
-            None => self.notices.send(notice),
+    fn session_notice(&self, ino: u64, notice: SessionNotice) {
+        let mut renames = lock(&self.renaming);
+        let rel = self.path_of(INodeNo(ino));
+        let covered = rel.as_deref().is_some_and(|rel| renames.covers(rel));
+        if covered || renames.held.iter().any(|(held, _)| *held == ino) {
+            renames.held.push((ino, notice));
+        } else if let Some(path) = rel.as_deref().and_then(Path::to_str) {
+            self.notices.send(notice.at(path.to_string()));
         }
     }
 
@@ -893,7 +940,7 @@ impl State {
         session.replacing |= replacing;
         if news {
             let replacing = session.replacing;
-            self.session_notice(ino, |path| Notice::Writing { path, replacing });
+            self.session_notice(ino, SessionNotice::Writing { replacing });
         }
     }
 
@@ -902,7 +949,7 @@ impl State {
         let mut sessions = lock(&self.sessions);
         let Some(session) = sessions.get_mut(&ino).filter(|session| !session.replacing) else { return };
         session.replacing = true;
-        self.session_notice(ino, |path| Notice::Writing { path, replacing: true });
+        self.session_notice(ino, SessionNotice::Writing { replacing: true });
     }
 
     /// A write or growth to the file numbered `ino` was refused for room: a session writing to it may leave it cut
@@ -936,7 +983,7 @@ impl State {
             return;
         }
         let Some(ended) = sessions.remove(&ino) else { return };
-        self.session_notice(ino, |path| Notice::Closed { path, refused: ended.refused, replaced: ended.replacing });
+        self.session_notice(ino, SessionNotice::Closed { refused: ended.refused, replaced: ended.replacing });
     }
 
     /// Tells the daemon again of each file being replaced (see DriveFs::start_keepalive).
@@ -949,7 +996,7 @@ impl State {
             // session's close (a guard in an `if`'s condition would be let go before its body)
             let sessions = lock(&self.sessions);
             if sessions.get(&ino).is_some_and(|session| session.replacing) {
-                self.session_notice(ino, |path| Notice::Writing { path, replacing: true });
+                self.session_notice(ino, SessionNotice::Writing { replacing: true });
             }
         }
     }
@@ -1794,8 +1841,10 @@ impl State {
         no_replace: bool,
         tid: u32,
     ) -> Result<(), Errno> {
-        // A close meanwhile names where the rename puts the file (#323); an early return here ends it as not done
-        let renaming = self.start_rename(from);
+        // A close meanwhile names where the rename puts the file (#323); an early return here ends it as not done. What
+        // was queued before reaches the daemon ahead of the rename, so it is told by the path the rename takes from it
+        let renaming = self.start_rename(from, to);
+        self.notices.wait_until_sent(NOTICE_TIMEOUT);
         let mut renamed = self.daemon.rename(from_str, to_str, no_replace);
         // An online-only file can't take another's place without its content here, and mv would answer EXDEV by
         // deleting the target before copying, which loses it if the copy then fails: downloaded first, the rename
@@ -4266,7 +4315,7 @@ mod tests {
         let g = writable("session-renaming", 100 * GB);
         let s = &g.drive.state;
         let (_, fh, _) = open_as(&g, "a.txt", &read_write(), Some(false));
-        let renaming = s.start_rename(Path::new("a.txt"));
+        let renaming = s.start_rename(Path::new("a.txt"), Path::new("Docs/b.txt"));
         s.mark_refused(s.ino_of(Path::new("a.txt")));
         release(s, fh);
         assert_eq!(g.sent(), [writing("a.txt", false)], "held while the daemon answers");
@@ -4281,8 +4330,8 @@ mod tests {
         let s = &g.drive.state;
         std::fs::create_dir(g.root.join("backing").join("Docs")).unwrap();
         let (_, fh, _) = open_as(&g, "Docs/x.txt", &created(), Some(false));
-        let renaming = s.start_rename(Path::new("Docs"));
-        let other = s.start_rename(Path::new("Elsewhere"));
+        let renaming = s.start_rename(Path::new("Docs"), Path::new("Papers"));
+        let other = s.start_rename(Path::new("Elsewhere"), Path::new("Other"));
         release(s, fh);
         s.end_rename(other, None);
         assert_eq!(g.sent(), [writing("Docs/x.txt", false)]);
@@ -4295,10 +4344,84 @@ mod tests {
         let g = writable("session-rename-failed", 100 * GB);
         let s = &g.drive.state;
         let (_, fh, _) = open_as(&g, "a.txt", &read_write(), Some(false));
-        let renaming = s.start_rename(Path::new("a.txt"));
+        let renaming = s.start_rename(Path::new("a.txt"), Path::new("b.txt"));
         release(s, fh);
         drop(renaming); // refused, or given up on
         assert_eq!(g.sent(), [writing("a.txt", false), closed("a.txt", false, false)]);
+    }
+
+    #[test]
+    fn renames_under_way_at_once_give_the_close_the_path_they_leave_it_at() {
+        let g = writable("session-renames-overlap", 100 * GB);
+        let s = &g.drive.state;
+        std::fs::create_dir(g.root.join("backing").join("Docs")).unwrap();
+        let (_, fh, _) = open_as(&g, "Docs/a.txt", &created(), Some(false));
+        let file = s.start_rename(Path::new("Docs/a.txt"), Path::new("Docs/b.txt"));
+        let folder = s.start_rename(Path::new("Docs"), Path::new("Papers"));
+        release(s, fh);
+        s.end_rename(file, Some((Path::new("Docs/a.txt"), Path::new("Docs/b.txt"))));
+        assert_eq!(g.sent(), [writing("Docs/a.txt", false)], "the folder's rename still covers it");
+        s.end_rename(folder, Some((Path::new("Docs"), Path::new("Papers"))));
+        assert_eq!(g.sent(), [closed("Papers/b.txt", false, false)]);
+    }
+
+    #[test]
+    fn a_file_s_notices_keep_their_order_while_one_is_held() {
+        let g = writable("session-renames-order", 100 * GB);
+        let s = &g.drive.state;
+        std::fs::create_dir(g.root.join("backing").join("Docs")).unwrap();
+        let folder = s.start_rename(Path::new("Docs"), Path::new("Papers"));
+        let (_, fh, _) = open_as(&g, "Docs/a.txt", &created(), Some(false)); // its start held
+        // Moved out from under the rename's paths by something other than a rename ending (which sends what it
+        // releases): the close isn't covered, but its start is still held
+        lock(&s.inodes).rename(Path::new("Docs/a.txt"), Path::new("Other/b.txt"));
+        release(s, fh);
+        assert_eq!(g.sent(), []);
+        drop(folder);
+        assert_eq!(g.sent(), [writing("Other/b.txt", false), closed("Other/b.txt", false, false)]);
+    }
+
+    #[test]
+    fn a_rename_ending_sends_what_it_held_before_anything_after() {
+        let g = writable("session-renames-release", 100 * GB);
+        let s = &g.drive.state;
+        std::fs::create_dir(g.root.join("backing").join("Docs")).unwrap();
+        let folder = s.start_rename(Path::new("Docs"), Path::new("Papers"));
+        let (_, fh, _) = open_as(&g, "Docs/a.txt", &created(), Some(false));
+        let file = s.start_rename(Path::new("Docs/a.txt"), Path::new("Other/b.txt"));
+        s.end_rename(file, Some((Path::new("Docs/a.txt"), Path::new("Other/b.txt"))));
+        release(s, fh);
+        drop(folder);
+        assert_eq!(g.sent(), [writing("Other/b.txt", false), closed("Other/b.txt", false, false)]);
+    }
+
+    #[test]
+    fn a_close_of_what_a_rename_replaces_waits_and_then_says_nothing() {
+        let g = writable("session-rename-over", 100 * GB);
+        let s = &g.drive.state;
+        std::fs::write(g.root.join("backing/b.txt"), b"new").unwrap();
+        let (_, fh, _) = open_as(&g, "a.txt", &read_write(), Some(false));
+        let ino = s.ino_of(Path::new("a.txt"));
+        let _ = s.ino_of(Path::new("b.txt"));
+        let renaming = s.start_rename(Path::new("b.txt"), Path::new("a.txt"));
+        s.mark_refused(ino);
+        release(s, fh);
+        s.end_rename(renaming, Some((Path::new("b.txt"), Path::new("a.txt"))));
+        assert_eq!(g.sent(), [writing("a.txt", false)], "no close for the file it replaced, on the one that replaced it");
+    }
+
+    #[test]
+    fn what_a_rename_still_under_way_holds_goes_out_when_the_drive_ends() {
+        let g = writable("session-rename-at-end", 100 * GB);
+        let s = &g.drive.state;
+        let (_, fh, _) = open_as(&g, "a.txt", &read_write(), Some(false));
+        let renaming = s.start_rename(Path::new("a.txt"), Path::new("b.txt"));
+        s.mark_refused(s.ino_of(Path::new("a.txt")));
+        release(s, fh);
+        (g.drive.held_releaser())();
+        assert_eq!(g.sent(), [writing("a.txt", false), closed("a.txt", true, false)]);
+        drop(renaming);
+        assert_eq!(g.sent(), [], "sent once");
     }
 
     #[test]
