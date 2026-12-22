@@ -6602,6 +6602,9 @@ export class ProtonDriveSyncEngine {
 
     private async replayPending(): Promise<void> {
         this.recoverLocalMove();
+        if (this.stateDb.getMeta(LOCAL_MOVE_IN_PROGRESS) !== null) {
+            return; // Kept while the files are missing: what the move journalled waits until it is settled (#334)
+        }
         let previousId = -1;
         let runsLeft = 0;
         for (;;) {
@@ -8089,6 +8092,11 @@ export class ProtonDriveSyncEngine {
         if (raw === null) {
             return;
         }
+        if (this.filesHold !== null) {
+            // The files are missing (a disk not mounted, say): neither the move nor where its item is can be told, so
+            // the marker stays, for when they are back (#334)
+            return;
+        }
         let intent: {
             from?: unknown;
             to?: unknown;
@@ -8151,7 +8159,15 @@ export class ProtonDriveSyncEngine {
             } catch (error: unknown) {
                 this.logger.warn(`Could not finish moving ${intent.from} to ${intent.to}: ${error}`);
             }
-            const undo = intent.replace === true && exists(from) && !movedAlready() ? this.undoOfMove(intent) : null;
+            // The item the move was about is still at its source, by the same firm sign (#153)
+            const stillAtSource = () => {
+                if (typeof intent.ino !== 'string' || typeof intent.born !== 'string') {
+                    return false;
+                }
+                const st = lstatSync(from, { throwIfNoEntry: false, bigint: true });
+                return st !== undefined && st.ino.toString() === intent.ino && st.birthtimeNs.toString() === intent.born;
+            };
+            const undo = intent.replace === true && stillAtSource() && !movedAlready() ? this.undoOfMove(intent) : null;
             if (undo !== null) {
                 // Still at its source: the records, holds, journal and index go back to how they were before the move,
                 // so the source is neither trashed in Proton Drive nor uploaded as new, and the target keeps its own

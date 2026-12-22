@@ -17813,6 +17813,63 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
             expect(d.nodes.get(d.uid('Docs/a.txt'))!.content).toBe('old');
         });
 
+        // A crash after the records went in, before the file moved (#334)
+        const crashedReplacing = async () => {
+            const d = makeMockDrive();
+            const engine = new ProtonDriveSyncEngine(d.sdk, d.eventsManager, { isLoggedIn: () => true }, stateDb, d.logger, {
+                moveToDesktopTrash: async () => false,
+                settle: { quietMs: 0 },
+            });
+            d.add('Docs/a.txt', 'old');
+            d.add('Docs/x.txt', 'good');
+            engine.availability.setPin(d.root.uid, 'pinned', false);
+            await engine.reconcileNow();
+            (engine as any).moveLocalOrUndo = () => {
+                throw new Error('crashed');
+            };
+            await expect(engine.renameItem('Docs/x.txt', 'Docs/a.txt')).rejects.toThrow('crashed');
+            delete (engine as any).moveLocalOrUndo;
+            return { d, engine, local: (rel: string) => path.join(engine.localRoot(), rel) };
+        };
+
+        test('only for the item itself: another put at its source since is never given its record', async () => {
+            const { engine, local } = await crashedReplacing();
+            await writeFile(local('Docs/new.txt'), 'something else');
+            await rename(local('Docs/new.txt'), local('Docs/x.txt'));
+            await chmod(local('Docs'), 0o555);
+            try {
+                engine.recoverLocalMove();
+            } finally {
+                await chmod(local('Docs'), 0o755);
+            }
+            expect(stateDb.getMeta(LOCAL_MOVE_IN_PROGRESS)).toBeNull();
+            expect(stateDb.getItemByPath('Docs/x.txt')).toBeNull();
+        });
+
+        test('nor while the files are missing: the marker, and what the move journalled, wait for them', async () => {
+            const { d, engine } = await crashedReplacing();
+            const root = engine.localRoot();
+            await rename(root, `${root}.away`); // a disk not mounted, say
+            try {
+                expect((engine as any).filesGone(true)).toBe(true);
+                engine.recoverLocalMove();
+                expect(stateDb.getMeta(LOCAL_MOVE_IN_PROGRESS)).not.toBeNull();
+                await engine.replayRemoteOps();
+                expect(d.nodes.get(d.uid('Docs/x.txt'))!.trashTime ?? null).toBeNull();
+            } finally {
+                await rename(`${root}.away`, root);
+            }
+            expect((engine as any).filesGone(true)).toBe(false);
+            await chmod(path.join(root, 'Docs'), 0o555);
+            try {
+                engine.recoverLocalMove();
+            } finally {
+                await chmod(path.join(root, 'Docs'), 0o755);
+            }
+            expect(stateDb.getMeta(LOCAL_MOVE_IN_PROGRESS)).toBeNull();
+            expect(stateDb.getItemByPath('Docs/x.txt')?.nodeUid).toBe(d.uid('Docs/x.txt'));
+        });
+
         test('but never over what changed since: a later change to Proton Drive stays queued', async () => {
             const d = makeMockDrive();
             const engine = new ProtonDriveSyncEngine(d.sdk, d.eventsManager, { isLoggedIn: () => true }, stateDb, d.logger, {
