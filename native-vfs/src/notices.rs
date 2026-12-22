@@ -84,7 +84,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 struct Queue {
-    notices: VecDeque<Notice>,
+    /// Each with its number, in the order queued (see wait_until_sent)
+    notices: VecDeque<(u64, Notice)>,
     /// How many of them are best effort
     best_effort: usize,
     /// The drive ended (finish, or the last Notices gone): the sender sends only refused closes still queued, until
@@ -93,9 +94,9 @@ struct Queue {
     drain_until: Option<Instant>,
     /// The sender has stopped (or never started): nothing queued would go out
     stopped: bool,
-    /// How many notices were queued, and how many of them are done with (sent, or dropped): see wait_until_sent
-    queued: u64,
-    done: u64,
+    /// The number the next notice queued gets, and the one the sender has in hand, if any
+    next_seq: u64,
+    in_flight: Option<u64>,
 }
 
 /// When the sender logs a refused close the daemon can't take yet: at its first failed try, then at most every
@@ -161,7 +162,7 @@ impl Notices {
         send: impl Fn(&Notice) -> Result<(), DaemonError> + Send + 'static,
     ) -> Arc<Notices> {
         let queue =
-            Queue { notices: VecDeque::new(), best_effort: 0, ended: false, drain_until: None, stopped: false, queued: 0, done: 0 };
+            Queue { notices: VecDeque::new(), best_effort: 0, ended: false, drain_until: None, stopped: false, next_seq: 0, in_flight: None };
         let shared = Arc::new(Shared { queue: Mutex::new(queue), changed: Condvar::new() });
         let sending = shared.clone();
         let started = std::thread::Builder::new().name("notices".into()).spawn(move || {
@@ -170,7 +171,7 @@ impl Notices {
             queue.stopped = true;
             queue.notices.clear();
             queue.best_effort = 0;
-            queue.done = queue.queued;
+            queue.in_flight = None;
             drop(queue);
             sending.changed.notify_all();
         });
@@ -213,16 +214,16 @@ impl Notices {
         }
         if !notice.never_dropped() {
             if queue.best_effort >= NOTICE_QUEUE_MAX {
-                if let Some(oldest) = queue.notices.iter().position(|n| !n.never_dropped()) {
+                if let Some(oldest) = queue.notices.iter().position(|(_, n)| !n.never_dropped()) {
                     queue.notices.remove(oldest);
                     queue.best_effort -= 1;
-                    queue.done += 1;
                 }
             }
             queue.best_effort += 1;
         }
-        queue.notices.push_back(notice);
-        queue.queued += 1;
+        let seq = queue.next_seq;
+        queue.next_seq += 1;
+        queue.notices.push_back((seq, notice));
         drop(queue);
         self.shared.changed.notify_all();
     }
@@ -230,12 +231,16 @@ impl Notices {
 
 impl Notices {
     /// Waits until every notice queued so far is done with (sent, or dropped), at most `bound`: what was queued then
-    /// reaches the daemon ahead of a request sent after this (a rename, #323).
+    /// reaches the daemon ahead of a request sent after this (a rename, #323). By their numbers: notices aren't always
+    /// done with in the order queued.
     pub fn wait_until_sent(&self, bound: Duration) {
         let until = Instant::now() + bound;
         let mut queue = lock(&self.shared.queue);
-        let target = queue.queued;
-        while queue.done < target && !queue.stopped {
+        let target = queue.next_seq;
+        let pending = |queue: &Queue| {
+            queue.in_flight.is_some_and(|seq| seq < target) || queue.notices.iter().any(|(seq, _)| *seq < target)
+        };
+        while pending(&queue) && !queue.stopped {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return;
@@ -260,7 +265,7 @@ impl Shared {
     fn run(&self, retry: Duration, send: impl Fn(&Notice) -> Result<(), DaemonError>) {
         // How the refused close at the head keeps failing, for the log
         let mut stuck = StuckLog::default();
-        while let Some(notice) = self.next() {
+        while let Some((seq, notice)) = self.next() {
             // Sent without the queue's lock: queueing never waits on the daemon
             let Err(err) = send(&notice) else {
                 stuck = StuckLog::default();
@@ -294,7 +299,7 @@ impl Shared {
                     err.message
                 );
             }
-            self.put_back(notice);
+            self.put_back(seq, notice);
             if !self.wait(retry) {
                 return;
             }
@@ -303,7 +308,7 @@ impl Shared {
 
     /// The notice at the head of the queue, taken off it, once there is one; once the drive ended, only a refused
     /// close, and None once there is none left or the drain is over.
-    fn next(&self) -> Option<Notice> {
+    fn next(&self) -> Option<(u64, Notice)> {
         let mut queue = lock(&self.queue);
         loop {
             if queue.ended {
@@ -311,35 +316,42 @@ impl Shared {
                     return None;
                 }
                 let before = queue.notices.len();
-                queue.notices.retain(Notice::never_dropped);
-                queue.done += (before - queue.notices.len()) as u64;
+                queue.notices.retain(|(_, n)| n.never_dropped());
                 queue.best_effort = 0;
+                if queue.notices.len() < before {
+                    self.changed.notify_all(); // a wait_until_sent may be over
+                }
                 // Refused closes first: a working copy's close (#635) waiting on a stuck daemon mustn't use up the drain
-                let refused = queue.notices.iter().position(|n| matches!(n, Notice::Closed { refused: true, .. }));
-                return match refused {
+                let refused = queue.notices.iter().position(|(_, n)| matches!(n, Notice::Closed { refused: true, .. }));
+                let taken = match refused {
                     Some(at) => queue.notices.remove(at),
                     None => queue.notices.pop_front(),
                 };
+                queue.in_flight = taken.as_ref().map(|(seq, _)| *seq);
+                return taken;
             }
-            if let Some(notice) = queue.notices.pop_front() {
+            if let Some((seq, notice)) = queue.notices.pop_front() {
                 if !notice.never_dropped() {
                     queue.best_effort -= 1;
                 }
-                return Some(notice);
+                queue.in_flight = Some(seq);
+                return Some((seq, notice));
             }
             queue = self.changed.wait(queue).unwrap_or_else(|e| e.into_inner());
         }
     }
 
-    /// A notice taken off the queue went out, or was dropped.
+    /// The notice in hand went out, or was dropped.
     fn done_with_one(&self) {
-        lock(&self.queue).done += 1;
+        lock(&self.queue).in_flight = None;
         self.changed.notify_all();
     }
 
     /// A refused close, back at the head of the queue: what was queued behind it stays behind it.
-    fn put_back(&self, notice: Notice) {
-        lock(&self.queue).notices.push_front(notice);
+    fn put_back(&self, seq: u64, notice: Notice) {
+        let mut queue = lock(&self.queue);
+        queue.in_flight = None;
+        queue.notices.push_front((seq, notice));
     }
 
     /// Waits `retry`, whatever is queued meanwhile; false if the drive ends and its drain is over first.
@@ -750,6 +762,28 @@ mod tests {
         let started = Instant::now();
         notices.wait_until_sent(Duration::from_millis(100));
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn waiting_until_sent_isnt_ended_by_later_notices_dropped_first() {
+        let (gate, sent) = (Gate::new(), Delivered::default());
+        let notices = Notices::start(gate.send(sent.clone()));
+        notices.send(refused_close("cut.bin"));
+        gate.until_held(); // in hand, the daemon slow to take it
+        let (done, waited) = mpsc::channel();
+        let waiting = notices.clone();
+        let waiter = std::thread::spawn(move || {
+            waiting.wait_until_sent(Duration::from_secs(10));
+            let _ = done.send(());
+        });
+        for i in 0..=NOTICE_QUEUE_MAX {
+            notices.send(writing(&format!("f{i}"))); // the last one drops the oldest of these
+        }
+        assert_eq!(waited.recv_timeout(Duration::from_millis(200)), Err(mpsc::RecvTimeoutError::Timeout));
+        gate.open();
+        waited.recv_timeout(Duration::from_secs(5)).expect("over once the refused close is out");
+        waiter.join().unwrap();
+        assert_eq!(delivered(&sent)[0], refused_close("cut.bin"));
     }
 
     #[test]
