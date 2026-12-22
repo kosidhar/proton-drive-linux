@@ -166,6 +166,7 @@ fn run() -> i32 {
     }
     drive.start_events();
     let (notifier, mount, notices) = (drive.notifier_slot(), drive.mount_slot(), drive.notices());
+    let release_held = drive.held_releaser();
     let session = match Session::new(drive, &mountpoint, &config) {
         Ok(session) => session,
         Err(err) => {
@@ -190,6 +191,7 @@ fn run() -> i32 {
     // ending would stop its sender, whichever thread lets the drive go last. The daemon's SIGTERM after an unmount is
     // for a session that lingers; this one ended, so it is let finish (the daemon's SIGKILL still bounds it)
     unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
+    release_held(); // a rename still under way mustn't keep a refused close from it (#323)
     notices.finish();
     match ran {
         Ok(()) => 0,
