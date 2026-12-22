@@ -5773,6 +5773,27 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
                 expect(d.nodes.get(d.uid('a.txt'))?.content).toBe('the version from before');
             });
 
+            // #331: an upload already reading the file as its session is closed as cut short isn't committed
+            test('an upload under way as the file is cut short is never committed (#331)', async () => {
+                const d = await started();
+                await d.files.writeLocal('a.txt', 'a whole new version, longer than before');
+                await d.changed('a.txt');
+                let cut = false;
+                d.duringUploadRead(async () => {
+                    // Its writes done before the upload read it, its close comes back refused as it uploads
+                    cut = true;
+                    d.engine.driveWriting('a.txt', true);
+                    await d.engine.driveClosed('a.txt', refused);
+                });
+                await d.advance(2000);
+                await d.engine.waitForRunningLooks();
+                expect(cut).toBe(true);
+                expect(stateDb.getCutShort('a.txt')).not.toBeNull();
+                expect(d.nodes.get(d.uid('a.txt'))?.content).toBe('the version from before');
+                await everythingRuns(d, 'a.txt');
+                expect(d.nodes.get(d.uid('a.txt'))?.content).toBe('the version from before');
+            });
+
             test('Keep Local on a file still being written is refused, and uploads nothing', async () => {
                 const d = await inConflict();
                 d.engine.driveWriting('Docs/b.txt', true);

@@ -3073,9 +3073,12 @@ export class ProtonDriveSyncEngine {
     ): Promise<UploadResult> {
         // Every look that would upload a file leaves one held as cut short alone (#300); this is for one held while that
         // look waited on Proton Drive, after it checked
-        if (this.stateDb.getCutShort(relPath)) {
-            throw new Error(`Not uploading ${relPath}: it wasn't fully written, and waits for you to choose what to do with it`);
-        }
+        const notIfCutShort = () => {
+            if (this.stateDb.getCutShort(relPath)) {
+                throw new Error(`Not uploading ${relPath}: it wasn't fully written, and waits for you to choose what to do with it`);
+            }
+        };
+        notIfCutShort();
         const symlinkRel = this.symlinkIn(relPath);
         if (symlinkRel !== null) {
             this.noteSkippedSymlink(symlinkRel);
@@ -3109,6 +3112,8 @@ export class ProtonDriveSyncEngine {
                 remoteName: path.basename(relPath),
                 existingNodeUid,
                 collisionMode,
+                // Again once read, just before Proton Drive gets it: a session of it closed as cut short as it uploaded (#331)
+                beforeCommit: notIfCutShort,
                 onProgress: (uploadedBytes, totalBytes) => {
                     const current = this.activeTransfers.get(transferId);
                     if (current) {

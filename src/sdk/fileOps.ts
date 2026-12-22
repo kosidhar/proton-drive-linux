@@ -149,7 +149,13 @@ async function sha1Of(file: OpenFile, size: number): Promise<string> {
 // The file's bytes for the SDK, ending in an error rather than their end if the file changed since `before`: the SDK
 // reads to the end before it commits, so nothing read then is committed (#325). The SDK's own check that what it read
 // is what was hashed misses a write both reads saw alike, as one an app stopped halfway through.
-function readUnchanged(file: OpenFile, before: BigIntStats, onChanged: () => void): ReadableStream<Uint8Array> {
+function readUnchanged(
+    file: OpenFile,
+    before: BigIntStats,
+    onChanged: () => void,
+    beforeCommit: () => void,
+    onRefused: (error: unknown) => void,
+): ReadableStream<Uint8Array> {
     const chunks = chunksOf(file, Number(before.size));
     return new ReadableStream<Uint8Array>({
         async pull(controller) {
@@ -161,6 +167,13 @@ function readUnchanged(file: OpenFile, before: BigIntStats, onChanged: () => voi
             if (await changedSince(file, before)) {
                 onChanged();
                 controller.error(new FileChangedWhileUploadingError());
+                return;
+            }
+            try {
+                beforeCommit();
+            } catch (error: unknown) {
+                onRefused(error);
+                controller.error(error);
                 return;
             }
             controller.close();
@@ -193,6 +206,9 @@ type UploadOptions = {
     existingNodeUid?: string;
     collisionMode?: UploadCollisionMode;
     onProgress?: (uploadedBytes: number, totalBytes: number) => void;
+    // Asked once the file is read to its end, before the SDK can commit it: throws to have nothing committed, the upload
+    // failing with what it threw (#331)
+    beforeCommit?: () => void;
 };
 
 export async function uploadLocalFileToDrive(options: UploadOptions): Promise<UploadResult> {
@@ -219,7 +235,7 @@ export async function uploadLocalFileToDrive(options: UploadOptions): Promise<Up
 }
 
 async function uploadOpenFile(file: OpenFile, options: UploadOptions): Promise<UploadResult> {
-    const { sdk, logger, parentNode, localPath, collisionMode = 'new-revision', onProgress } = options;
+    const { sdk, logger, parentNode, localPath, collisionMode = 'new-revision', onProgress, beforeCommit = () => {} } = options;
     // As it is before anything reads it (#325)
     const before = await file.handle.stat({ bigint: true });
     const st = await file.handle.stat();
@@ -267,13 +283,20 @@ async function uploadOpenFile(file: OpenFile, options: UploadOptions): Promise<U
 
     while (true) {
         let changed = false;
+        let refused: { error: unknown } | null = null;
         try {
             const uploader = revisionTargetNodeUid
                 ? await sdk.getFileRevisionUploader(revisionTargetNodeUid, metadata)
                 : await sdk.getFileUploader(parentNode, targetName, metadata);
 
             const controller = await uploader.uploadFromStream(
-                readUnchanged(file, before, () => (changed = true)),
+                readUnchanged(
+                    file,
+                    before,
+                    () => (changed = true),
+                    beforeCommit,
+                    (error) => (refused = { error }),
+                ),
                 [],
                 onProgress
                     ? (uploadedBytes: number) => {
@@ -298,6 +321,10 @@ async function uploadOpenFile(file: OpenFile, options: UploadOptions): Promise<U
                 ...(revisionTargetNodeUid && replaced ? { replaced } : {}),
             };
         } catch (error: unknown) {
+            // Refused before the commit by beforeCommit, as it threw, whatever the SDK made of it (#331)
+            if (refused !== null) {
+                throw (refused as { error: unknown }).error;
+            }
             // Refused by the SDK as not what was hashed (#325): written to meanwhile, if the file says so
             if (changed || (error instanceof IntegrityError && (await changedSince(file, before)))) {
                 // Gone from its path meanwhile, deleted or moved: said so, as a file gone before it was read is, for the
