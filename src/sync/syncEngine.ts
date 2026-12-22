@@ -40,6 +40,7 @@ import { StateEvents } from './stateEvents';
 import { PIN_ROOT_ON_FIRST_SYNC } from './availabilityMigration';
 import { createLocalConflictCopy, formatConflictFileName, formatNotFullyWrittenName } from './conflictResolver';
 import { isTransient, permanentRefusal, unmappedApiCode } from './remoteErrors';
+import { type CloudVersion, cloudChangedSince, RecentOwnChanges } from './ownChanges';
 import { homeTrash, type MoveToDesktopTrash } from './desktopTrash';
 import { readDriveLayout } from './driveMode';
 import { LAYOUT_MOVING, type MoveSeams, relocateFiles, SYNC_DIR_MOVING } from './layoutMigration';
@@ -576,6 +577,9 @@ export class ProtonDriveSyncEngine {
     // Items that keep failing in sync passes (#18), by path: the error last logged for each (logged once until it
     // changes), and how many times in a row each failed and when a pass tries it again (backoff). Both go when the item
     // syncs, or changes here.
+    // What this computer changed in Proton Drive in the last few minutes, so that an answer from before it isn't taken
+    // for a change made elsewhere (#567)
+    private readonly recentOwnChanges = new RecentOwnChanges();
     private readonly loggedFailures = new Map<string, string>();
     private readonly failingItems = new Map<string, { message: string; failures: number; retryAt: number }>();
     // Local files waiting to stay as they are before they upload (see stillBeingWritten): what they were at the last look
@@ -2142,6 +2146,11 @@ export class ProtonDriveSyncEngine {
             if (hiding) {
                 return;
             }
+            // One this computer put in the Proton Drive trash minutes ago, still listed: a late answer, never brought back
+            // (#567)
+            if (this.recentOwnChanges.trashedRecently(remoteNode.uid)) {
+                return;
+            }
             // New remote item: it comes to this computer only when pinned, and a folder also to hold something pinned
             // further down (it stays online-only itself). Hidden items never get here (checked above, as isPinned can
             // be true below a hidden folder).
@@ -2379,6 +2388,13 @@ export class ProtonDriveSyncEngine {
                     ? cloudChangedSince(remoteAtSync, remoteNow)
                     : !editOfThis || cloudChangedSince(editOfThis, remoteNow);
 
+                // Proton Drive answering with a version this computer replaced minutes ago is a late answer, not a change
+                // made elsewhere (#567): nothing is downloaded over the newer one, uploaded or made a conflict of; a later
+                // look decides
+                if (remoteChangedSinceSync && this.recentOwnChanges.isLateVersion(remoteNode.uid, remoteNow)) {
+                    this.logger.info(`Proton Drive still answers with an earlier version of ${relPath}; looking again next sync`);
+                    return;
+                }
                 if (localChangedSinceSync && !remoteChangedSinceSync) {
                     const parentNode = await this.ensureParentFolderNode(relPath, remoteMap, since);
                     await this.uploadLocalToRemote(relPath, localFullPath, parentNode, since, remoteNode.uid);
@@ -3285,6 +3301,7 @@ export class ProtonDriveSyncEngine {
                     throw res.error;
                 }
             }
+            this.recentOwnChanges.noteTrashed(remoteNode.uid);
             this.stateDb.removeItemByPath(relPath);
             this.stateDb.logActivity({
                 action: 'trash-remote',
@@ -3504,6 +3521,7 @@ export class ProtonDriveSyncEngine {
                     this.logger.warn(`Failed to trash remote node for ${item.relPath}: ${res.error}`);
                     continue;
                 }
+                this.recentOwnChanges.noteTrashed(res.uid);
                 this.stateDb.removeItemByPath(item.relPath);
                 this.stateDb.logActivity({
                     action: 'trash-remote',
@@ -3539,6 +3557,15 @@ export class ProtonDriveSyncEngine {
             !this.localItemExists(relPath)
         ) {
             return false;
+        }
+        const before = item.type === 'file' ? this.stateDb.getItemByNodeUid(item.nodeUid) : null;
+        if (before?.type === 'file') {
+            // The version its record held is replaced: Proton Drive answering with it for a while is a late answer (#567)
+            this.recentOwnChanges.noteRecorded(
+                item.nodeUid,
+                { sha1: before.remoteSha1, mtimeMs: before.remoteMtimeMs, size: before.size },
+                { sha1: item.remoteSha1, mtimeMs: item.remoteMtimeMs, size: item.size },
+            );
         }
         this.stateDb.upsertItem(item);
         if (item.type === 'folder' && !isProvisional(item.nodeUid)) {
@@ -8159,6 +8186,7 @@ export class ProtonDriveSyncEngine {
             }
             return this.replayFailed(op, op.path, error);
         }
+        this.recentOwnChanges.noteTrashed(op.nodeUid);
         this.journal.complete(op.id);
         this.givenUpMoves.delete(op.nodeUid);
         this.indexWrite(() => this.index.removeSubtree(op.nodeUid));
@@ -10001,24 +10029,6 @@ function isWithin(relPath: string, dir: string): boolean {
 
 function messageOf(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
-}
-
-// A version of a cloud file, as its active revision claims it: its SHA1 (null when the uploader gave none), modified
-// time and size
-interface CloudVersion {
-    sha1: string | null;
-    mtimeMs: number;
-    size: number;
-}
-
-// Whether the cloud's file has changed since a version of it seen before: what the drive showed (an edit baseline), or
-// what a record says it held. Two checksums decide it alone. A missing checksum never makes it the same (#24): then the
-// checksums, the time and the size must all match.
-function cloudChangedSince(seen: CloudVersion, now: CloudVersion): boolean {
-    if (seen.sha1 !== null && now.sha1 !== null) {
-        return now.sha1 !== seen.sha1;
-    }
-    return now.sha1 !== seen.sha1 || now.mtimeMs !== seen.mtimeMs || now.size !== seen.size;
 }
 
 // Whether a local file holds what Proton Drive has of it, as far as can be told without reading it (#300): 'same',

@@ -8,6 +8,7 @@ pre-release.
 
 ### Fixed
 
+- Right after this computer changes something in Proton Drive, Proton's servers can still answer for a few seconds with the state from before. A newer edit here is no longer overwritten by the version it replaced, and a file deleted here no longer comes back, when a sync meets such an answer (#567).
 - Settings' **About & help** card no longer flashes an older-service warning before the first status arrives; a disabled **Open logs folder** button explains why on hover; the sidebar version is now a link with an **About & help** tooltip and a larger click target; `--tab about` opens Settings at the card; and checking the drive helper's version no longer holds up daemon startup (#625).
 - **Copy Link**'s refusal for an older link now points to **Share…** instead of `drive.proton.me`, and the user guide explains expired and older-link refusals (#223).
 - A file or folder whose name Proton Drive can't decrypt is no longer renamed on this computer to its internal ID: it's kept as it is, waiting on Home like a copy after a rename to a name this computer can't use, and syncs again once its name decrypts (#697).
