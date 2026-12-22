@@ -30,7 +30,7 @@ import {
     type UploadResult,
     uploadLocalFileToDrive,
 } from '../sdk/fileOps';
-import { getClaimedSize, getName, quotedName, remoteNameProblem, syncableName } from '../sdk/node';
+import { getClaimedSize, getName, nodeNameProblem, quotedName, remoteNameProblem, syncableName } from '../sdk/node';
 import { AvailabilityPolicy, type ItemAvailability } from './availability';
 import { DownloadWatch } from './downloadWatch';
 import { problemWithBlockedApps } from './settingsRules';
@@ -730,7 +730,7 @@ export class ProtonDriveSyncEngine {
     // flood the activity log (#542).
     private skipsName(node: NodeEntity, folderRel?: string, batch?: SkippedNamesBatch): boolean {
         const name = getName(node);
-        const problem = remoteNameProblem(name);
+        const problem = nodeNameProblem(node);
         if (problem === null) {
             return false;
         }
@@ -4514,7 +4514,7 @@ export class ProtonDriveSyncEngine {
         this.stateDb.logActivity({
             action: 'sync',
             localRelPath: relPath,
-            details: "Renamed or moved in Proton Drive to a name that can't be used on this computer: kept here, and not uploaded until you choose on Home. Nothing was deleted",
+            details: "Renamed or moved in Proton Drive to a name that can't be used on this computer, or one that can't be decrypted: kept here, and not uploaded until you choose on Home. Nothing was deleted",
         });
     }
 

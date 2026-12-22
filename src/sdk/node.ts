@@ -48,11 +48,21 @@ export function remoteNameProblem(name: string): string | null {
 /** The longest name a file or folder can have on Linux (NAME_MAX), in bytes. */
 export const MAX_LOCAL_NAME_BYTES = 255;
 
-// The name a node has as a file or folder on this computer (see getName), or null when it can't have one (see
-// remoteNameProblem): it is then left out of everything synced, listed or downloaded, with its whole subtree.
+// Why a node can't be a file or folder on this computer under its name, or null when it can: its name couldn't be
+// decrypted (the SDK then has no name, and getName shows the uid, which is no name of the item's), or see
+// remoteNameProblem. A name that fails to decrypt for a while must never read as a rename to its uid, here or anywhere
+// else (#697).
+export function nodeNameProblem(node: NodeEntity): string | null {
+    if (!node.name.ok) {
+        return "it can't be decrypted";
+    }
+    return remoteNameProblem(node.name.value);
+}
+
+// The name a node has as a file or folder on this computer, or null when it can't have one (see nodeNameProblem): it
+// is then left out of everything synced, listed or downloaded, with its whole subtree.
 export function syncableName(node: NodeEntity): string | null {
-    const name = getName(node);
-    return remoteNameProblem(name) === null ? name : null;
+    return nodeNameProblem(node) === null ? getName(node) : null;
 }
 
 // A control character, or a mark that reverses the order text is shown in or breaks a line or paragraph: what a name

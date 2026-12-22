@@ -458,13 +458,16 @@ export class SyncStateDatabase {
         }
     }
 
-    // A record written for a path consumes the edit baseline there: the record is what it syncs by from then on. A path
-    // that could lead outside the folder, or names no item in it, is refused (#536)
+    // A record written for a path consumes the edit baseline there: the record is what it syncs by from then on. So does
+    // a name hold at that path (not one below it): the copy there is a node's again, as when a name that couldn't be
+    // decrypted can be again, and waits for no one (#697). A path that could lead outside the folder, or names no item in
+    // it, is refused (#536)
     upsertItem(item: Omit<SyncedItemRecord, 'updatedAt'> & { updatedAt?: number }): void {
         refuseUnsafePath(item.localRelPath);
         this.topLevelNames = null;
         const updatedAt = item.updatedAt ?? Date.now();
         this.db.query('DELETE FROM drive_edit_baselines WHERE relPath = $relPath').run({ $relPath: item.localRelPath });
+        this.db.query('DELETE FROM name_holds WHERE relPath = $relPath').run({ $relPath: item.localRelPath });
         this.db
             .query(`
                 INSERT OR REPLACE INTO synced_items (
