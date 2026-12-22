@@ -17765,6 +17765,84 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
         });
     });
 
+    describe('a replacing move a crash cut off is undone on the next start when it still cannot be done (#334)', () => {
+        test('the source keeps its record and hold, the target its own, and the source is never trashed', async () => {
+            const d = makeMockDrive();
+            const engine = new ProtonDriveSyncEngine(d.sdk, d.eventsManager, { isLoggedIn: () => true }, stateDb, d.logger, {
+                moveToDesktopTrash: async () => false,
+                settle: { quietMs: 0 },
+            });
+            d.add('Docs/a.txt', 'old');
+            d.add('Docs/x.txt', 'good');
+            engine.availability.setPin(d.root.uid, 'pinned', false);
+            await engine.reconcileNow();
+            const local = (rel: string) => path.join(engine.localRoot(), rel);
+            const sourceUid = d.uid('Docs/x.txt');
+            const targetRecord = stateDb.getItemByPath('Docs/a.txt')!;
+            // The source was cut short (a full disk): held, never to upload over the good copy in Proton Drive
+            await writeFile(local('Docs/x.txt'), 'go');
+            const st = await stat(local('Docs/x.txt'));
+            stateDb.holdCutShort({ relPath: 'Docs/x.txt', nodeUid: sourceUid, size: st.size, mtimeMs: st.mtimeMs, detectedAt: Date.now() });
+            const hold = stateDb.getCutShort('Docs/x.txt');
+            // A crash right after the move's records went in, before the file moved
+            (engine as any).moveLocalOrUndo = () => {
+                throw new Error('crashed');
+            };
+            await expect(engine.renameItem('Docs/x.txt', 'Docs/a.txt')).rejects.toThrow('crashed');
+            delete (engine as any).moveLocalOrUndo;
+            expect(stateDb.getMeta(LOCAL_MOVE_IN_PROGRESS)).not.toBeNull();
+            // On the next start the move still can't be done
+            await chmod(local('Docs'), 0o555);
+            try {
+                engine.recoverLocalMove();
+            } finally {
+                await chmod(local('Docs'), 0o755);
+            }
+            expect(stateDb.getMeta(LOCAL_MOVE_IN_PROGRESS)).toBeNull();
+            expect(await readFile(local('Docs/x.txt'), 'utf8')).toBe('go');
+            expect(await readFile(local('Docs/a.txt'), 'utf8')).toBe('old');
+            expect(stateDb.getItemByPath('Docs/x.txt')?.nodeUid).toBe(sourceUid);
+            expect(stateDb.getCutShort('Docs/x.txt')).toEqual(hold);
+            expect(stateDb.getCutShort('Docs/a.txt')).toBeNull();
+            expect(stateDb.getItemByPath('Docs/a.txt')?.localSha1).toBe(targetRecord.localSha1);
+            expect((engine as any).journal.pending()).toEqual([]);
+            await engine.reconcileNow();
+            const source = d.nodes.get(sourceUid)!;
+            expect(source.trashTime ?? null).toBeNull();
+            expect(source.content).toBe('good');
+            expect(d.nodes.get(d.uid('Docs/a.txt'))!.content).toBe('old');
+        });
+
+        test('but never over what changed since: a later change to Proton Drive stays queued', async () => {
+            const d = makeMockDrive();
+            const engine = new ProtonDriveSyncEngine(d.sdk, d.eventsManager, { isLoggedIn: () => true }, stateDb, d.logger, {
+                moveToDesktopTrash: async () => false,
+                settle: { quietMs: 0 },
+            });
+            d.add('Docs/a.txt', 'old');
+            d.add('Docs/x.txt', 'good');
+            d.add('Other.txt', 'other');
+            engine.availability.setPin(d.root.uid, 'pinned', false);
+            await engine.reconcileNow();
+            const local = (rel: string) => path.join(engine.localRoot(), rel);
+            (engine as any).moveLocalOrUndo = () => {
+                throw new Error('crashed');
+            };
+            await expect(engine.renameItem('Docs/x.txt', 'Docs/a.txt')).rejects.toThrow('crashed');
+            delete (engine as any).moveLocalOrUndo;
+            // Something queued after the marker was written (were it to outlive its move)
+            const later = (engine as any).journal.enqueue({ kind: 'trash', nodeUid: d.uid('Other.txt'), path: 'Other.txt' });
+            await chmod(local('Docs'), 0o555);
+            try {
+                engine.recoverLocalMove();
+            } finally {
+                await chmod(local('Docs'), 0o755);
+            }
+            expect(stateDb.getMeta(LOCAL_MOVE_IN_PROGRESS)).toBeNull();
+            expect((engine as any).journal.pending().some((op: { id: number }) => op.id === later)).toBe(true);
+        });
+    });
+
     describe('a stale move marker never moves a new file over another on the next start (#153)', () => {
         test('virtual: a replacing rename whose marker outlived it leaves a new file at its source alone', async () => {
             stateDb.setMeta('driveLayout', 'virtual');

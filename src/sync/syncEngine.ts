@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { type Dirent, lstatSync, readdirSync, readlinkSync, renameSync, type Stats, statSync, unlinkSync, utimesSync } from 'node:fs';
 import { lstat, mkdir, readdir, rm, rmdir, statfs, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -6927,7 +6927,8 @@ export class ProtonDriveSyncEngine {
                         }
                     }
                     if (source) {
-                        this.stateDb.setMeta(LOCAL_MOVE_IN_PROGRESS, this.moveIntent(fromRel, toRel, replacing));
+                        const step = { before: snapshot, uids: sourceUid === null ? [] : [sourceUid] };
+                        this.stateDb.setMeta(LOCAL_MOVE_IN_PROGRESS, this.moveIntent(fromRel, toRel, replacing, step));
                     }
                 })();
                 if (source) {
@@ -8042,14 +8043,45 @@ export class ProtonDriveSyncEngine {
     // What a local move is about to do, for recoverLocalMove: with the item it moves (inode and birth time, which a rename
     // keeps, and which a new file never has both of), so that a move found done already is never done again over what
     // was put at its old path since (#153)
-    private moveIntent(fromRel: string, toRel: string, replace: boolean): string {
+    // A replacing move also carries how things were before it (#334): what it replaces is there whether or not it
+    // happened, so only the source still being where it was tells, and a move that still can't be done is then undone
+    // exactly as a failed one is, rather than counted as done. With a fingerprint of how things were just after its
+    // records went in, so that it is undone only if nothing changed since: never over what later syncing did, were the
+    // marker to outlive its move (#153)
+    private moveIntent(
+        fromRel: string,
+        toRel: string,
+        replace: boolean,
+        step?: { before: LocalStepSnapshot; uids: string[] },
+    ): string {
         const st = lstatSync(this.localPath(fromRel), { throwIfNoEntry: false, bigint: true });
         return JSON.stringify({
             from: fromRel,
             to: toRel,
             replace,
             ...(st ? { ino: st.ino.toString(), born: st.birthtimeNs.toString() } : {}),
+            ...(replace && step
+                ? { before: step.before, uids: step.uids, after: this.localStepDigest(step.before.paths, step.uids) }
+                : {}),
         });
+    }
+
+    private localStepDigest(paths: string[], uids: string[]): string {
+        return createHash('sha1').update(JSON.stringify(this.snapshotLocalStep(paths, uids))).digest('hex');
+    }
+
+    // The state from before a replacing move, if the marker has one and nothing changed since the move's records went in
+    private undoOfMove(intent: { before?: unknown; uids?: unknown; after?: unknown }): LocalStepSnapshot | null {
+        const { before, uids, after } = intent;
+        if (
+            !isLocalStepSnapshot(before) ||
+            !Array.isArray(uids) ||
+            !uids.every((uid) => typeof uid === 'string') ||
+            typeof after !== 'string'
+        ) {
+            return null;
+        }
+        return this.localStepDigest(before.paths, uids) === after ? before : null;
     }
 
     recoverLocalMove(): void {
@@ -8057,7 +8089,16 @@ export class ProtonDriveSyncEngine {
         if (raw === null) {
             return;
         }
-        let intent: { from?: unknown; to?: unknown; replace?: unknown; ino?: unknown; born?: unknown } = {};
+        let intent: {
+            from?: unknown;
+            to?: unknown;
+            replace?: unknown;
+            ino?: unknown;
+            born?: unknown;
+            before?: unknown;
+            uids?: unknown;
+            after?: unknown;
+        } = {};
         try {
             intent = JSON.parse(raw) as typeof intent;
         } catch {
@@ -8109,6 +8150,18 @@ export class ProtonDriveSyncEngine {
                 }
             } catch (error: unknown) {
                 this.logger.warn(`Could not finish moving ${intent.from} to ${intent.to}: ${error}`);
+            }
+            const undo = intent.replace === true && exists(from) && !movedAlready() ? this.undoOfMove(intent) : null;
+            if (undo !== null) {
+                // Still at its source: the records, holds, journal and index go back to how they were before the move,
+                // so the source is neither trashed in Proton Drive nor uploaded as new, and the target keeps its own
+                this.restoreLocalStep(undo);
+                this.stateDb.logActivity({
+                    action: 'sync',
+                    localRelPath: intent.from,
+                    details: `Could not finish replacing ${intent.to} with ${intent.from} after an interruption; both stay as they were`,
+                });
+                return;
             }
             const finished = exists(to);
             if (!finished) {
@@ -9993,6 +10046,23 @@ interface LocalStepSnapshot {
     ops: unknown[];
     indexRoots: string[];
     index: RemoteIndexEntry[];
+}
+
+// A snapshot read back from a move marker (#334): only one of the shape a move wrote is put back
+function isLocalStepSnapshot(value: unknown): value is LocalStepSnapshot {
+    if (typeof value !== 'object' || value === null) {
+        return false;
+    }
+    const v = value as Record<string, unknown>;
+    return (
+        Array.isArray(v.paths) &&
+        v.paths.every((p) => typeof p === 'string') &&
+        Array.isArray(v.records) &&
+        Array.isArray(v.cutShort) &&
+        Array.isArray(v.ops) &&
+        Array.isArray(v.indexRoots) &&
+        Array.isArray(v.index)
+    );
 }
 
 function sleep(ms: number): Promise<void> {
