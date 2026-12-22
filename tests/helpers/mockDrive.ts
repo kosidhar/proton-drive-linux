@@ -50,15 +50,15 @@ export function makeMockDrive(options: { slashFreeUids?: boolean } = {}) {
     };
     let nextId = 1;
     // Run once as the next upload starts to read its file: a write by an app as it uploads (#325)
-    let onUploadRead: (() => void) | null = null;
-    const duringUploadRead = (fn: () => void) => {
+    let onUploadRead: (() => void | Promise<void>) | null = null;
+    const duringUploadRead = (fn: () => void | Promise<void>) => {
         onUploadRead = fn;
     };
     // What an upload read, checked as the SDK checks it before it commits: what it read must be what was hashed
     const readUpload = async (stream: ReadableStream<Uint8Array>, metadata: { expectedSha1: string }): Promise<Buffer> => {
         const run = onUploadRead;
         onUploadRead = null;
-        run?.();
+        await run?.();
         const buf = Buffer.from(await new Response(stream).arrayBuffer());
         if (metadata.expectedSha1 && new Bun.CryptoHasher('sha1').update(buf).digest('hex') !== metadata.expectedSha1) {
             throw new IntegrityError('The uploaded file does not match the original. Please try again.');

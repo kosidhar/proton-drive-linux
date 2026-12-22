@@ -128,6 +128,26 @@ describe('uploadLocalFileToDrive and a file written to while it uploads (#325)',
         expect(committed).toEqual([]);
     });
 
+    test('beforeCommit, asked once it is read to its end, can refuse it: nothing is committed (#331)', async () => {
+        const { sdk, committed } = checkingSdk(() => {});
+        let asked = 0;
+        const refusal = new Error('held as cut short');
+        const error = await uploadLocalFileToDrive({
+            sdk,
+            logger: logger as never,
+            parentNode: 'vol~root',
+            localPath: file,
+            existingNodeUid: 'vol~f',
+            beforeCommit: () => {
+                asked += 1;
+                throw refusal;
+            },
+        }).catch((e: unknown) => e);
+        expect(error).toBe(refusal);
+        expect(asked).toBe(1);
+        expect(committed).toEqual([]);
+    });
+
     test('one left alone uploads as before', async () => {
         const { sdk, committed } = checkingSdk(() => {});
         const result = await upload(sdk);
