@@ -75,6 +75,10 @@ export interface VfsTiming {
     crashWindowMs: number;
     unmountWaitMs: number; // for a lazy unmount to leave mountinfo
     stopWaitMs: number; // for the helper to exit at shutdown, and again after each signal
+    // After SIGTERM, for a helper whose drive already ended: it ignores SIGTERM while it still tells this daemon of
+    // writes refused for room (#322), for up to its NOTICE_DRAIN and one try under way. One whose session lingers (an
+    // app still has a file open) dies at SIGTERM, so this costs nothing then
+    drainWaitMs: number;
     mountPollMs: number; // first look for the new mount; it doubles up to 2 s
     mountTimeoutMs: number; // a helper whose mount hasn't shown by then is killed, and counted as a crash
     nudgeWaitMs: number; // for the nudge's mount to show (see nudge)
@@ -85,6 +89,7 @@ export const DEFAULT_VFS_TIMING: VfsTiming = {
     crashWindowMs: 5 * 60_000,
     unmountWaitMs: 2000,
     stopWaitMs: 2000,
+    drainWaitMs: 15_000,
     mountPollMs: 100,
     mountTimeoutMs: 30_000,
     nudgeWaitMs: 5000,
@@ -651,7 +656,7 @@ export class VfsSupervisor {
             if (!(await exited())) {
                 // A lazy unmount lingers while an app holds a file open in the drive
                 proc.kill('SIGTERM');
-                if (!(await exited())) {
+                if (!(await settlesWithin(proc.exited, this.timing.drainWaitMs))) {
                     proc.kill('SIGKILL');
                     await exited();
                 }

@@ -113,6 +113,7 @@ const FAST: VfsTiming = {
     crashWindowMs: 60_000,
     unmountWaitMs: 300,
     stopWaitMs: 100,
+    drainWaitMs: 100,
     mountPollMs: 5,
     mountTimeoutMs: 10_000,
     nudgeWaitMs: 200,
@@ -917,6 +918,20 @@ describe('VfsSupervisor: stopping', () => {
         expect(h.procs[0]!.kills).toEqual(['SIGTERM', 'SIGKILL']);
         expect(h.procs[0]!.alive).toBe(false);
         expect(modeOf(h.mountpoint)).toBe(0o555);
+    });
+
+    test('a helper still telling the daemon of a refused write after SIGTERM is given drainWaitMs to finish (#322)', async () => {
+        const h = harness({ exitsOnUnmount: false, diesOn: 'sigkill', timing: { drainWaitMs: 2000 } });
+        await h.supervisor.start();
+        await until(() => h.supervisor.status().mounted);
+        const proc = h.procs[0]!;
+        const stopping = h.supervisor.stop();
+        await until(() => proc.kills.length === 1);
+        await Bun.sleep(300); // its drain, past stopWaitMs
+        proc.finish(0);
+        await stopping;
+        expect(proc.kills).toEqual(['SIGTERM']);
+        expect(proc.exitCode).toBe(0);
     });
 
     test('stop during a restart delay cancels the restart', async () => {

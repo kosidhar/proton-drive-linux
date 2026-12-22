@@ -10,8 +10,9 @@
 // and would say no again: it is dropped then, and logged, so it can't hold up every notice after it.
 //
 // Nor does the drive ending lose one (#322): an orderly eject (a remount, a layout switch) ends the drive while the
-// daemon goes on. Refused closes still queued then are sent for up to NOTICE_DRAIN more, best-effort notices are
-// dropped, and the end (finish, or the last handle going) waits for that.
+// daemon goes on. The notices never dropped that are still queued then (refused closes first) go on being sent, and
+// tried again, for up to NOTICE_DRAIN more; best-effort ones are dropped, then and after; and the end (finish, or the
+// last handle going) waits for that.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -24,10 +25,10 @@ use crate::daemon::{DaemonError, NOTICE_TIMEOUT};
 pub const NOTICE_QUEUE_MAX: usize = 1024;
 /// How soon a refused close the daemon couldn't take is sent again.
 pub const NOTICE_RETRY: Duration = Duration::from_secs(2);
-/// How often at most the sender logs that a refused close still can't reach the daemon.
 /// How long refused closes still queued when the drive ends are still sent for (#322): a daemon that didn't answer one
-/// in time is given one more try.
-pub const NOTICE_DRAIN: Duration = Duration::from_secs(NOTICE_TIMEOUT.as_secs() + NOTICE_RETRY.as_secs());
+/// in time is given one more try, with a second to spare. A try under way at its end runs out.
+pub const NOTICE_DRAIN: Duration = Duration::from_secs(NOTICE_TIMEOUT.as_secs() + NOTICE_RETRY.as_secs() + 1);
+/// How often at most the sender logs that a refused close still can't reach the daemon.
 const NOTICE_STUCK_LOG_EVERY: Duration = Duration::from_secs(60);
 
 /// One post to the daemon. Paths are relative to the drive's top, as in /vfs/rename.
@@ -90,6 +91,8 @@ struct Queue {
     /// `drain_until`, then stops
     ended: bool,
     drain_until: Option<Instant>,
+    /// The sender has stopped (or never started): nothing queued would go out
+    stopped: bool,
 }
 
 /// When the sender logs a refused close the daemon can't take yet: at its first failed try, then at most every
@@ -154,14 +157,21 @@ impl Notices {
         drain: Duration,
         send: impl Fn(&Notice) -> Result<(), DaemonError> + Send + 'static,
     ) -> Arc<Notices> {
-        let queue = Queue { notices: VecDeque::new(), best_effort: 0, ended: false, drain_until: None };
+        let queue = Queue { notices: VecDeque::new(), best_effort: 0, ended: false, drain_until: None, stopped: false };
         let shared = Arc::new(Shared { queue: Mutex::new(queue), changed: Condvar::new() });
         let sending = shared.clone();
-        let started = std::thread::Builder::new().name("notices".into()).spawn(move || sending.run(retry, send));
+        let started = std::thread::Builder::new().name("notices".into()).spawn(move || {
+            sending.run(retry, send);
+            let mut queue = lock(&sending.queue);
+            queue.stopped = true;
+            queue.notices.clear();
+            queue.best_effort = 0;
+        });
         let sender = match started {
             Ok(handle) => Some(handle),
             Err(err) => {
                 log!("protondrive-vfs: couldn't start telling the daemon about writes ({err}): it watches files instead");
+                lock(&shared.queue).stopped = true;
                 None
             }
         };
@@ -169,7 +179,8 @@ impl Notices {
     }
 
     /// The drive ended: waits until the refused closes still queued have gone out, at most NOTICE_DRAIN (and a send
-    /// under way). Nothing queued after this goes out. Later calls return at once.
+    /// under way). A best-effort notice queued after this is dropped; one never dropped still goes out while the drain
+    /// lasts. Later calls return at once.
     pub fn finish(&self) {
         {
             let mut queue = lock(&self.shared.queue);
@@ -189,6 +200,10 @@ impl Notices {
     /// holds only to take a notice off it or put one back.
     pub fn send(&self, notice: Notice) {
         let mut queue = lock(&self.shared.queue);
+        let drained = queue.drain_until.is_none_or(|until| Instant::now() >= until);
+        if queue.stopped || (queue.ended && (!notice.never_dropped() || drained)) {
+            return;
+        }
         if !notice.never_dropped() {
             if queue.best_effort >= NOTICE_QUEUE_MAX {
                 if let Some(oldest) = queue.notices.iter().position(|n| !n.never_dropped()) {
@@ -262,7 +277,12 @@ impl Shared {
                 }
                 queue.notices.retain(Notice::never_dropped);
                 queue.best_effort = 0;
-                return queue.notices.pop_front();
+                // Refused closes first: a working copy's close (#635) waiting on a stuck daemon mustn't use up the drain
+                let refused = queue.notices.iter().position(|n| matches!(n, Notice::Closed { refused: true, .. }));
+                return match refused {
+                    Some(at) => queue.notices.remove(at),
+                    None => queue.notices.pop_front(),
+                };
             }
             if let Some(notice) = queue.notices.pop_front() {
                 if !notice.never_dropped() {
@@ -638,9 +658,35 @@ mod tests {
         assert_eq!(delivered(&sent), [refused_close("cut.bin")]);
     }
 
+    fn shared_closed(path: &str) -> Notice {
+        Notice::SharedClosed { token: None, path: path.into(), refused: false }
+    }
+
+    #[test]
+    fn once_the_drive_ends_refused_closes_go_first_and_late_best_effort_notices_are_dropped() {
+        let (gate, sent) = (Gate::new(), Delivered::default());
+        let notices = Notices::start_draining(Duration::from_millis(10), Duration::from_secs(5), gate.send(sent.clone()));
+        notices.send(writing("held"));
+        gate.until_held();
+        notices.send(shared_closed("Shared/doc.odt"));
+        notices.send(refused_close("cut.bin"));
+        let finishing = {
+            let notices = notices.clone();
+            std::thread::spawn(move || notices.finish())
+        };
+        until("the end", || lock(&notices.shared.queue).ended);
+        notices.send(writing("late")); // best effort, after the end: dropped
+        gate.open();
+        finishing.join().unwrap();
+        let expected = [writing("held"), refused_close("cut.bin"), shared_closed("Shared/doc.odt")];
+        assert_eq!(delivered(&sent), expected);
+        notices.send(refused_close("after.bin")); // the drain over: kept nowhere
+        assert!(lock(&notices.shared.queue).notices.is_empty());
+    }
+
     #[test]
     fn the_wait_for_queued_refused_closes_is_bounded() {
-        assert_eq!(NOTICE_DRAIN, NOTICE_TIMEOUT + NOTICE_RETRY);
+        assert_eq!(NOTICE_DRAIN, NOTICE_TIMEOUT + NOTICE_RETRY + Duration::from_secs(1));
         let notices = Notices::start_draining(Duration::from_millis(10), Duration::from_millis(200), |_| Err(failed()));
         notices.send(refused_close("cut.bin"));
         let started = Instant::now();

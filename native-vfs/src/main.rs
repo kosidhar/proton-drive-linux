@@ -187,7 +187,9 @@ fn run() -> i32 {
     // Returns once the kernel ends the session, which an unmount does, the drive with it
     let ran = session.run();
     // A refused close still queued must reach the daemon, which may go on after an orderly eject (#322): the process
-    // ending would stop its sender, whichever thread lets the drive go last
+    // ending would stop its sender, whichever thread lets the drive go last. The daemon's SIGTERM after an unmount is
+    // for a session that lingers; this one ended, so it is let finish (the daemon's SIGKILL still bounds it)
+    unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
     notices.finish();
     match ran {
         Ok(()) => 0,
