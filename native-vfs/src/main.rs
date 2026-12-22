@@ -165,7 +165,7 @@ fn run() -> i32 {
         Err(err) => log!("protondrive-vfs: couldn't start the trash's unlinker ({err}): Files may count trashed items"),
     }
     drive.start_events();
-    let (notifier, mount) = (drive.notifier_slot(), drive.mount_slot());
+    let (notifier, mount, notices) = (drive.notifier_slot(), drive.mount_slot(), drive.notices());
     let session = match Session::new(drive, &mountpoint, &config) {
         Ok(session) => session,
         Err(err) => {
@@ -184,8 +184,14 @@ fn run() -> i32 {
         }
         None => log!("protondrive-vfs: the drive's mount isn't in mountinfo: Files may count trashed items"),
     }
-    // Returns once the kernel ends the session, which an unmount does
-    match session.run() {
+    // Returns once the kernel ends the session, which an unmount does, the drive with it
+    let ran = session.run();
+    // A refused close still queued must reach the daemon, which may go on after an orderly eject (#322): the process
+    // ending would stop its sender, whichever thread lets the drive go last. The daemon's SIGTERM after an unmount is
+    // for a session that lingers; this one ended, so it is let finish (the daemon's SIGKILL still bounds it)
+    unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
+    notices.finish();
+    match ran {
         Ok(()) => 0,
         Err(err) => {
             log!("protondrive-vfs: the drive stopped: {err}");

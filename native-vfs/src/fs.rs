@@ -164,6 +164,11 @@ impl DriveFs {
         self.state.mount.clone()
     }
 
+    /// What tells the daemon of the drive's writes, for main to finish once the session ends (#322).
+    pub fn notices(&self) -> Arc<Notices> {
+        self.state.notices.clone()
+    }
+
     /// Hands the drive the child that unlinks what the trash drops (see unlinker.rs). Before the session runs.
     pub fn use_unlinker(&self, unlinker: Unlinker) {
         self.state.unlinker_pid.store(unlinker.pid(), Ordering::SeqCst);

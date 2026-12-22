@@ -8,6 +8,7 @@ pre-release.
 
 ### Fixed
 
+- When the drive is unmounted in an orderly way (a remount, a layout switch), a file found not fully written (disk nearly full) just before is still held back: the drive's notice of it reaches the app before the drive stops, instead of being lost, which let the file upload over the version in Proton Drive (#322).
 - A file saved over another through the drive just as the app stopped (a crash, a power cut), and that still couldn't be moved when it started again, is no longer counted as moved: both files keep their state as before, so the one that was moved isn't sent to the Proton Drive trash, nor uploaded again as a new file (#334).
 - A file found not fully written (disk nearly full) while it was already uploading is no longer committed to Proton Drive as its latest version: the upload checks again just before Proton Drive gets it (#331).
 - **Keep Both** no longer uploads a conflict copy of a file found not fully written (disk nearly full) while it runs: it stops, and the file waits for your choice as any such file does (#335).
