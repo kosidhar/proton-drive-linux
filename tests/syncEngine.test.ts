@@ -11399,6 +11399,146 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
                 await d.expectEveryRecordHasItsFile();
             });
 
+            // #244: deleted while its move was on its way and refused for a taken name, the item is never moved by the
+            // fallback after: it goes to the trash from the folder Proton Drive has it in
+            describe('deleted while its move is on its way (#244)', () => {
+                // Runs `during` once, as the SDK method named is first called, before it answers
+                const deleteDuring = (d: Awaited<ReturnType<typeof heldBack>>, method: 'moveNodes' | 'renameNode', rel: string) => {
+                    const real = (d.sdk as any)[method];
+                    let done = false;
+                    const deleteNow = async () => {
+                        if (!done) {
+                            done = true;
+                            await d.engine.deleteItem(rel);
+                        }
+                    };
+                    (d.sdk as any)[method] =
+                        method === 'moveNodes'
+                            ? async function* (uids: string[], parentUid: string) {
+                                  await deleteNow();
+                                  yield* real(uids, parentUid);
+                              }
+                            : async (uid: string, name: string) => {
+                                  const result = await real(uid, name);
+                                  await deleteNow(); // Once Proton Drive has the new name, before the move after it
+                                  return result;
+                              };
+                };
+                const settled = async (d: Awaited<ReturnType<typeof heldBack>>) => {
+                    expect(d.calls.moved).toEqual([]); // Never in the other folder, not even for a moment
+                    expect(d.nodes.get('vol~Other/a.txt')?.content).toBe('x');
+                    expect(d.journal()).toEqual([]);
+                    await d.engine.reconcileNow();
+                    expect(d.calls.uploads).toEqual([]);
+                    expect(await d.files.exists('Other/b.txt')).toBe(false);
+                    expect(await d.files.exists('Docs/a.txt')).toBe(false);
+                    await d.expectEveryRecordHasItsFile();
+                };
+
+                // Deletes `rel` as the nth call (from 1) of moveNodes begins; `refuse` stands in for that call's answer
+                const deleteAtMove = (d: Awaited<ReturnType<typeof heldBack>>, nth: number, rel: string, refuse?: () => Error) => {
+                    const real = (d.sdk as any).moveNodes;
+                    let calls = 0;
+                    (d.sdk as any).moveNodes = async function* (uids: string[], parentUid: string) {
+                        calls += 1;
+                        if (calls !== nth) {
+                            yield* real(uids, parentUid);
+                            return;
+                        }
+                        await d.engine.deleteItem(rel);
+                        if (refuse) {
+                            for (const uid of uids) yield { uid, ok: false, error: refuse() };
+                            return;
+                        }
+                        yield* real(uids, parentUid);
+                    };
+                };
+                const replayed = async (d: Awaited<ReturnType<typeof heldBack>>) => {
+                    await d.resume();
+                    for (let i = 0; i < 5 && d.journal().length > 0; i += 1) await d.engine.replayRemoteOps();
+                    expect(d.journal()).toEqual([]);
+                };
+                // Gone for good: never back here, nor anything uploaded for it
+                const goneForGood = async (d: Awaited<ReturnType<typeof heldBack>>, ...rels: string[]) => {
+                    await d.engine.reconcileNow();
+                    await d.engine.reconcileNow();
+                    expect(d.calls.uploads).toEqual([]);
+                    for (const rel of rels) expect(await d.files.exists(rel)).toBe(false);
+                    await d.expectEveryRecordHasItsFile();
+                };
+
+                test('renamed, and deleted as its move after is refused for another reason: trashed under its new name', async () => {
+                    const d = await heldBack({ 'Docs/a.txt': 'a', 'Other/a.txt': 'x' });
+                    await d.engine.renameItem('Docs/a.txt', 'Other/b.txt');
+                    deleteAtMove(d, 2, 'Other/b.txt', () => new ValidationError('Refused'));
+                    await replayed(d);
+                    expect(d.calls.moved).toEqual([]);
+                    expect(d.trashed).toEqual([{ uid: 'vol~Docs/a.txt', name: 'b.txt', parentUid: 'vol~Docs' }]);
+                    await goneForGood(d, 'Docs/b.txt', 'Other/b.txt', 'Docs/a.txt');
+                });
+
+                test('renamed, and deleted as its move after fails on the network: trashed under its new name next time', async () => {
+                    const d = await heldBack({ 'Docs/a.txt': 'a', 'Other/a.txt': 'x' });
+                    await d.engine.renameItem('Docs/a.txt', 'Other/b.txt');
+                    deleteAtMove(d, 2, 'Other/b.txt', () => new ConnectionError('offline'));
+                    await replayed(d);
+                    expect(d.calls.moved).toEqual([]);
+                    expect(d.trashed).toEqual([{ uid: 'vol~Docs/a.txt', name: 'b.txt', parentUid: 'vol~Docs' }]);
+                    await goneForGood(d, 'Docs/b.txt', 'Other/b.txt', 'Docs/a.txt');
+                });
+
+                test('given a conflict name, and deleted as its move after is refused: trashed under that name', async () => {
+                    const d = await heldBack({ 'Docs/c.txt': 'c', 'Other/x.txt': 'x' });
+                    d.add('Other/c.txt', 'y');
+                    await d.engine.renameItem('Docs/c.txt', 'Other/c.txt');
+                    deleteAtMove(d, 2, 'Other/c.txt', () => new ValidationError('Refused'));
+                    await replayed(d);
+                    expect(d.calls.moved).toEqual([]);
+                    expect(d.calls.renamed).toHaveLength(1);
+                    expect(d.trashed).toEqual([{ uid: 'vol~Docs/c.txt', name: d.calls.renamed[0]!.name, parentUid: 'vol~Docs' }]);
+                    expect(d.nodes.get('vol~Other/c.txt')?.content).toBe('y');
+                    await goneForGood(d, 'Docs/c.txt');
+                });
+
+                test('deleted as its first move is refused: no rename-then-move, trashed from its folder', async () => {
+                    const d = await heldBack({ 'Docs/a.txt': 'a', 'Other/a.txt': 'x' });
+                    await d.engine.renameItem('Docs/a.txt', 'Other/b.txt');
+                    deleteDuring(d, 'moveNodes', 'Other/b.txt');
+                    await d.resume();
+                    for (let i = 0; i < 5 && d.journal().length > 0; i += 1) await d.engine.replayRemoteOps();
+                    expect(d.trashed).toEqual([{ uid: 'vol~Docs/a.txt', name: 'b.txt', parentUid: 'vol~Docs' }]);
+                    await settled(d);
+                });
+
+                test('deleted between the rename and the move after it: not moved, trashed under its new name', async () => {
+                    const d = await heldBack({ 'Docs/a.txt': 'a', 'Other/a.txt': 'x' });
+                    await d.engine.renameItem('Docs/a.txt', 'Other/b.txt');
+                    deleteDuring(d, 'renameNode', 'Other/b.txt');
+                    await d.resume();
+                    for (let i = 0; i < 5 && d.journal().length > 0; i += 1) await d.engine.replayRemoteOps();
+                    expect(d.trashed).toEqual([{ uid: 'vol~Docs/a.txt', name: 'b.txt', parentUid: 'vol~Docs' }]);
+                    await settled(d);
+                });
+
+                test('deleted between the conflict name and the move after it: not moved, trashed under that name', async () => {
+                    const d = await heldBack({ 'Docs/c.txt': 'c', 'Other/x.txt': 'x' });
+                    d.add('Other/c.txt', 'y'); // Put there elsewhere, not here yet: its name is taken only in Proton Drive
+                    await d.engine.renameItem('Docs/c.txt', 'Other/c.txt');
+                    deleteDuring(d, 'renameNode', 'Other/c.txt'); // The first rename sent is to the conflict name
+                    await d.resume();
+                    for (let i = 0; i < 5 && d.journal().length > 0; i += 1) await d.engine.replayRemoteOps();
+                    expect(d.calls.moved).toEqual([]);
+                    expect(d.calls.renamed).toHaveLength(1);
+                    expect(d.trashed).toEqual([{ uid: 'vol~Docs/c.txt', name: d.calls.renamed[0]!.name, parentUid: 'vol~Docs' }]);
+                    expect(d.nodes.get('vol~Other/c.txt')?.content).toBe('y');
+                    expect(d.journal()).toEqual([]);
+                    await d.engine.reconcileNow();
+                    expect(d.calls.uploads).toEqual([]);
+                    expect(await readFile(path.join(d.files.syncDir(), 'Other/c.txt'), 'utf8')).toBe('y');
+                    await d.expectEveryRecordHasItsFile();
+                });
+            });
+
             test('moved to another folder, then deleted: no move, and the trash takes the item from where Proton Drive has it', async () => {
                 const d = await heldBack({ 'Docs/a.txt': 'a', 'Other/x.txt': 'x' });
 
