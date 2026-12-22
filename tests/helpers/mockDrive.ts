@@ -1,6 +1,7 @@
 import {
     ConnectionError,
     type DriveEvent,
+    IntegrityError,
     type NodeEntity,
     NodeType,
     NodeWithSameNameExistsValidationError,
@@ -48,6 +49,22 @@ export function makeMockDrive(options: { slashFreeUids?: boolean } = {}) {
         }
     };
     let nextId = 1;
+    // Run once as the next upload starts to read its file: a write by an app as it uploads (#325)
+    let onUploadRead: (() => void) | null = null;
+    const duringUploadRead = (fn: () => void) => {
+        onUploadRead = fn;
+    };
+    // What an upload read, checked as the SDK checks it before it commits: what it read must be what was hashed
+    const readUpload = async (stream: ReadableStream<Uint8Array>, metadata: { expectedSha1: string }): Promise<Buffer> => {
+        const run = onUploadRead;
+        onUploadRead = null;
+        run?.();
+        const buf = Buffer.from(await new Response(stream).arrayBuffer());
+        if (metadata.expectedSha1 && new Bun.CryptoHasher('sha1').update(buf).digest('hex') !== metadata.expectedSha1) {
+            throw new IntegrityError('The uploaded file does not match the original. Please try again.');
+        }
+        return buf;
+    };
     let eventCallback: ((context: 'drive' | 'photos', event: DriveEvent) => Promise<void>) | null = null;
 
     const nameOf = (node: NodeEntity) => (node.name.ok ? node.name.value : '');
@@ -147,7 +164,7 @@ export function makeMockDrive(options: { slashFreeUids?: boolean } = {}) {
             calls.uploads.push(parentPath ? `${parentPath}/${name}` : name);
             return {
                 uploadFromStream: async (stream: ReadableStream<Uint8Array>) => {
-                    const buf = Buffer.from(await new Response(stream).arrayBuffer());
+                    const buf = await readUpload(stream, metadata);
                     const uid = `vol~uploaded${nextId++}`;
                     nodes.set(
                         uid,
@@ -170,7 +187,7 @@ export function makeMockDrive(options: { slashFreeUids?: boolean } = {}) {
             calls.uploads.push(pathOf(nodeUid));
             return {
                 uploadFromStream: async (stream: ReadableStream<Uint8Array>) => {
-                    const buf = Buffer.from(await new Response(stream).arrayBuffer());
+                    const buf = await readUpload(stream, metadata);
                     const current = nodes.get(nodeUid);
                     if (!current) throw new Error(`Node ${nodeUid} not found`);
                     nodes.set(
@@ -257,6 +274,7 @@ export function makeMockDrive(options: { slashFreeUids?: boolean } = {}) {
         root,
         nodes,
         add,
+        duringUploadRead,
         uid,
         sdk,
         eventsManager,
