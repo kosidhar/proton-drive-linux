@@ -29,6 +29,9 @@ impl Part {
     }
 }
 
+/// A version of a file, by its size and what the daemon calls it
+pub type Version = (u64, String);
+
 /// One open of a file read in parts. All of it is of the version the daemon opened, whose size is `size`.
 pub struct Streamed {
     pub id: String,
@@ -45,8 +48,8 @@ impl Streamed {
         Streamed { id, size, version, held: Mutex::new(VecDeque::new()), failed: AtomicBool::new(false) }
     }
 
-    pub fn same_version(&self, other: &Streamed) -> bool {
-        (self.size, &self.version) == (other.size, &other.version)
+    pub fn version(&self) -> Version {
+        (self.size, self.version.clone())
     }
 
     fn held_at(&self, offset: u64) -> Option<Part> {
