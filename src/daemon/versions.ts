@@ -69,6 +69,9 @@ export function createVersionService(deps: {
         } catch (error) {
             // The sync's own refusal, or this disk's, not Proton Drive's
             if (error instanceof DriveOpError) throw new ShareError(error.message);
+            if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+                throw new ShareError("Couldn't save the copy: its folder was moved or renamed meanwhile");
+            }
             throw localFailure(error, "Couldn't save the copy")?.error ?? plainError(error);
         }
     }
@@ -92,12 +95,10 @@ export function createVersionService(deps: {
             run(fullPath, async (place) => {
                 const revision = await find(place.uid, id);
                 if (revision.state === RevisionState.Active) throw new ShareError('This is already the current version');
-                const node = await sdk.getNode(place.uid);
                 await sdk.restoreRevision(id);
-                // As the sync reads a file's current version (see reconcileSinglePath)
                 const version = {
                     sha1: revision.claimedDigests?.sha1 ?? null,
-                    mtimeMs: (revision.claimedModificationTime ?? node.modificationTime).getTime(),
+                    mtimeMs: revision.claimedModificationTime?.getTime() ?? null,
                     size: revision.claimedSize ?? 0,
                 };
                 // Not waited for: Proton Drive has it by now, and a sync may take long. One that fails is made up for by

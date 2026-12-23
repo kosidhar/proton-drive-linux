@@ -42,7 +42,7 @@ import { StateEvents } from './stateEvents';
 import { PIN_ROOT_ON_FIRST_SYNC } from './availabilityMigration';
 import { createLocalConflictCopy, formatConflictFileName, formatNotFullyWrittenName, formatVersionCopyName } from './conflictResolver';
 import { isTransient, permanentRefusal, unmappedApiCode } from './remoteErrors';
-import { type CloudVersion, cloudChangedSince, RecentOwnChanges } from './ownChanges';
+import { type CloudVersion, cloudChangedSince, type PastVersion, RecentOwnChanges } from './ownChanges';
 import { homeTrash, type MoveToDesktopTrash } from './desktopTrash';
 import { readDriveLayout } from './driveMode';
 import { LAYOUT_MOVING, type MoveSeams, relocateFiles, SYNC_DIR_MOVING } from './layoutMigration';
@@ -3307,10 +3307,13 @@ export class ProtonDriveSyncEngine {
             if (result.nodeUid && (result.status === 'uploaded' || result.status === 'updated-revision')) {
                 this.indexUploaded(result.nodeUid, parentNode.uid, result.remoteName, result);
             }
+            if (result.nodeUid && result.status === 'updated-revision') {
+                this.recentOwnChanges.noteUploaded(result.nodeUid, { sha1: result.sha1, mtimeMs: Date.now(), size: result.size });
+            }
             if (result.nodeUid && result.replaced) {
                 // What Proton Drive had just before this revision: answering with it for a while is a late answer, whatever
                 // the record said (a conflict kept as here replaces another device's version, say) (#567)
-                this.recentOwnChanges.noteRecorded(result.nodeUid, result.replaced, { sha1: result.sha1, mtimeMs: Date.now(), size: result.size }, true);
+                this.recentOwnChanges.noteRecorded(result.nodeUid, result.replaced, { sha1: result.sha1, mtimeMs: Date.now(), size: result.size });
             }
             if (
                 result.nodeUid &&
@@ -4532,7 +4535,7 @@ export class ProtonDriveSyncEngine {
     // The user restored an earlier version of a file, from here (#733): it comes to this computer as a change made
     // elsewhere does (kept in both versions where the file here has changes that haven't synced), at once, even when this
     // computer replaced that version a moment ago
-    async versionRestored(node: { uid: string; parentUid: string | null }, version: CloudVersion): Promise<void> {
+    async versionRestored(node: { uid: string; parentUid: string | null }, version: PastVersion): Promise<void> {
         this.recentOwnChanges.noteRestored(node.uid, version);
         await this.handleRemoteDriveEvent({
             type: DriveEventType.NodeUpdated,
@@ -4549,6 +4552,10 @@ export class ProtonDriveSyncEngine {
     // answers where (#733). It then syncs as any new file does
     async saveVersionCopy(relPath: string, node: NodeEntity, revision: Revision): Promise<string> {
         await this.refuseUntilAccountChecked();
+        return this.tracked(() => this.saveVersionCopyNow(relPath, node, revision));
+    }
+
+    private async saveVersionCopyNow(relPath: string, node: NodeEntity, revision: Revision): Promise<string> {
         const refuseIfAway = () => {
             if (this.stopped || this.holding()) throw new DriveOpError('EIO', BUSY_MOVING);
             this.refuseWhileFilesGone();

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -163,6 +163,58 @@ describe.each(['plain', 'virtual'] as const)('version history, %s layout', (layo
         drive.nodes.set(before.uid, before);
         await engine.reconcileNow();
         expect(await read('Docs/a.txt')).toBe('third');
+    });
+
+    test('an edit uploaded before the restored version came down is not undone when that version is answered late', async () => {
+        await saveHere('second');
+        stateDb.updateSettings({ paused: true });
+        const now = { ...drive.nodes.get(drive.uid('Docs/a.txt'))! };
+        await versions.restore(at('Docs/a.txt'), await idOf(1));
+        const restored = { ...drive.nodes.get(now.uid)! };
+        expect(restored.content).toBe('first');
+        drive.nodes.set(now.uid, now); // Proton Drive still answers as before the restore
+        await editHere('third');
+        stateDb.updateSettings({ paused: false });
+        await engine.reconcileNow();
+        expect(drive.nodes.get(now.uid)?.content).toBe('third');
+        drive.nodes.set(now.uid, restored); // Then with the version restored, for a moment
+        await engine.reconcileNow();
+        expect(await read('Docs/a.txt')).toBe('third');
+    });
+
+    test('a move of the files waits for a copy under way', async () => {
+        await saveHere('second');
+        const old = await idOf(1);
+        const sdk = drive.sdk as unknown as { getFileRevisionDownloader(uid: string): Promise<unknown> };
+        const download = sdk.getFileRevisionDownloader;
+        let holding: Promise<string> | null = null;
+        let made: string | null = null;
+        sdk.getFileRevisionDownloader = async (uid) => {
+            // As when the drive's folder is moved: the files may only move once nothing writes to them
+            holding ??= engine.holdForMove().then(() => (made === null ? 'moved under it' : 'waited'));
+            await Bun.sleep(60);
+            return download(uid);
+        };
+        await versions.copy(at('Docs/a.txt'), old).then(
+            ({ path: shown }) => (made = shown),
+            () => (made = 'refused'),
+        );
+        expect(await holding!).toBe('waited');
+        expect((await readdir(file('Docs'))).sort()).toEqual(['a.txt', 'b.txt']); // Refused once the move began, nothing left
+        engine.releaseHold();
+    });
+
+    test('a copy whose folder is renamed meanwhile says so', async () => {
+        await saveHere('second');
+        const old = await idOf(1);
+        const sdk = drive.sdk as unknown as { getFileRevisionDownloader(uid: string): Promise<unknown> };
+        const download = sdk.getFileRevisionDownloader;
+        sdk.getFileRevisionDownloader = async (uid) => {
+            await rename(file('Docs'), file('Papers'));
+            return download(uid);
+        };
+        await expect(versions.copy(at('Docs/a.txt'), old)).rejects.toThrow("Couldn't save the copy: its folder was moved or renamed meanwhile");
+        await rename(file('Papers'), file('Docs')); // Before the watcher looks
     });
 
     test("another version's late answer is still told from a change", async () => {

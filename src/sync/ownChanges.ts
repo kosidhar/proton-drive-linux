@@ -26,30 +26,33 @@ export function cloudChangedSince(seen: CloudVersion, now: CloudVersion): boolea
     return now.sha1 !== seen.sha1 || now.mtimeMs !== seen.mtimeMs || now.size !== seen.size;
 }
 
-// Whether a version seen is the one restored. One with no checksum can't be told from the node's others with none
-function isRestored(restored: CloudVersion, seen: CloudVersion): boolean {
-    return restored.sha1 === null ? seen.sha1 === null : !cloudChangedSince(seen, restored);
+// A version no longer current, or one the user restored. Its time is null when its uploader gave none: Proton Drive tells
+// one of its own then, which a restore changes, so it is told by the rest
+export type PastVersion = Omit<CloudVersion, 'mtimeMs'> & { mtimeMs: number | null };
+
+function sameVersion(a: PastVersion, b: PastVersion): boolean {
+    const timed = a.mtimeMs !== null && b.mtimeMs !== null;
+    return !cloudChangedSince({ ...a, mtimeMs: timed ? a.mtimeMs! : 0 }, { ...b, mtimeMs: timed ? b.mtimeMs! : 0 });
 }
 
 export class RecentOwnChanges {
     // By node: the versions its record held until this computer replaced them (by an upload or a download), and when
-    private readonly superseded = new Map<string, Array<{ version: CloudVersion; at: number }>>();
+    private readonly superseded = new Map<string, Array<{ version: PastVersion; at: number }>>();
     // By node: the version the user last restored, and when, until this computer has it or replaces it
-    private readonly restored = new Map<string, { version: CloudVersion; at: number }>();
+    private readonly restored = new Map<string, { version: PastVersion; at: number }>();
     // Nodes this computer put in the Proton Drive trash, and when
     private readonly trashed = new Map<string, number>();
 
     // A monotonic clock: a step of the wall clock (an NTP correction at boot, say) neither stretches nor ends the window
     constructor(private readonly now: () => number = () => performance.now()) {}
 
-    // A node's record moved on from `was` to `is`, or an upload replaced one with the other: an answer with `was` from now
-    // on is a late one, for a while
-    noteRecorded(nodeUid: string, was: CloudVersion, is: CloudVersion, uploaded = false): void {
+    // A node's record moved on from `was` to `is`: an answer with `was` from now on is a late one, for a while
+    noteRecorded(nodeUid: string, was: CloudVersion, is: CloudVersion): void {
         this.prune();
         const restored = this.restored.get(nodeUid);
-        if (restored && (uploaded || isRestored(restored.version, is))) {
+        if (restored && sameVersion(restored.version, is)) {
             this.restored.delete(nodeUid);
-        } else if (restored && isRestored(restored.version, was)) {
+        } else if (restored && sameVersion(restored.version, was)) {
             return; // A download from before the restore, recorded only now: the version restored is still to come
         }
         if (!cloudChangedSince(was, is)) {
@@ -64,18 +67,34 @@ export class RecentOwnChanges {
     // before this computer replaced it, within the window
     isLateVersion(nodeUid: string, version: CloudVersion): boolean {
         this.prune();
-        return (this.superseded.get(nodeUid) ?? []).some((seen) => !cloudChangedSince(seen.version, version));
+        return (this.superseded.get(nodeUid) ?? []).some((seen) => sameVersion(seen.version, version));
     }
 
     // The user made this version the current one again, from here (#733): Proton Drive answering with it is no late answer
-    noteRestored(nodeUid: string, version: CloudVersion): void {
-        this.prune();
+    noteRestored(nodeUid: string, version: PastVersion): void {
+        this.endRestored(nodeUid, version);
         this.restored.set(nodeUid, { version, at: this.now() });
         const versions = this.superseded.get(nodeUid) ?? [];
         this.superseded.set(
             nodeUid,
-            versions.filter((seen) => !isRestored(version, seen.version)),
+            versions.filter((seen) => !sameVersion(seen.version, version)),
         );
+    }
+
+    // This computer uploaded a new version of the node
+    noteUploaded(nodeUid: string, is: CloudVersion): void {
+        this.endRestored(nodeUid, is);
+    }
+
+    // The version the user restored before is replaced by `is`, whether or not it ever came down here: an answer with it
+    // from now on is a late one too
+    private endRestored(nodeUid: string, is: PastVersion): void {
+        this.prune();
+        const restored = this.restored.get(nodeUid);
+        if (restored && !sameVersion(restored.version, is)) {
+            this.superseded.set(nodeUid, [...(this.superseded.get(nodeUid) ?? []), { version: restored.version, at: this.now() }]);
+        }
+        this.restored.delete(nodeUid);
     }
 
     noteTrashed(nodeUid: string): void {
