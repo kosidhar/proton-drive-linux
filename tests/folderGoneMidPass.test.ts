@@ -3,6 +3,7 @@ import { chmod, mkdir, mkdtemp, rename, rm, stat, writeFile } from 'node:fs/prom
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
+import { ensureNoSymlinkDir } from '../src/sync/localPath';
 import { ProtonDriveSyncEngine } from '../src/sync/syncEngine';
 import { SyncStateDatabase } from '../src/sync/syncStateDb';
 import { uploadAtOnce } from './helpers/engineOptions';
@@ -159,6 +160,12 @@ describe('what cannot be read here is never taken for deleted', () => {
         expect(drive.calls.trashed).toEqual([]);
         expect(engine.getStatus().filesMissing?.names).toEqual(expect.arrayContaining(['Docs', 'Empty', 'top.txt']));
         await engine.stop();
+    });
+
+    test('making a folder in it never makes the sync folder itself, which may have just gone', async () => {
+        await rename(syncDir, `${syncDir}-away`);
+        await expect(ensureNoSymlinkDir(syncDir, 'Docs')).rejects.toThrow('ENOENT');
+        expect(await stat(syncDir).catch(() => null)).toBeNull();
     });
 
     test('a file held as not fully written stays held when its folder was replaced', async () => {

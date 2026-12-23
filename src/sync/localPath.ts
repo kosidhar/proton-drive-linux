@@ -120,9 +120,9 @@ function isRealPathInside(realRoot: string, candidate: string): boolean {
 
 // Creates `relDir` inside `root` one directory component at a time, refusing to traverse or create under any symbolic
 // link (#540) and confirming the final directory has no symlink segments and stays inside `realpath(root)`.
+// Never makes `root` itself: one that is missing may be a disk that isn't mounted, or have just gone (#714).
 export async function ensureNoSymlinkDir(root: string, relDir: string): Promise<string> {
     const full = localPathIn(root, relDir);
-    await mkdir(root, { recursive: true });
     if (relDir === '') {
         return full;
     }

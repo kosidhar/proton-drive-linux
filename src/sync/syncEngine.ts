@@ -3860,7 +3860,8 @@ export class ProtonDriveSyncEngine {
     // has looked, and then held for the user (see heldBack, lookAfterHold).
     private folderReplaced(): boolean {
         const root = this.localRoot();
-        if (this.passRoot?.root !== root || this.passRoot.id === folderIdentity(root)) {
+        const now = folderIdentity(root);
+        if (this.passRoot?.root !== root || (now !== null && this.passRoot.id === now)) {
             return false;
         }
         if (this.stateDb.getMeta(FILES_HOLD) === null && this.stateDb.recordedTopLevelNames().length > 0) {
