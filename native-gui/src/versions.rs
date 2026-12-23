@@ -261,6 +261,15 @@ impl ProtonDriveNativeApp {
         self.versions = Some(window);
     }
 
+    /// Sends what the window asks for. A change is kept in `versions_out` until it is answered: the app waits for it as
+    /// it closes (#740).
+    fn send_versions(&mut self, cmd: WorkerCommand) {
+        if let WorkerCommand::VersionsChange { window, change, path, .. } = &cmd {
+            self.versions_out.push((*window, *change, path.clone()));
+        }
+        let _ = self.tx.send(cmd);
+    }
+
     pub(crate) fn versions_loaded(&mut self, window: u64, seq: u64, list: Result<Vec<FileVersion>, String>) {
         if let Some(w) = self.versions.as_mut().filter(|w| w.id == window) {
             w.loaded(seq, list);
@@ -268,6 +277,7 @@ impl ProtonDriveNativeApp {
     }
 
     pub(crate) fn versions_changed(&mut self, window: u64, change: Change, path: &str, result: Result<Outcome, String>) {
+        self.versions_out.retain(|(id, ..)| *id != window);
         let next = match self.versions.as_mut() {
             Some(w) if w.id == window => w.done(change, result),
             other => {
@@ -345,7 +355,7 @@ impl ProtonDriveNativeApp {
             None => None,
         };
         if let Some(cmd) = cmd {
-            let _ = self.tx.send(cmd);
+            self.send_versions(cmd);
         }
         if close {
             self.versions = None;
@@ -396,7 +406,7 @@ impl ProtonDriveNativeApp {
         };
         w.confirm = None;
         if let Some(cmd) = yes.then(|| w.change(Change::Restore, &version.id)).flatten() {
-            let _ = self.tx.send(cmd);
+            self.send_versions(cmd);
         }
     }
 }

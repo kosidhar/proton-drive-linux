@@ -21,6 +21,7 @@ pre-release.
   Office (`~$report.docx`) keeps beside a document while it is open stays on this computer. It used to be uploaded, often
   with your name in it, and moved to the trash when you closed the document. Ones already in Proton Drive are left there,
   and no longer shown in the drive (#770).
+- Quitting the app while a version is being restored or copied now tells you, with a notification, if it fails (#740).
 - Moving a folder away while its files upload is no longer reported as a failure of each file still to come (#768).
 - **A file you open no longer waits for the sync's large downloads:** it goes first, and they leave places free for it. Files opened from **Shared with me** and saved copies of earlier versions do too.
 - **A folder or file with the name of a Proton document beside it is no longer left "syncing" for ever:** Proton Drive doesn't take two items of one name, and the document, shown as `Notes.protondoc`, makes `Notes` look free. The app now says so at once, and the item shows as failed until you rename either one (#763).
