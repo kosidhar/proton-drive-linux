@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -268,6 +268,60 @@ describe('the sync engine on a backed-up folder', () => {
         await passed();
         expect(await readFile(path.join(docs, 'Sub/new.txt'), 'utf8')).toBe('new');
         expect(await readFile(path.join(docs, 'Sub/theirs.txt'), 'utf8')).toBe('theirs');
+    });
+
+    test('a folder deleted here stays deleted, whatever else comes to be at its old path', async () => {
+        await writeFile(path.join(docs, 'a.txt'), 'a');
+        for (const name of ['Sub', 'Link']) {
+            drive.add(`${name}/Notes`, '').mediaType = 'application/vnd.proton.doc';
+            drive.add(`${name}/x.txt`, 'x');
+        }
+        await engine.start();
+        await passed();
+        const uid = drive.uid('Sub');
+        for (const name of ['Sub', 'Link']) await rm(path.join(docs, name), { recursive: true });
+        await passed();
+        expect(drive.calls.trashed).toHaveLength(2); // Both stay in Proton Drive, for the Docs in them
+
+        // Renamed there before this computer hears of it, and another folder of its old name made here
+        const node = drive.nodes.get(uid)!;
+        node.name = { ok: true, value: 'Archive' };
+        drive.add('Archive/later.txt', 'later');
+        await mkdir(path.join(docs, 'Sub'));
+        await writeFile(path.join(docs, 'Sub/new.txt'), 'new');
+        // A link at the other's: never synced
+        await mkdir(`${docs}-else`);
+        await symlink(`${docs}-else`, path.join(docs, 'Link'));
+        await passed();
+        await rm(path.join(docs, 'Link'));
+        await passed();
+        await passed();
+        expect((await readdir(docs)).sort()).toEqual(['Sub', 'a.txt']);
+        expect(await readdir(path.join(docs, 'Sub'))).toEqual(['new.txt']);
+        expect(drive.calls.trashed).toHaveLength(2);
+    });
+
+    test('a folder deleted here while a pass that saw it uploads something else stays deleted', async () => {
+        await writeFile(path.join(docs, 'z.txt'), 'z');
+        drive.add('Sub/Notes', '').mediaType = 'application/vnd.proton.doc';
+        await engine.start();
+        await passed();
+        expect(existsSync(path.join(docs, 'Sub'))).toBe(true);
+        const { policy, handleLocalFileChange } = engine as unknown as {
+            policy: { isMarkedUnpinned(uid: string): boolean };
+            handleLocalFileChange(relPath: string): Promise<void>;
+        };
+        await writeFile(path.join(docs, 'a.txt'), 'a');
+        drive.duringUploadRead(async () => {
+            await rm(path.join(docs, 'Sub'), { recursive: true });
+            await handleLocalFileChange.call(engine, 'Sub'); // As the watcher does
+            expect(policy.isMarkedUnpinned(drive.uid('Sub'))).toBe(true);
+        });
+        await engine.reconcileNow();
+        await passed();
+        expect(existsSync(path.join(docs, 'Sub'))).toBe(false);
+        expect(policy.isMarkedUnpinned(drive.uid('Sub'))).toBe(true);
+        expect(drive.calls.trashed).toEqual([]);
     });
 
     test('downloading files missing again brings back a folder made anew, not one the user deleted in it', async () => {

@@ -13036,6 +13036,16 @@ mod tests {
         h.frames(2);
         assert_eq!(h.app.backup.rename, None);
         assert!(h.text_at("work").is_some() && h.text_at("Save").is_none());
+
+        // Even one of the same name
+        h.app.status.account = Some(AccountInfo { email: "one@example.com".into(), ..Default::default() });
+        h.frames(2);
+        h.click(h.text_at("Rename…").unwrap());
+        h.frames(2);
+        assert_eq!(h.app.backup.rename.as_deref(), Some("work"), "kept while nothing changes");
+        h.app.status.account = Some(AccountInfo { email: "two@example.com".into(), ..Default::default() });
+        h.frames(2);
+        assert_eq!(h.app.backup.rename, None);
     }
 
     // #35: signed in to another account than the files were synced with, Home's Needs attention says so first, and

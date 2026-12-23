@@ -37,8 +37,8 @@ pub struct BackupActions {
     pub error: Option<(String, String)>,
     /// This computer's new name as typed, while Rename… is open
     pub rename: Option<String>,
-    /// The name of the computer that was typed for
-    pub rename_of: String,
+    /// The computer that was typed for, and the account it is of: two accounts can have a computer of the same name
+    pub rename_of: Option<(Option<String>, String)>,
 }
 
 /// What needs the user in one folder. While its files are missing, only that: the rest follows from it.
@@ -267,7 +267,7 @@ impl ProtonDriveNativeApp {
         let Some(folders) = self.status.backups.clone() else {
             return; // A daemon before #514
         };
-        if self.status.computer.as_deref() != Some(self.backup.rename_of.as_str()) {
+        if self.this_computer() != self.backup.rename_of {
             self.backup.rename = None; // Typed for another account's computer, or for one that is gone
         }
         let can = self.daemon_online && self.backup.working.is_none();
@@ -329,6 +329,11 @@ impl ProtonDriveNativeApp {
         }
     }
 
+    fn this_computer(&self) -> Option<(Option<String>, String)> {
+        let account = self.status.account.as_ref().map(|account| account.email.clone());
+        self.status.computer.clone().map(|name| (account, name))
+    }
+
     /// The row with this computer's name, or the field to change it. Whether the new name is to be saved.
     fn render_computer_name(&mut self, ui: &mut egui::Ui, computer: &str, can: bool) -> bool {
         let Some(mut typed) = self.backup.rename.take() else {
@@ -346,7 +351,7 @@ impl ProtonDriveNativeApp {
             });
             if open {
                 self.backup.rename = Some(computer.to_string());
-                self.backup.rename_of = computer.to_string();
+                self.backup.rename_of = self.this_computer();
             }
             return false;
         };

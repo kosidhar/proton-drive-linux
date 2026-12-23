@@ -1804,7 +1804,7 @@ export class ProtonDriveSyncEngine {
         const { missing } = this.shownMissing(expected, 'nothing was changed');
         this.stateDb.connection.transaction(() => {
             for (const name of missing.names) {
-                this.keepWhole((rel) => isWithin(rel, name) && this.stateDb.getItemByPath(rel) !== null); // Not one deleted here
+                this.stateDb.getItemsUnder(name).forEach((item) => this.keepWhole(item.nodeUid)); // Not one deleted here: it has no record
                 this.stateDb.removeItemByPath(name);
             }
         })();
@@ -1817,12 +1817,10 @@ export class ProtonDriveSyncEngine {
     }
 
     // A folder deleted from a backed-up one that stays in Proton Drive for what never was here (a Doc, say) is marked as
-    // not kept here (see trashForDeletedLocal). Those `which` tells lose the mark, so that they are synced whole again.
-    private keepWhole(which: (relPath: string) => boolean): void {
-        for (const { uid, relPath } of this.policy.unpinnedItems()) {
-            if (which(relPath)) {
-                this.policy.setPin(uid, null, false);
-            }
+    // not kept here (see trashForDeletedLocal). One that is here again loses the mark, so that it is synced whole.
+    private keepWhole(uid: string): void {
+        if (this.options.backup && this.policy.isMarkedUnpinned(uid)) {
+            this.policy.setPin(uid, null, false);
         }
     }
 
@@ -2137,10 +2135,6 @@ export class ProtonDriveSyncEngine {
             this.ownScopeId = root.treeEventScopeId;
             await this.eventsManager.subscribeDriveScope(root.treeEventScopeId);
             this.index.setRoot(root.uid);
-            if (this.options.backup) {
-                // Made anew here since: a folder that is here is synced whole
-                this.keepWhole((rel) => isFolderAt(this.localPath(rel)));
-            }
             if (this.stateDb.getMeta(PIN_ROOT_ON_FIRST_SYNC) === '1') {
                 // A fresh install syncs everything, as before
                 this.stateDb.connection.transaction(() => {
@@ -2486,6 +2480,9 @@ export class ProtonDriveSyncEngine {
         if (localInfo && remoteNode) {
             if (localInfo.isDirectory && remoteNode.type === NodeType.Folder) {
                 this.clearPendingUpload(relPath);
+                if (isFolderAt(localFullPath)) {
+                    this.keepWhole(remoteNode.uid); // Made anew here since it was deleted, and not deleted again meanwhile
+                }
                 if (!dbRecord) {
                     this.recordSynced({
                         localRelPath: relPath,
