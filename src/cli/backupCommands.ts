@@ -71,5 +71,6 @@ function printFolders(folders: BackupStatus[]): void {
     for (const folder of folders) {
         console.log(`${forTerminal(folder.path)}: ${STATES[folder.state] ?? folder.state}, ${folder.items} file(s)`);
         if (folder.lastError) console.log(`  ${forTerminal(folder.lastError)}`);
+        if (folder.waitingForRoom) console.log(`  ${folder.waitingForRoom.items} file(s) waiting to download until this computer's disk has room`);
     }
 }

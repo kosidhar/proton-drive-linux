@@ -11,7 +11,7 @@ use crate::home::{self, Tone};
 use crate::{
     action_button, action_button_named, card_frame, control_request_at, icons, settings, shown_folder, ActiveTransfer, ButtonKind,
     DaemonStatus, FilesMissing, NavTab, PendingConfirm, ProtonDriveNativeApp, WorkerCommand, BG_INPUT, DANGER_TEXT, TEXT_MUTED,
-    TEXT_PRIMARY,
+    TEXT_PRIMARY, WaitingForRoom,
 };
 
 /// One of `backups` in /api/status.
@@ -26,6 +26,7 @@ pub struct BackupFolder {
     /// Copies kept here, not uploaded, after a rename in Proton Drive to a name this computer can't use
     pub held_names: u64,
     pub files_missing: Option<FilesMissing>,
+    pub waiting_for_room: Option<WaitingForRoom>,
 }
 
 /// What the app keeps of an add, a remove, a rename or a choice about missing files: one at a time.
@@ -79,6 +80,12 @@ pub fn all_transfers(status: &DaemonStatus) -> Vec<ActiveTransfer> {
         all.extend(folder.active_transfers.iter().map(|t| ActiveTransfer { rel_path: format!("{name}/{}", t.rel_path), ..t.clone() }));
     }
     all
+}
+
+/// The downloads that wait for room on the computer's disk, a backed-up folder's included.
+pub fn waiting_for_room(status: &DaemonStatus) -> Option<WaitingForRoom> {
+    let all = status.waiting_for_room.into_iter().chain(folders(status).iter().filter_map(|f| f.waiting_for_room));
+    all.reduce(|a, b| WaitingForRoom { items: a.items + b.items, bytes: a.bytes + b.bytes })
 }
 
 /// What needs the user, folder by folder. None while another account's records hold everything, which explains it (#35).

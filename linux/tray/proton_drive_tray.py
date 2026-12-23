@@ -305,7 +305,7 @@ def problem_count(status: dict) -> int:
 
 def status_line(status: dict, now=None):
     """The tray's status line and icon, the first that applies of: signed out, paused, disk almost full, moving files,
-    what moves, problems, sync stopped, up to date. In the app's words (native-gui/src/home.rs status_summary), except
+    what moves, problems, sync stopped, waiting for disk space, up to date. In the app's words (native-gui/src/home.rs status_summary), except
     "Disk almost full", which the app says in a notice on Home rather than in its headline (#299). Never the engine's
     own action text."""
     if signed_out(status):
@@ -329,6 +329,8 @@ def status_line(status: dict, now=None):
         return "Needs attention", "protondrive-tray-error"
     if status.get("state") == "error":
         return "Sync stopped", "protondrive-tray-error"
+    if any((part.get("waitingForRoom") or {}).get("items") for part in [status, *backups]):
+        return "Waiting for disk space", "protondrive-tray-error"
     return "Up to date", "protondrive-tray-idle"
 
 

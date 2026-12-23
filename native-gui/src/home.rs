@@ -76,8 +76,28 @@ pub fn status_summary(status: &DaemonStatus, daemon_online: bool, connecting: bo
     if status.state == "error" {
         return summary("Sync stopped", Some("Check the log or try Sync now".to_string()), Tone::Attention);
     }
+    if backups::waiting_for_room(status).is_some() {
+        return summary("Waiting for disk space", Some("Everything else is up to date".to_string()), Tone::Attention);
+    }
     let detail = status.last_sync_at.map(|at| format!("Last synced {}", ago(now_ms - at)));
     summary("Up to date", detail, Tone::Ok)
+}
+
+/// What Home says of the computer's disk, if anything: that saves and opens are refused for room (#299, #343), and the
+/// downloads that wait for it (#342).
+fn disk_notice(status: &DaemonStatus) -> Option<String> {
+    let waits = backups::waiting_for_room(status).map(|w| {
+        let (files, are) = if w.items == 1 { ("file", "is") } else { ("files", "are") };
+        format!("{} {files} ({}) {are} waiting to download until there's room.", w.items, crate::format_bytes(w.bytes))
+    });
+    let full = status.disk_full.as_ref().map(|_| {
+        "Your computer's disk is almost full. Proton Drive keeps 5\u{a0}GB free on it, so files can't be saved to the drive or opened from it.".to_string()
+    });
+    match (full, waits) {
+        (Some(full), Some(waits)) => Some(format!("{full} {waits}")),
+        (None, Some(waits)) => Some(format!("{waits} Proton Drive keeps 5\u{a0}GB free on your computer's disk.")),
+        (full, None) => full,
+    }
 }
 
 /// What moves, or that nothing does yet.
@@ -901,13 +921,12 @@ impl ProtonDriveNativeApp {
             });
     }
 
-    /// While the daemon says the computer's disk is almost full (#299, #343): why files can't be saved to or opened
-    /// from the drive, and the way to make room. It has no close button: the daemon takes `diskFull` away itself, after
+    /// While the daemon says the computer's disk is almost full (#299, #343), or that downloads wait for room on it (#342):
+    /// what that means for the user's files, and the way to make room. It has no close button: the daemon takes `diskFull` away itself, after
     /// a while or once there is room.
     fn render_disk_full_notice(&mut self, ui: &mut egui::Ui) {
-        if self.status.disk_full.is_none() {
-            return;
-        }
+        let Some(text) = disk_notice(&self.status) else { return };
+        let button = if self.status.disk_full.is_some() { "Free up space… (disk almost full)" } else { "Free up space… (downloads waiting for room)" };
         ui.add_space(10.0);
         let mut free = false;
         Frame::NONE
@@ -919,11 +938,7 @@ impl ProtonDriveNativeApp {
                 ui.set_min_width(ui.available_width());
                 let notice = ui.add(
                     egui::Label::new(
-                        RichText::new(
-                            "Your computer's disk is almost full. Proton Drive keeps 5\u{a0}GB free on it, so files can't be saved to the drive or opened from it.",
-                        )
-                        .size(12.5)
-                        .color(TEXT_PRIMARY()),
+                        RichText::new(text).size(12.5).color(TEXT_PRIMARY()),
                     )
                     .wrap(),
                 );
@@ -939,7 +954,7 @@ impl ProtonDriveNativeApp {
                             crate::ButtonKind::Secondary,
                             None,
                             "Free up space…",
-                            "Free up space… (disk almost full)",
+                            button,
                             32.0,
                         )
                         .clicked()

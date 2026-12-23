@@ -440,6 +440,10 @@ export async function downloadDriveNodeToLocal(options: {
     noReplace?: boolean;
     // An app or the user waits for it (see downloadRevisionToFile)
     forApp?: boolean;
+    // Asked once it is known that something has to be downloaded, before anything is made for it: throws to refuse it
+    beforeDownload?: () => Promise<void>;
+    // Stops the download: its reason is what is thrown
+    signal?: AbortSignal;
 }): Promise<DownloadResult> {
     const { sdk, logger, remoteNode, localPath, rootDir, onProgress } = options;
 
@@ -484,6 +488,8 @@ export async function downloadDriveNodeToLocal(options: {
         }
     }
 
+    await options.beforeDownload?.();
+
     const parentDir = path.dirname(localPath);
     if (rootDir && relInRoot !== null) {
         const parentRel = path.posix.dirname(relInRoot);
@@ -493,7 +499,7 @@ export async function downloadDriveNodeToLocal(options: {
     }
 
     const tempPath = path.join(parentDir, `.proton-drive-tmp-${process.pid}-${randomUUID()}`);
-    const downloaded = await downloadRevisionToFile({ sdk, logger, remoteNode, revision, filePath: tempPath, forApp: options.forApp, onProgress });
+    const downloaded = await downloadRevisionToFile({ sdk, logger, remoteNode, revision, filePath: tempPath, forApp: options.forApp, onProgress, signal: options.signal });
     // Its time is set, and it is looked at, before it is placed: what it is then is what was downloaded. Set after, a
     // write between the placing and the setting would get the cloud's time and pass for the download (#199). Before
     // beforePlacing too: between its check that the file here is unchanged and the placing, nothing may wait, or a
@@ -569,8 +575,10 @@ export async function downloadRevisionToFile(options: {
     forApp?: boolean;
     onStart?: () => void;
     onProgress?: (downloadedBytes: number, totalBytes: number) => void;
+    // Stops the download: its reason is what is thrown
+    signal?: AbortSignal;
 }): Promise<{ sha1: string; size: number; mtimeMs: number }> {
-    const { sdk, logger, remoteNode, filePath, forApp = false, onStart, onProgress } = options;
+    const { sdk, logger, remoteNode, filePath, forApp = false, onStart, onProgress, signal } = options;
     if (isUnsupportedRemoteNode(remoteNode)) {
         throw new Error(`${quotedName(getName(remoteNode))} is a Proton Docs or Sheets document, which only opens on the web`);
     }
@@ -604,8 +612,8 @@ export async function downloadRevisionToFile(options: {
 
     let givePlaceBack: (() => void) | undefined;
     try {
-        givePlaceBack = await downloadPlaces(sdk).take({ forApp, size: revision.claimedSize ?? revision.storageSize ?? 0 });
-        const downloader = await sdk.getFileRevisionDownloader(revision.uid);
+        givePlaceBack = await downloadPlaces(sdk).take({ forApp, size: revision.claimedSize ?? revision.storageSize ?? 0 }, signal);
+        const downloader = await sdk.getFileRevisionDownloader(revision.uid, signal);
         const controller = downloader.downloadToStream(writableStream, (downloadedBytes) => {
             onProgress?.(downloadedBytes, expectedSize);
         });
@@ -623,14 +631,16 @@ export async function downloadRevisionToFile(options: {
         }
         return { sha1: expectedSha1 ?? actualSha1, size: (await lstat(filePath)).size, mtimeMs };
     } catch (error) {
-        logger.error(`Failed downloading ${quotedName(getName(remoteNode))} to ${filePath}`, error);
+        if (!signal?.aborted) {
+            logger.error(`Failed downloading ${quotedName(getName(remoteNode))} to ${filePath}`, error);
+        }
         try {
             await writer.end(); // closes the file if the stream left it open
         } catch {
             // Closed already
         }
         await unlink(filePath).catch(() => {});
-        throw error;
+        throw signal?.aborted ? signal.reason : error;
     } finally {
         givePlaceBack?.();
     }

@@ -21,7 +21,7 @@ describe('protondrive backup', () => {
     const spies: Array<{ mockRestore(): void }> = [];
 
     const docs: BackupStatus = {
-        path: '/home/me/Documents', name: 'Documents', state: 'error', lastError: 'It is missing', lastSyncAt: null, activeTransfers: [], items: 3, failedItems: 0, heldNames: 0, filesMissing: null,
+        path: '/home/me/Documents', name: 'Documents', state: 'error', lastError: 'It is missing', lastSyncAt: null, activeTransfers: [], items: 3, failedItems: 0, heldNames: 0, filesMissing: null, waitingForRoom: null,
     };
 
     beforeEach(async () => {
@@ -83,6 +83,10 @@ describe('protondrive backup', () => {
         folders = [docs];
         expect(await run('list')).toBe(0);
         expect(out.slice(1)).toEqual(['/home/me/Documents: Needs attention, 3 file(s)', '  It is missing']);
+        folders = [{ ...docs, state: 'idle', lastError: null, waitingForRoom: { items: 2, bytes: 9 } }];
+        out = [];
+        expect(await run('list')).toBe(0);
+        expect(out.at(-1)).toBe("  2 file(s) waiting to download until this computer's disk has room");
     });
 
     test('says why a folder is refused, how it is used, and that the daemon is needed', async () => {

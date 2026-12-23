@@ -127,6 +127,18 @@ Sheets icon. A double-click opens it at docs.proton.me in your browser.
 The **Trash** button on the app's Home and in Settings › Account, and **Open Proton Drive Trash** in the tray menu,
 open the Proton Drive trash in your browser, where you can restore items.
 
+## When this computer's disk is nearly full
+
+Proton Drive always leaves 5 GB free on the disk its files are on:
+
+- **Files it downloads by itself wait:** those you keep on this device, and newer versions of files you have here. A file
+  that would leave less than 5 GB stays as it was, and Home says how many wait. They download by themselves within a few
+  minutes of there being room. Smaller files that fit still come down.
+- **Saving to the drive, and opening online-only files,** is refused with "No space left on device".
+- **To make room,** choose **Free up space…** on Home, or on a file or folder.
+
+If the disk fills up during a download, that download stops, leaves nothing behind, and is tried again after half an hour.
+
 ## Large files
 
 An online-only file of 64 MB or more, a film or a disk image say, opens at once in most apps, and its parts come down as

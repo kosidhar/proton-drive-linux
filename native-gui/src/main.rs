@@ -409,6 +409,9 @@ struct DaemonStatus {
     /// clears it itself. Older daemons send none.
     #[serde(default)]
     disk_full: Option<DiskFull>,
+    /// The downloads of the sync that wait for room on the computer's disk (#342); older daemons send none
+    #[serde(default)]
+    waiting_for_room: Option<WaitingForRoom>,
     /// Where the daemon keeps the session: "keyring" or "file" (#537); absent from older daemons, and null signed out
     #[serde(default)]
     session_storage: Option<String>,
@@ -432,6 +435,13 @@ struct DaemonStatus {
 struct DiskFull {
     #[allow(dead_code)] // Home only shows the notice while it is there; the daemon decides when it ends
     refused_at: i64,
+}
+
+/// `waitingForRoom` in /api/status, and in each of its `backups`: how many files, and the bytes they need together.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+struct WaitingForRoom {
+    items: u64,
+    bytes: u64,
 }
 
 /// What is missing while the daemon holds because the files are missing from the folder (`filesMissing` in
@@ -8621,6 +8631,31 @@ mod tests {
     }
 
     #[test]
+    fn downloads_that_wait_for_room_are_told_of_with_the_way_to_make_some() {
+        const GB: u64 = 1024 * 1024 * 1024;
+        let docs = |waiting| backups::BackupFolder { path: "/home/u/Documents".into(), state: "idle".into(), waiting_for_room: waiting, ..Default::default() };
+        let one = "1 file (2.0 GB) is waiting to download until there's room. Proton Drive keeps 5\u{a0}GB free on your computer's disk.";
+        let mut h = home_with(|s| s.waiting_for_room = Some(WaitingForRoom { items: 1, bytes: 2 * GB }));
+        assert!(h.text_at(one).is_some());
+        assert!(h.text_at("Waiting for disk space").is_some());
+        assert!(h.text_at("Up to date").is_none());
+        assert!(h.text_at(DISK_FULL_NOTICE).is_none(), "nothing was refused");
+        let buttons = h.text_at_all("Free up space…");
+        assert_eq!(buttons.len(), 2);
+        assert_eq!(h.nodes_named("Free up space… (downloads waiting for room)").len(), 1);
+        h.click(buttons[0]);
+        assert_eq!(h.app.pending_confirm, Some(PendingConfirm::FreeAll { rel_path: String::new(), marks: Marks::Unknown }));
+
+        // Those of the backed-up folders too, and with a save or an open refused, both are said
+        let h = home_with(|s| {
+            s.waiting_for_room = Some(WaitingForRoom { items: 1, bytes: 2 * GB });
+            s.backups = Some(vec![docs(None), docs(Some(WaitingForRoom { items: 2, bytes: GB }))]);
+            s.disk_full = Some(DiskFull { refused_at: 1_700_000_000_000 });
+        });
+        assert!(h.text_at(&format!("{DISK_FULL_NOTICE} 3 files (3.0 GB) are waiting to download until there's room.")).is_some());
+    }
+
+    #[test]
     fn no_notice_without_disk_full() {
         let h = home_with(|_| {});
         assert!(h.text_at(DISK_FULL_NOTICE).is_none());
@@ -8660,6 +8695,8 @@ mod tests {
         let new: Result<DaemonStatus, _> = serde_json::from_str(&format!(r#"{base},"diskFull":{{"refusedAt":5}}}}"#));
         assert_eq!(old.unwrap().disk_full, None);
         assert_eq!(new.unwrap().disk_full, Some(DiskFull { refused_at: 5 }));
+        let waits: DaemonStatus = serde_json::from_str(&format!(r#"{base},"waitingForRoom":{{"items":2,"bytes":7}}}}"#)).unwrap();
+        assert_eq!(waits.waiting_for_room, Some(WaitingForRoom { items: 2, bytes: 7 }));
     }
 
     #[test]
