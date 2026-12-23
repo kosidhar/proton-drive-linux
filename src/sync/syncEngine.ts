@@ -752,6 +752,9 @@ export class ProtonDriveSyncEngine {
             diskFree?: (dir: string) => Promise<number>;
             // A folder backed up under this computer (#514), in place of My files and the Proton Drive folder
             backup?: BackupRoot;
+            // The engines of the other synced folders: all are told of every change to the user's cloud files, and one
+            // that is only another's is left to it (see isAnothers)
+            otherEngines?: () => Iterable<{ knowsNode(uid: string): boolean }>;
             // For tests: the clock a timed pause is timed by, and how its end is scheduled (see setPaused)
             pauseClock?: {
                 now?: () => number;
@@ -4442,10 +4445,29 @@ export class ProtonDriveSyncEngine {
         }
     }
 
+    // Whether a node is one of this engine's: its root, or one it lists or has a record of
+    knowsNode(uid: string): boolean {
+        return this.rootNode?.uid === uid || this.index.getByUid(uid) !== null || this.stateDb.getItemByNodeUid(uid) !== null;
+    }
+
+    // Whether a change is only of another synced folder (#514): nothing of it here, and something of it there. One that no
+    // engine knows (new in a folder not listed yet) is looked at by all, and a move between two by both.
+    private isAnothers(event: DriveEvent): boolean {
+        const others = this.options.otherEngines?.();
+        if (!others || !('nodeUid' in event)) {
+            return false;
+        }
+        const uids = [event.nodeUid, ...('parentNodeUid' in event && event.parentNodeUid ? [event.parentNodeUid] : [])];
+        return !uids.some((uid) => this.knowsNode(uid)) && [...others].some((other) => uids.some((uid) => other.knowsNode(uid)));
+    }
+
     private async handleRemoteDriveEvent(event: DriveEvent): Promise<void> {
         // Another tree's (a sharer's, followed for Shared with me): nothing of it is in My files (#655). Account-wide
         // events (the core scope: what is shared with the user) are the sync's as before
         if (this.ownScopeId && event.treeEventScopeId !== this.ownScopeId && event.treeEventScopeId !== CORE_SCOPE_ID) {
+            return;
+        }
+        if (this.isAnothers(event)) {
             return;
         }
         // Counted as soon as it comes in, whatever is done with it: Proton Drive changed, so no listing fetched before it

@@ -20,6 +20,9 @@ export class Manager {
         photos: new Map<string, EventSubscription>(),
     };
 
+    // Subscriptions being made: the engines of several synced folders ask for the same scope at once (#514)
+    private readonly subscribing = new Map<string, Promise<void>>();
+
     private processingEvents = new Set<Promise<void>>();
     private externalListeners = new Set<(context: EventsContext, event: DriveEvent) => void | Promise<void>>();
 
@@ -86,10 +89,20 @@ export class Manager {
             await this.subscribeCoreEvents();
             return;
         }
-        await this.subscribeVolumeForSdk(sdkContext, scopeId, sdk);
+        await this.once(`${sdkContext}:${scopeId}`, () => this.subscribeVolumeForSdk(sdkContext, scopeId, sdk));
     }
 
-    private async subscribeCoreEvents(): Promise<void> {
+    private once(key: string, subscribe: () => Promise<void>): Promise<void> {
+        const running = this.subscribing.get(key) ?? subscribe().finally(() => this.subscribing.delete(key));
+        this.subscribing.set(key, running);
+        return running;
+    }
+
+    private subscribeCoreEvents(): Promise<void> {
+        return this.once(CORE_TREE_EVENT_SCOPE_ID, () => this.subscribeCore());
+    }
+
+    private async subscribeCore(): Promise<void> {
         if (this.coreSubscription) {
             return;
         }
