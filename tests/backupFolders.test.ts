@@ -247,6 +247,7 @@ describe('backed-up folders', () => {
         Object.assign(drive.sdk, { getMyFilesRootFolder: async () => root });
         await backups.start();
         for (const engine of backups.engines()) await engine.reconcileNow();
+        await settled(); // The pass asked for is only queued while the one of the start runs (#772)
         expect(backups.list()).toMatchObject([{ state: 'error', lastError: expect.stringContaining('another Proton account') }]);
         expect(existsSync(path.join(docs, 'a.txt'))).toBe(true);
         expect(drive.calls.trashed).toEqual([]);
