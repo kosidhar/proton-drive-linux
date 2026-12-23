@@ -10,7 +10,7 @@ import {
     type DriveEvent,
     DriveEventType,
     type NodeEntity,
-    NodeType,
+    NodeType, NodeWithSameNameExistsValidationError,
     type ProtonDriveClient,
     RateLimitedError,
     ValidationError,
@@ -12617,6 +12617,145 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
                 Object.assign(d.nodes.get('vol~OnlyDocs/Notes')!, { mediaType: 'application/vnd.proton.doc' });
                 await d.engine.reconcileNow();
             };
+
+            // #763: here the document is Plan.protondoc, so Plan looks free
+            describe("an item here with a document's name", () => {
+                const TAKEN = 'Proton Drive has a document called "Plan" in the same place. Rename one of them';
+                const said = () => stateDb.listActivity(100).filter((a) => a.action === 'error').map((a) => [a.localRelPath, a.details]);
+                let asked = 0;
+                const withPlan = async (d: ReturnType<typeof setup>, asFolder: boolean) => {
+                    await withDocs(d);
+                    asked = 0;
+                    const createFolder = (d.sdk as any).createFolder.bind(d.sdk);
+                    (d.sdk as any).createFolder = async (parent: NodeEntity | string, name: string) => {
+                        asked += name === 'Plan' ? 1 : 0;
+                        const holder = d.named(typeof parent === 'string' ? parent : parent.uid, name)[0];
+                        if (holder) throw new NodeWithSameNameExistsValidationError('An item with that name already exists', 2500, holder.uid);
+                        return createFolder(parent, name);
+                    };
+                    if (asFolder) {
+                        await mkdir(d.local('Docs/Plan'), { recursive: true });
+                        await writeFile(d.local('Docs/Plan/film.mov'), 'film');
+                        await writeFile(d.local('Docs/Plan/notes.txt'), 'notes');
+                    } else {
+                        await mkdir(d.local('Docs'), { recursive: true });
+                        await writeFile(d.local('Docs/Plan'), 'mine');
+                    }
+                };
+                const look = (d: ReturnType<typeof setup>, rel: string) => (d.engine as any).handleLocalFileChange(rel);
+                const planStays = (d: ReturnType<typeof setup>) => {
+                    expect(d.calls.trashed).toEqual([]);
+                    expect(d.nodes.get('vol~Docs/Plan')).toMatchObject({ mediaType: 'application/vnd.proton.doc', name: { value: 'Plan' } });
+                };
+
+                test('a folder is reported at once, once, and it and what is in it show as failed', async () => {
+                    const d = setup();
+                    await withPlan(d, true);
+                    await look(d, 'Docs/Plan/film.mov');
+                    await look(d, 'Docs/Plan/notes.txt');
+                    expect(asked).toBe(1); // not once for each of the thousands of files a folder may hold
+                    await look(d, 'Docs/Plan');
+                    expect(said()).toEqual([['Docs/Plan', `Could not sync: ${TAKEN}`]]);
+                    expect(d.engine.itemStates('Docs')!.children['Plan']).toEqual({ availability: 'downloaded', transfer: 'error' });
+                    expect(d.engine.itemStates('')!.children['Docs']!.transfer).toBe('error');
+                    const inside = d.engine.itemStates('Docs/Plan')!;
+                    expect(inside.self!.transfer).toBe('error');
+                    expect(Object.values(inside.children).map((c) => c!.transfer)).toEqual(['error', 'error']);
+                    planStays(d);
+                });
+
+                test.each([true, false])('a sync pass reports it too, every time in its status and once in the activity (folder: %p)', async (asFolder) => {
+                    const d = setup();
+                    await withPlan(d, asFolder);
+                    for (let i = 0; i < 2; i++) {
+                        await d.engine.reconcileNow();
+                        expect(d.engine.getStatus()).toMatchObject({ state: 'error', lastError: `Could not sync Docs/Plan: ${TAKEN}` });
+                    }
+                    expect(said()).toEqual([['Docs/Plan', `Could not sync: ${TAKEN}`]]);
+                    expect(d.engine.itemStates('Docs')!.children['Plan']!.transfer).toBe('error');
+                    expect(d.calls.uploads).toEqual([]);
+                    planStays(d);
+                });
+
+                test('an empty folder shows as failed, and no longer once it is gone', async () => {
+                    const d = setup();
+                    await withPlan(d, true);
+                    await rm(d.local('Docs/Plan/film.mov'));
+                    await rm(d.local('Docs/Plan/notes.txt'));
+                    await look(d, 'Docs/Plan');
+                    expect(d.engine.itemStates('Docs/Plan')).toEqual({ self: { availability: 'downloaded', transfer: 'error' }, children: {} });
+                    await rm(d.local('Docs/Plan'), { recursive: true });
+                    expect(d.engine.itemStates('')!.children['Docs']!.transfer).toBeNull();
+                });
+
+                test('nothing put in its place later shows as failed, nor waits for a sync pass', async () => {
+                    const d = setup();
+                    await withPlan(d, true);
+                    await look(d, 'Docs/Plan/film.mov');
+                    await d.engine.renameItem('Docs/Plan', 'Docs/Films');
+                    d.moveInCloud('vol~Docs/Plan', 'Old plan');
+                    await mkdir(d.local('Docs/Plan'));
+                    await writeFile(d.local('Docs/Plan/new.txt'), 'new');
+                    expect(d.engine.itemStates('Docs')!.children['Plan']!.transfer).toBe('syncing');
+                    await look(d, 'Docs/Plan/new.txt');
+                    expect(d.calls.uploads).toContain('Docs/Plan/new.txt');
+                });
+
+                test('deleted here, what is made in its place later is not taken for it', async () => {
+                    const d = setup();
+                    await withPlan(d, true);
+                    await look(d, 'Docs/Plan');
+                    await rm(d.local('Docs/Plan'), { recursive: true });
+                    await look(d, 'Docs/Plan');
+                    await mkdir(d.local('Docs/Plan'));
+                    expect(d.engine.itemStates('Docs')!.children['Plan']!.transfer).toBe('syncing');
+                    planStays(d);
+                });
+
+                test('uploaded by a look, it no longer shows as failed', async () => {
+                    const d = setup();
+                    await withPlan(d, false);
+                    await look(d, 'Docs/Plan');
+                    d.moveInCloud('vol~Docs/Plan', 'Old plan');
+                    await look(d, 'Docs/Plan');
+                    expect(d.calls.uploads).toEqual(['Docs/Plan']);
+                    expect(d.engine.itemStates('Docs')!.children['Plan']!.transfer).toBeNull();
+                });
+
+                test('a file is reported at once', async () => {
+                    const d = setup();
+                    await withPlan(d, false);
+                    await look(d, 'Docs/Plan');
+                    expect(said()).toEqual([['Docs/Plan', `Could not sync: ${TAKEN}`]]);
+                    expect(d.calls.uploads).toEqual([]);
+                    planStays(d);
+                });
+
+                test('renamed here, it uploads, and nothing shows as failed any more', async () => {
+                    const d = setup();
+                    await withPlan(d, true);
+                    await look(d, 'Docs/Plan/film.mov');
+                    await d.engine.renameItem('Docs/Plan', 'Docs/Films');
+                    await d.engine.reconcileNow();
+                    expect(d.calls.uploads.sort()).toEqual(['Docs/Films/film.mov', 'Docs/Films/notes.txt']);
+                    expect(d.engine.getStatus()).toMatchObject({ state: 'idle', lastError: null });
+                    expect(d.engine.itemStates('')!.children['Docs']!.transfer).toBeNull();
+                    planStays(d);
+                });
+
+                test('once the document is renamed in Proton Drive, it uploads at the next pass', async () => {
+                    const d = setup();
+                    await withPlan(d, true);
+                    await d.engine.reconcileNow();
+                    d.moveInCloud('vol~Docs/Plan', 'Old plan');
+                    await d.engine.reconcileNow();
+                    expect(d.calls.uploads.sort()).toEqual(['Docs/Plan/film.mov', 'Docs/Plan/notes.txt']);
+                    expect(d.engine.getStatus()).toMatchObject({ state: 'idle', lastError: null });
+                    expect(d.engine.itemStates('')!.children['Docs']!.transfer).toBeNull();
+                    await look(d, 'Docs/Plan/film.mov');
+                    expect(d.calls.trashed).toEqual([]);
+                });
+            });
 
             test('in virtual mode a folder lists its documents as read-only placeholders', async () => {
                 const d = setup();

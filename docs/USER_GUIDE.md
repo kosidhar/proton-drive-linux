@@ -111,6 +111,8 @@ Sheets icon. A double-click opens it at docs.proton.me in your browser.
 - **Deleting a folder that holds one:** a permanent delete (`rm -r`, Shift+Delete) is refused. **Move to Trash**
   moves the folder, documents included, to the Proton Drive trash.
 - **Where they appear:** only in the virtual drive, so not in a plain folder or the Flatpak build.
+- **Their names are taken:** a document shown as `Notes.protondoc` is called `Notes` in Proton Drive, so a folder or
+  file called `Notes` beside it can't upload. It shows as failed until you rename one of them.
 
 ## Deleting files
 
