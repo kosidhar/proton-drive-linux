@@ -23,6 +23,7 @@ import { versionsRoute } from './versionsRoutes';
 import type { SharedEdits } from './sharedEdits';
 import type { SharedWithMeService } from './sharedWithMe';
 import { SHARED_ROOT_NAME, sharedRootName, type SharedDrive, type SharedEntry } from './sharedDrive';
+import type { Streams } from './streams';
 import type { ShareService } from './shareService';
 import type { DriveMoveAction } from './vfsSupervisor';
 
@@ -94,6 +95,8 @@ export interface ControlServerOptions {
     // the top of the backing store, which keep theirs against the folder as the engine's do
     sharedDrive?: SharedDrive;
     localTopNames?: () => string[];
+    // Large online-only files read in parts (#516): without it, every file is opened whole
+    streams?: Pick<Streams, 'open' | 'read'>;
     // Editing items shared with Editor access (#635): without it, the folder is read-only
     sharedEdits?: SharedEdits;
     // The setting that shows the folder (#638): without it, the folder is shown
@@ -242,7 +245,9 @@ function topListing(opts: ControlServerOptions, since: number): Array<VfsEntry |
 // the top); each answers { entries } or { ok: true }, or 400 { error, code }. The helper's notices of files open for
 // writing, POST /vfs/writing and /vfs/closed, and of writes refused for room, POST /vfs/refused, answer as driveNotice
 // says. Paths in the Shared with me folder (#629) go to its service: a hydrate there answers { ok: true, path }, the
-// cached file to open, and a rename, delete or truncate EROFS.
+// cached file to open, and a rename, delete or truncate EROFS. POST /vfs/stream {path, opener?} (#516) answers { ok: true,
+// stream, size } for a file to read in parts with POST /vfs/stream/read {stream, offset}, which answers { ok: true, path,
+// start, length }, the part that holds the offset; or { ok: true, whole: true } for one to hydrate.
 async function driveRoute(req: Request, route: string, opts: ControlServerOptions, since: number): Promise<Response> {
     const { engine } = opts;
     if (route === '/vfs/children') {
@@ -288,6 +293,16 @@ async function driveRoute(req: Request, route: string, opts: ControlServerOption
                 await engine.hydrate(body.path, { opener });
                 break;
             }
+            case '/vfs/stream': {
+                if (typeof body.path !== 'string') return driveError(new Error('Missing path'));
+                const opener = typeof body.opener === 'string' && body.opener.length > 0 && body.opener.length <= 64 ? body.opener : undefined;
+                if (!opts.streams || sharedPath(body.path, opts)) return Response.json({ ok: true, whole: true });
+                return Response.json({ ok: true, ...(await opts.streams.open(body.path, opener)) });
+            }
+            case '/vfs/stream/read':
+                if (typeof body.stream !== 'string' || typeof body.offset !== 'number') return driveError(new Error('Missing stream or offset'));
+                if (!opts.streams) return driveError(new Error('Nothing is read in parts here'));
+                return Response.json({ ok: true, ...(await opts.streams.read(body.stream, body.offset)) });
             case '/vfs/rename':
                 if (typeof body.from !== 'string' || typeof body.to !== 'string') {
                     return driveError(new Error('Missing from or to'));
@@ -404,6 +419,8 @@ async function driveNotice(route: string, body: Record<string, unknown> | null, 
 const DRIVE_ROUTES: readonly string[] = [
     '/vfs/children',
     '/vfs/hydrate',
+    '/vfs/stream',
+    '/vfs/stream/read',
     '/vfs/rename',
     '/vfs/delete',
     '/vfs/truncate',

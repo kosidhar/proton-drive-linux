@@ -6526,6 +6526,40 @@ export class ProtonDriveSyncEngine {
         return run;
     }
 
+    // Tells the user that a file an app opened couldn't come from Proton Drive
+    openFailed(rel: string, cause: unknown, message = messageOf(cause)): void {
+        const name = path.posix.basename(rel);
+        sendDesktopNotification({
+            title: `Couldn't open ${name}`,
+            body:
+                cause instanceof ConnectionError || cause instanceof AbortError
+                    ? `${name} can't be downloaded while Proton Drive is unreachable. Try again once you are back online.`
+                    : `${name} could not be downloaded: ${message}`,
+            urgency: 'normal',
+            enabled: this.stateDb.getSettings().notificationsEnabled,
+        });
+    }
+
+    // The file an app may read in parts as they come (#516): its entry, or null when it is to be opened whole, as hydrate
+    // does: here already, on its way here, or marked Always keep on this device. Refuses what hydrate refuses.
+    async streamable(relPath: string, opts: { opener?: string } = {}): Promise<{ rel: string; uid: string; size: number } | null> {
+        if (opts.opener !== undefined && this.stateDb.getSettings().blockedApps.includes(opts.opener)) {
+            throw new DriveOpError('EACCES', `Blocked: ${opts.opener}`);
+        }
+        this.refuseWhileHeld();
+        this.refuseWhileFilesGone();
+        const rel = normalizeDrivePath(relPath);
+        this.refusePlaceholder(rel);
+        if (this.symlinkIn(rel) !== null || this.hydrations.has(rel) || (await this.existsLocally(rel))) {
+            return null;
+        }
+        const { uid, size } = this.hydratableEntry(rel);
+        if (!this.auth.isLoggedIn()) {
+            throw new DriveOpError('EIO', 'Sign in to Proton Drive to download it');
+        }
+        return this.policy.isPinned(rel) ? null : { rel, uid, size };
+    }
+
     // A download began for this app, in My files or the drive's Shared with me folder: one app downloading many files in a
     // minute is noticed (#632)
     countDownload(opener: string | undefined): void {
@@ -6602,16 +6636,7 @@ export class ProtonDriveSyncEngine {
             // A download that failed (not a refusal: hidden, not there, or not a file)
             if (failure.code === 'EIO' && !failure.message.startsWith('Not a file:')) {
                 this.logger.warn(`Could not download ${rel} for an app to open it: ${failure.message}`);
-                const cause = failure.cause ?? error;
-                sendDesktopNotification({
-                    title: `Couldn't open ${name}`,
-                    body:
-                        cause instanceof ConnectionError || cause instanceof AbortError
-                            ? `${name} can't be downloaded while Proton Drive is unreachable. Try again once you are back online.`
-                            : `${name} could not be downloaded: ${failure.message}`,
-                    urgency: 'normal',
-                    enabled: this.stateDb.getSettings().notificationsEnabled,
-                });
+                this.openFailed(rel, failure.cause ?? error, failure.message);
             }
             throw failure;
         } finally {

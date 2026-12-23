@@ -35,6 +35,7 @@ import { controlSocketDirProblem, daemonRunning, MOVING_FILES_MESSAGE, pendingMo
 import { defaultControlSocketPath } from '../daemon/controlServer';
 import { migrateExcludedFolders } from '../sync/availabilityMigration';
 import { forgetSharedCache } from '../daemon/sharedDrive';
+import { forgetStreamCache } from '../daemon/streams';
 import { backingDirFor } from '../sync/driveMode';
 import { formatBytes, ProtonDriveSyncEngine } from '../sync/syncEngine';
 import { SyncStateDatabase } from '../sync/syncStateDb';
@@ -435,6 +436,7 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
                 });
                 // Maybe another account: what was shared with the one before leaves this computer (#630)
                 await forgetSharedCache(runtime.config.appDir);
+                await forgetStreamCache(runtime.config.appDir);
                 const saved = runtime.credentials.sessionLocation();
                 console.log(
                     saved?.storage === 'file'
@@ -448,6 +450,7 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
                 await runtime.auth.logout();
                 await runtime.clearCaches();
                 await forgetSharedCache(runtime.config.appDir);
+                await forgetStreamCache(runtime.config.appDir);
                 console.log('Signed out and cleared local caches.');
                 return;
             }

@@ -35,6 +35,7 @@ import { pauseRoute } from './pauseRoute';
 import { withAvailability } from './remoteListing';
 import { isTrustedLocalRequest } from './requestGuard';
 import { createSharedDrive, refreshingShared, sharedCacheDir, sharedRootName, sharedWorkDir, sweepAndTell, withDrivePaths } from './sharedDrive';
+import { createStreams, streamCacheDir } from './streams';
 import { createSharedEdits, currentNode, withPendingEdits } from './sharedEdits';
 import { createSharedWithMeService, redactingLogger } from './sharedWithMe';
 import { createShareService, ShareError } from './shareService';
@@ -209,6 +210,16 @@ export async function startSyncDaemon(options: {
             void runtime.eventsManager.subscribeDriveScope(scope).catch((e: unknown) => runtime.logger.warn(`Shared with me: a share's changes can't be followed: ${String(e)}`));
         },
     });
+    // Large online-only files read in parts (#516), in a cache of their own; what a daemon before left there goes
+    const streams = createStreams({
+        sdk: runtime.sdk,
+        engine,
+        cacheDir: streamCacheDir(appDir),
+        freeBytes,
+        logger: redactingLogger(runtime.logger),
+    });
+    const clearStreams = () => streams.clear().catch((e: unknown) => runtime.logger.warn(`Emptying the cache of streamed files failed: ${String(e)}`));
+    await clearStreams();
     // The names at the top of the backing store: one only here keeps its name against the folder too
     const localTopNames = () => {
         try {
@@ -469,6 +480,7 @@ export async function startSyncDaemon(options: {
                 await Promise.all([engine.stop(), backupsStopped]);
                 // What was shared with the account before goes too, listings and files (#630)
                 await sharedDrive.clearCache().catch((e: unknown) => runtime.logger.warn(`Shared with me: emptying the cache failed: ${String(e)}`));
+                await clearStreams();
                 await runtime.eventsManager.startSubscriptions();
                 stateDb.logActivity({
                     action: 'auth',
@@ -506,6 +518,7 @@ export async function startSyncDaemon(options: {
         // What was shared with this account leaves this computer with it; unsent edits go to Downloads first (#635)
         await rescueEdits();
         await sharedDrive.clearCache().catch((e: unknown) => runtime.logger.warn(`Shared with me: emptying the cache failed: ${String(e)}`));
+        await clearStreams();
         cachedAccount = null;
         engine.stateEvents.reset(); // the file manager's emblems start over
         stateDb.logActivity({
@@ -805,6 +818,7 @@ export async function startSyncDaemon(options: {
                     () => sharedDrive.topNames(),
                 ),
                 sharedDrive,
+                streams,
                 sharedEdits,
                 localTopNames,
                 // Hidden: what was downloaded from it goes, as nothing opens from it any more (#638)

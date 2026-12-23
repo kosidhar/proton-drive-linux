@@ -36,6 +36,7 @@ export function controlServerOptions(deps: {
     versions?: ControlServerOptions['versions'];
     backups?: BackupSource & Pick<BackupFolders, 'sync' | 'folders' | 'onChange'>;
     sharedDrive?: ControlServerOptions['sharedDrive'];
+    streams?: ControlServerOptions['streams'];
     localTopNames?: ControlServerOptions['localTopNames'];
     sharedEdits?: ControlServerOptions['sharedEdits'];
     onSharedInDriveChanged?: (on: boolean) => void;
@@ -53,6 +54,7 @@ export function controlServerOptions(deps: {
         shareSignedIn: deps.shareSignedIn,
         shareLog: deps.shareLog,
         sharedDrive: deps.sharedDrive,
+        streams: deps.streams,
         localTopNames: deps.localTopNames,
         sharedEdits: deps.sharedEdits,
         sharedInDrive: () => stateDb.getSettings().sharedInDrive,
