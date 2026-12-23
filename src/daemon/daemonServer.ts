@@ -449,7 +449,7 @@ export async function startSyncDaemon(options: {
         });
 
         // Run authViaWeb in background and resolve signInUrl as soon as ready
-        void runtime.auth
+        const signingIn = runtime.auth
             .authViaWeb((signInUrl) => {
                 void openBrowserUrl(signInUrl).then((r) => {
                     if (!r.ok) {
@@ -480,14 +480,16 @@ export async function startSyncDaemon(options: {
                     enabled: stateDb.getSettings().notificationsEnabled,
                 });
                 await engine.start({ backgroundInitialReconcile: true });
-                void backups.start();
                 void refreshAccountInfo(true);
                 void fetchRemotePathItems('/my-files').catch(() => {});
                 ensureSystemTrayIndicator();
             })
             .catch((err: unknown) => {
                 runtime.logger.error('Web authentication failed', err);
-            });
+            })
+            // Whatever came of it: stopped above, they go on with the account signed in to
+            .then(() => backups.goOn());
+        backups.signingIn(signingIn);
 
         const signInUrl = await Promise.race([
             signInUrlPromise,

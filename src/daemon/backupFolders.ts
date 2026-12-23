@@ -94,7 +94,8 @@ export class BackupFolders {
     private readonly failed = new Map<string, string>(); // folders whose records couldn't be opened, and why
     private changing: Promise<unknown> = Promise.resolve(); // adds and removes, one at a time
     private adding: string | null = null; // the folder being added, which nothing else may take meanwhile
-    private stopped = false; // signing in or out, until start(): what an add looked up can be another account's by then
+    private stopped = false; // signed out, or signing in, until start(): what an add looked up can be another account's by then
+    private signIns = 0; // under way (see signingIn)
     private stops = 0;
     private closed = false;
 
@@ -119,10 +120,23 @@ export class BackupFolders {
         await Promise.allSettled(this.engines().map((engine) => engine.start({ backgroundInitialReconcile: true })));
     }
 
+    // Starts them again if they were stopped and an account is signed in to
+    goOn(): void {
+        if (this.stopped && !this.closed && this.deps.auth.isLoggedIn()) void this.start();
+    }
+
     async stop(): Promise<void> {
         this.stopped = true;
         this.stops += 1;
         await Promise.allSettled(this.engines().map((engine) => engine.stop()));
+    }
+
+    // A sign-in, until it is over: the session changes to the new account, which can be another one, some time before it is
+    // told. What is synced goes on until stop(); a folder being added is not, nor any other.
+    signingIn(signIn: Promise<unknown>): void {
+        this.signIns += 1;
+        this.stops += 1;
+        void signIn.catch(() => {}).then(() => (this.signIns -= 1));
     }
 
     // For the shutdown: what is under way gets waitMs to finish, an add or a remove first. Records something still writes to
@@ -183,6 +197,8 @@ export class BackupFolders {
     // Backs a folder up: finds or makes this computer and the folder's cloud folder, then syncs, merging both sides
     add(input: string): Promise<BackupStatus> {
         return this.oneAtATime(async () => {
+            if (this.stopped && !this.deps.auth.isLoggedIn()) throw new BackupRefused('Sign in to Proton Drive first');
+            if (this.stopped || this.signIns > 0) throw new BackupRefused('Proton Drive is signing in or out: try again in a moment');
             const { deps } = this;
             const dir = canonicalPath(resolveSyncDirInput(input));
             const mountinfo = (deps.mountinfo ?? readMountInfo)();
@@ -197,6 +213,10 @@ export class BackupFolders {
             this.adding = dir; // At once: the Proton Drive folder can't start moving there while this looks things up
             const { stops } = this;
             const accountRoot = (await deps.sdk.getMyFilesRootFolder()).uid;
+            // The SDK keeps the root of the first account it saw; asked of Proton Drive itself, another account has none
+            if ((await deps.freshNode(accountRoot)) === null) {
+                throw new BackupRefused('Proton Drive was signed in to another account: quit and restart it, then add the folder');
+            }
             // All of it in one account, the one signed in to now, before anything of it is saved
             const checkAccount = async () => {
                 const same = stops === this.stops && (await deps.sdk.getMyFilesRootFolder()).uid === accountRoot;
@@ -263,7 +283,7 @@ export class BackupFolders {
 
     private oneAtATime<T>(work: () => Promise<T>): Promise<T> {
         const run = this.changing.then(async () => {
-            if (this.closed || this.stopped) throw new BackupRefused('Proton Drive is signing in or out, or quitting: try again in a moment');
+            if (this.closed) throw new BackupRefused('Proton Drive is quitting: try again once it runs');
             try {
                 return await work();
             } finally {

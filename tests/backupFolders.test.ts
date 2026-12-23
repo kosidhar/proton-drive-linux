@@ -318,6 +318,41 @@ describe('backed-up folders', () => {
         expect(stateDb.getMeta(BACKUP_FOLDERS)).toBeNull();
     });
 
+    test('while signing in, until that is over, no folder is added: the session can change to another account any moment', async () => {
+        const docs = await folder('Documents', { 'a.txt': 'a' });
+        let signedIn!: () => void;
+        whileAdding(() => backups.signingIn(new Promise<void>((resolve) => (signedIn = resolve))));
+        await expect(backups.add(docs)).rejects.toThrow(BackupRefused);
+        await expect(backups.add(docs)).rejects.toThrow('try again');
+        expect(backups.list()).toEqual([]);
+        signedIn();
+        await Bun.sleep(1);
+        await backups.add(docs);
+        expect(backups.paths()).toEqual([docs]);
+    });
+
+    test("a root that is not this session's, as the SDK keeps the first account's, is not backed up to", async () => {
+        const docs = await folder('Documents');
+        const root = drive.nodes.get(drive.root.uid)!;
+        drive.nodes.delete(drive.root.uid); // Proton Drive has no such folder for the account signed in to now
+        await expect(backups.add(docs)).rejects.toThrow('restart');
+        expect(devices).toEqual([]);
+        drive.nodes.set(root.uid, root);
+        await backups.add(docs);
+    });
+
+    test('signed out, a folder can still be removed from backup', async () => {
+        const docs = await folder('Documents', { 'a.txt': 'a' });
+        await backups.add(docs);
+        await settled();
+        await backups.stop();
+        await backups.remove(docs);
+        expect(backups.list()).toEqual([]);
+        expect(readdirSync(path.join(home, 'app', 'backups'))).toEqual([]);
+        expect(existsSync(path.join(docs, 'a.txt'))).toBe(true);
+        expect(drive.calls.trashed).toEqual([]);
+    });
+
     test('quitting waits for a folder being added or removed, and takes no other', async () => {
         const docs = await folder('Documents', { 'a.txt': 'a' });
         await backups.add(docs);
@@ -390,6 +425,7 @@ describe('backed-up folders', () => {
         const [mine, sdk] = [devices, drive.sdk as unknown as Record<string, unknown>];
         const myRoot = sdk.getMyFilesRootFolder;
         const other = makeMockNode({ uid: 'vol~other-root', parentUid: undefined, nameStr: 'root', type: NodeType.Folder });
+        drive.nodes.set(other.uid, other);
         sdk.getMyFilesRootFolder = async () => other;
         devices = [];
         await backups.add(await folder('Work'));

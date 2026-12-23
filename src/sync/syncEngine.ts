@@ -2130,6 +2130,9 @@ export class ProtonDriveSyncEngine {
                     fetchAhead: true,
                 }),
             );
+            if (this.cloudRootGone !== null) {
+                throw new BackupRootGone(this.cloudRootGone); // Gone meanwhile, which cut the walk short
+            }
             // The user's confirmed deletes wait for a pass that got through everything they touch
             const confirmedTouchFailed =
                 confirmation !== null &&
@@ -2168,7 +2171,8 @@ export class ProtonDriveSyncEngine {
                 this.onlineOnlyCrawlDue = true; // The next pass crawls instead
             }
             if (error instanceof BackupRootGone) {
-                return; // Held, and said (see getRootFolder)
+                this.holdBackup(error.message, false); // Said already (see getRootFolder)
+                return;
             }
             const msg = error instanceof Error ? error.message : String(error);
             // A mismatch known is what the user needs to hear of, not that the pass couldn't reach Proton Drive (#35)
@@ -3436,6 +3440,9 @@ export class ProtonDriveSyncEngine {
             }
             const node = await this.liveNode(record.nodeUid);
             const livePath = node === null ? null : await this.livePathOf(node, rootUid, folders);
+            if (this.options.backup && !(await this.backupRootThere())) {
+                return; // As in trashForDeletedLocal; the records stay
+            }
             if (await this.existsLocally(rel)) {
                 continue; // Back meanwhile: it keeps its records, and the next pass syncs it
             }
@@ -3572,6 +3579,9 @@ export class ProtonDriveSyncEngine {
                 recordedUid && recordedUid !== remoteNode.uid
                     ? await this.sdk.getNode(recordedUid).catch(() => null)
                     : null;
+            if (this.options.backup && !(await this.backupRootThere())) {
+                return; // Never trashed in a folder moved elsewhere in Proton Drive
+            }
             // Checked last, as callers may have waited on the network since: the record is still there and the file
             // still missing
             const record = this.stateDb.getItemByPath(relPath);
@@ -3639,6 +3649,9 @@ export class ProtonDriveSyncEngine {
         for (const folder of holdsDocs) {
             markWithAncestors(folder);
         }
+        if (this.options.backup && !(await this.backupRootThere())) {
+            return; // As for a file above
+        }
         if (!holdsCloudOnly.has(relPath)) {
             // Look again, as listing took a while: only while the record is still there and the folder still missing
             if (this.stateDb.getItemByPath(relPath)?.nodeUid === remoteNode.uid && (await this.knownGone(relPath))) {
@@ -3670,6 +3683,9 @@ export class ProtonDriveSyncEngine {
             if (node) {
                 resolved.push({ relPath: entry.relPath, node });
             }
+        }
+        if (this.options.backup && !(await this.backupRootThere())) {
+            return; // Asked again, as looking those up took a while
         }
         // As for any trash, and checked last: only while the record is still there and the local item still missing
         const toTrash: Array<{ relPath: string; node: NodeEntity }> = [];
@@ -3966,6 +3982,10 @@ export class ProtonDriveSyncEngine {
     // so does a folder replaced by another one. Asked last, right before anything goes to the Proton Drive trash for
     // having been deleted here (#714).
     private deletesUncertain(what: string): boolean {
+        if (this.cloudRootGone !== null) {
+            this.logger.warn(`Not trashing ${what}: ${this.cloudRootGone}`);
+            return true;
+        }
         if (!this.filesGone(true) && !this.folderReplaced()) {
             return false;
         }
@@ -10052,7 +10072,7 @@ export class ProtonDriveSyncEngine {
                         this.newDownloadSlots.run(async () => {
                             turn();
                             try {
-                                if (temporaryError || this.holding() || this.stateDb.getSettings().paused) {
+                                if (temporaryError || this.holding() || this.cloudRootGone !== null || this.stateDb.getSettings().paused) {
                                     return;
                                 }
                                 await this.reconcileSinglePath(relPath, remoteChild, localChild, dbRecord, remoteMap, stepSettings, since);

@@ -240,12 +240,14 @@ describe('the sync engine on a backed-up folder', () => {
         await writeFile(path.join(docs, 'mine.txt'), 'mine');
         await writeFile(path.join(docs, 'stays.txt'), 'stays');
         await engine.start();
+        records.holdCutShort({ relPath: 'mine.txt', nodeUid: null, size: 1, mtimeMs: 1, detectedAt: 1 });
         for (const problem of [gone, new Error('offline')]) {
             cloud = problem;
             await rm(path.join(docs, 'mine.txt'), { force: true });
             await changed('mine.txt');
             expect(drive.calls.trashed).toEqual([]);
             expect(records.getItemByPath('mine.txt')).not.toBeNull();
+            expect(records.getCutShort('mine.txt')).not.toBeNull(); // Nor is anything kept about it dropped
         }
         cloud = null;
         await engine.reconcileNow();
@@ -269,6 +271,56 @@ describe('the sync engine on a backed-up folder', () => {
         expect(engine.getStatus()).toMatchObject({ state: 'error', lastError: gone.message });
         // Said once, not as a failure of each file
         expect(records.listActivity().filter((entry) => entry.action === 'error').map((entry) => entry.details)).toEqual([gone.message]);
+    });
+
+    // Runs `once` as the next pass lists the cloud folder Sub, once it has looked at the one backed up
+    const asSubIsListed = (once: () => unknown) => {
+        const sdk = drive.sdk as unknown as { iterateFolderChildren: (parent: { uid: string }) => AsyncGenerator };
+        const listing = sdk.iterateFolderChildren;
+        sdk.iterateFolderChildren = async function* (parent) {
+            if (parent.uid !== drive.root.uid) {
+                sdk.iterateFolderChildren = listing;
+                await once();
+            }
+            yield* listing(parent);
+        };
+    };
+    const withSub = async (opts: { watched?: boolean } = {}) => {
+        await mkdir(path.join(docs, 'Sub'));
+        for (const name of ['mine.txt', 'Sub/x.txt', 'Sub/y.txt']) await writeFile(path.join(docs, name), name);
+        await engine.start();
+        expect(drive.calls.uploads).toHaveLength(3);
+        if (!opts.watched) await engine.stop(); // Its watcher too: only the pass finds what is deleted
+    };
+
+    for (const [what, gonePath] of [['a file', 'Sub/x.txt'], ['a folder', 'Sub']] as const) {
+        test(`its cloud folder moved elsewhere while a pass runs, ${what} deleted here is not trashed there`, async () => {
+            await withSub();
+            await rm(path.join(docs, gonePath), { recursive: true });
+            asSubIsListed(() => (cloud = gone)); // Not told yet
+            await engine.reconcileNow();
+            expect(drive.calls.trashed).toEqual([]);
+            expect(records.getItemByPath(gonePath)).not.toBeNull();
+            expect(engine.getStatus()).toMatchObject({ state: 'error', lastError: gone.message });
+            cloud = null;
+            await engine.reconcileNow();
+            expect(drive.calls.trashed).toHaveLength(1);
+            expect(engine.getStatus()).toMatchObject({ state: 'idle', lastError: null });
+        });
+    }
+
+    test('found gone by a change here while a pass runs, it still waits when the pass is over', async () => {
+        await withSub({ watched: true });
+        const syncedAt = engine.getStatus().lastSyncAt;
+        asSubIsListed(async () => {
+            cloud = gone;
+            await rm(path.join(docs, 'mine.txt'));
+            await changed('mine.txt');
+        });
+        await Bun.sleep(5);
+        await engine.reconcileNow();
+        expect(engine.getStatus()).toMatchObject({ state: 'error', lastError: gone.message, lastSyncAt: syncedAt });
+        expect(drive.calls.trashed).toEqual([]);
     });
 
     test("leaves to another engine only what is in that one's folder", async () => {
