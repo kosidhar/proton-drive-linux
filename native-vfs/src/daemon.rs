@@ -194,6 +194,35 @@ impl DaemonClient {
         Ok(answer.get("path").and_then(|p| p.as_str()).map(PathBuf::from))
     }
 
+    /// Opens a large online-only file to read it in parts (#516): its stream and size, or None for one to hydrate (and
+    /// from a daemon that has no streams).
+    pub fn stream_open(
+        &self,
+        rel: &str,
+        opener: Option<&str>,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<Option<(String, u64)>, DaemonError> {
+        let mut body = serde_json::json!({ "path": rel });
+        if let Some(opener) = opener {
+            body["opener"] = serde_json::Value::from(opener);
+        }
+        let answer = match self.request("POST", "/vfs/stream", Some(&body), HYDRATE_TIMEOUT, interrupted) {
+            Err(err) if err.status == Some(404) => return Ok(None),
+            answer => answer?,
+        };
+        let stream = answer.get("stream").and_then(|s| s.as_str()).map(String::from);
+        Ok(stream.zip(answer.get("size").and_then(|s| s.as_u64())))
+    }
+
+    /// The part of a stream that holds the offset, fetched from Proton Drive unless the daemon has it (#516): a file in
+    /// its cache, and where in the whole file it starts.
+    pub fn stream_read(&self, stream: &str, offset: u64, interrupted: &dyn Fn() -> bool) -> Result<(PathBuf, u64), DaemonError> {
+        let body = serde_json::json!({ "stream": stream, "offset": offset });
+        let answer = self.request("POST", "/vfs/stream/read", Some(&body), HYDRATE_TIMEOUT, interrupted)?;
+        let path = answer.get("path").and_then(|p| p.as_str()).map(PathBuf::from);
+        path.zip(answer.get("start").and_then(|s| s.as_u64())).ok_or_else(|| DaemonError::eio("the daemon named no part"))
+    }
+
     /// The working copy an app writes an item shared with Editor access through (#635): made by the daemon (from the
     /// version the app opened, downloaded unless `truncate`), which answers its path.
     /// It answers the token the close names this open by, too, whatever its path becomes.
@@ -1045,6 +1074,23 @@ mod tests {
         let _ = std::fs::remove_file(&socket);
         assert!(took < Duration::from_millis(900), "the second listing waited too: {took:?}");
         assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    // #516: a daemon from before streams, or one that says to open the file whole
+    #[test]
+    fn a_file_is_opened_whole_when_the_daemon_has_no_stream_for_it() {
+        let opened = |name: &str, reply: &'static str| {
+            let (client, bodies) = serve_recording(name, reply);
+            let opened = client.stream_open("a.mkv", Some("vlc"), &|| false);
+            assert_eq!(bodies.recv().unwrap(), serde_json::json!({ "path": "a.mkv", "opener": "vlc" }));
+            opened
+        };
+        assert_eq!(opened("stream-404", "HTTP/1.1 404 X\r\n\r\n{\"error\":\"Not found\"}").unwrap(), None);
+        assert_eq!(opened("stream-whole", "HTTP/1.1 200 OK\r\n\r\n{\"ok\":true,\"whole\":true}").unwrap(), None);
+        let streamed = opened("stream-open", "HTTP/1.1 200 OK\r\n\r\n{\"stream\":\"id\",\"size\":70000000}");
+        assert_eq!(streamed.unwrap(), Some(("id".into(), 70_000_000)));
+        let refused = opened("stream-refused", "HTTP/1.1 400 X\r\n\r\n{\"error\":\"Hidden: a.mkv\",\"code\":\"EACCES\"}");
+        assert_eq!(refused.unwrap_err().errno, libc::EACCES);
     }
 
     #[test]

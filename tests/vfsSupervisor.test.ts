@@ -391,6 +391,9 @@ describe('VfsSupervisor: preparing the mount point', () => {
             // Where its edits' working copies are (#635): the helper opens nothing else there read-write
             '--shared-work',
             path.join(h.appDir, 'shared-work'),
+            // Where the parts of large files read as they come are (#516)
+            '--stream-cache',
+            path.join(h.appDir, 'stream-cache'),
         ]);
     });
 
@@ -775,6 +778,18 @@ describe('VfsSupervisor: the helper session', () => {
         expect(h.spawns[1]!.cmd).toContain('--shared-cache');
         expect(h.supervisor.status().reason).not.toBe('helper-outdated');
         expect(h.logs).toContainEqual(expect.stringContaining("editing items shared with you is off until it's updated"));
+    });
+
+    test("a helper that doesn't know --stream-cache runs without it: large files open whole (#516)", async () => {
+        const h = harness({ helperMounts: false });
+        await h.supervisor.start();
+        appendFileSync(h.logPath, 'protondrive-vfs: unknown argument "--stream-cache"\n');
+        h.crash(1);
+        await until(() => h.spawns.length === 2);
+        expect(h.spawns[1]!.cmd).not.toContain('--stream-cache');
+        expect(h.spawns[1]!.cmd).toContain('--shared-work');
+        expect(h.supervisor.status().reason).not.toBe('helper-outdated');
+        expect(h.logs).toContainEqual(expect.stringContaining('large online-only files open only once they are downloaded'));
     });
 
     test("an older run's words in the helper's log are not taken for this one's (#634)", async () => {

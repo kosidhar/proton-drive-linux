@@ -25,6 +25,7 @@ import { mergeInto } from '../sync/localMerge';
 import { localPathIn } from '../sync/localPath';
 import { canonicalPath, mountsAt, mountsUnder, pathsOverlap, readMountInfo } from '../sync/mountPoint';
 import { sharedCacheDir, sharedWorkDir } from './sharedDrive';
+import { streamCacheDir } from './streams';
 
 export { mountsAt } from '../sync/mountPoint';
 
@@ -268,6 +269,8 @@ export class VfsSupervisor {
     private helperLogFrom = 0;
     // Whether the helper knows --shared-work: one that refused it runs without, Shared with me read-only (#656)
     private sharedWorkKnown = true;
+    // Whether it knows --stream-cache: one that refused it runs without, every file opening whole (#516)
+    private streamCacheKnown = true;
     private state: { mounted: boolean; reason: VfsReason } = { mounted: false, reason: 'starting' };
 
     private setState(next: { mounted: boolean; reason: VfsReason }): void {
@@ -522,8 +525,10 @@ export class VfsSupervisor {
             const sharedCache = sharedCacheDir(appDir);
             // And its edits' working copies (#635): the only files there the helper opens read-write
             const sharedWork = this.sharedWorkKnown ? ['--shared-work', sharedWorkDir(appDir)] : [];
+            // And the parts of large files read as they come (#516)
+            const streamCache = this.streamCacheKnown ? ['--stream-cache', streamCacheDir(appDir)] : [];
             return this.spawn(
-                [helperPath, '--mountpoint', mountpoint, '--backing', backingDir, '--socket', socketPath, '--shared-cache', sharedCache, ...sharedWork],
+                [helperPath, '--mountpoint', mountpoint, '--backing', backingDir, '--socket', socketPath, '--shared-cache', sharedCache, ...sharedWork, ...streamCache],
                 {
                     stdin: 'ignore',
                     stdout: fd,
@@ -596,13 +601,17 @@ export class VfsSupervisor {
                 `protondrive-vfs is older than this app: editing items shared with you is off until it's updated, and Shared with me stays read-only`,
             );
             this.scheduleRestart();
+        } else if (this.streamCacheKnown && this.helperRefused('--stream-cache')) {
+            this.streamCacheKnown = false;
+            this.logger.warn(`protondrive-vfs is older than this app: until it's updated, large online-only files open only once they are downloaded`);
+            this.scheduleRestart();
         } else {
             this.scheduleRestart();
         }
     }
 
-    // Whether the helper that stopped refused an argument (--shared-cache, #629; --shared-work, #635), which only an
-    // older one does: by its own words in the log since it started
+    // Whether the helper that stopped refused an argument, which only an older one does: by its own words in the log since
+    // it started (--shared-cache, #629; --shared-work, #635; --stream-cache, #516)
     private helperRefused(argument: string): boolean {
         try {
             const fd = openSync(this.opts.logPath, 'r');

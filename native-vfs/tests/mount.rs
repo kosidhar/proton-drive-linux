@@ -76,7 +76,19 @@ struct Fake {
     events: Mutex<Vec<mpsc::Sender<String>>>,
     /// Folders whose listing takes this long, as one of the Shared with me folder fetched live from Proton (#629)
     slow_listings: HashMap<String, Duration>,
+    /// Files read in parts, by path: the content now, which an open keeps to its close (#516)
+    streams: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+    /// The streams opened, by number, and the parts asked for, as (stream, part)
+    opened: Mutex<Vec<Arc<Vec<u8>>>>,
+    parts: Mutex<Vec<(usize, u64)>>,
+    /// Parts that can't be had
+    failing_parts: Mutex<Vec<u64>>,
+    /// The next part named is gone by the time it is opened
+    vanishing: AtomicBool,
 }
+
+/// How long the fake daemon's parts are
+const PART: u64 = 1 << 20;
 
 impl Fake {
     fn new(children: HashMap<&str, Vec<Value>>) -> Fake {
@@ -91,6 +103,11 @@ impl Fake {
             fail_children: AtomicBool::new(false),
             events: Mutex::new(Vec::new()),
             slow_listings: HashMap::new(),
+            streams: Mutex::new(HashMap::new()),
+            opened: Mutex::new(Vec::new()),
+            parts: Mutex::new(Vec::new()),
+            failing_parts: Mutex::new(Vec::new()),
+            vanishing: AtomicBool::new(false),
         }
     }
 
@@ -319,6 +336,40 @@ fn serve(mut stream: UnixStream, backing: &Path, mountpoint: &Path, fake: &Fake,
             }
         }
         ("GET", None) if target == "/vfs/space" => (200, json!({ "space": fake.space })),
+        // Large files read in parts (#516), from a cache beside the backing store
+        ("POST", None) if target == "/vfs/stream" => {
+            let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let copying = body["opener"] == json!("cp");
+            let content = fake.streams.lock().unwrap().get(body["path"].as_str().unwrap_or("")).cloned();
+            match content.filter(|_| !copying) {
+                Some(content) => {
+                    let mut opened = fake.opened.lock().unwrap();
+                    opened.push(content.clone());
+                    (200, json!({ "ok": true, "stream": (opened.len() - 1).to_string(), "size": content.len() }))
+                }
+                None => (200, json!({ "ok": true, "whole": true })),
+            }
+        }
+        ("POST", None) if target == "/vfs/stream/read" => {
+            let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let stream: usize = body["stream"].as_str().and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
+            let n = body["offset"].as_u64().unwrap_or(0) / PART;
+            fake.parts.lock().unwrap().push((stream, n));
+            let content = fake.opened.lock().unwrap().get(stream).cloned().unwrap_or_default();
+            let cache = backing.parent().map(|root| root.join("stream-cache")).unwrap_or_default();
+            let (start, end) = (n * PART, ((n + 1) * PART).min(content.len() as u64));
+            let path = cache.join(format!("{stream}-{n}"));
+            let vanish = fake.vanishing.swap(false, Ordering::SeqCst);
+            if fake.failing_parts.lock().unwrap().contains(&n) {
+                (400, json!({ "error": "couldn't download this part", "code": "EIO" }))
+            } else {
+                let _ = std::fs::create_dir_all(&cache);
+                if !vanish {
+                    let _ = std::fs::write(&path, &content[start as usize..end as usize]);
+                }
+                (200, json!({ "ok": true, "path": path, "start": start, "length": end - start }))
+            }
+        }
         // Edits of items shared with Editor access (#635): working copies made beside the backing store, never in it
         ("POST", None) if target.starts_with("/vfs/shared/") => {
             let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -567,6 +618,8 @@ struct Harness {
     helper: Option<Child>,
     /// Starts the helper with --shared-work, beside the backing store, as the daemon does (#635)
     editing: bool,
+    /// Whether the helper reads large files in parts (#516)
+    streaming: bool,
 }
 
 impl Harness {
@@ -584,7 +637,7 @@ impl Harness {
             let _ = std::fs::remove_dir_all(dir);
             std::fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
         }
-        Harness { root, mountpoint, backing, socket, socket_dir, daemon: None, helper: None, editing: false }
+        Harness { root, mountpoint, backing, socket, socket_dir, daemon: None, helper: None, editing: false, streaming: false }
     }
 
     fn start_daemon(&mut self, children: HashMap<&str, Vec<Value>>) {
@@ -612,6 +665,9 @@ impl Harness {
     fn mount_with_stderr(&mut self, stderr: Stdio) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_protondrive-vfs"));
         command.arg("--mountpoint").arg(&self.mountpoint).arg("--backing").arg(&self.backing).arg("--socket").arg(&self.socket);
+        if self.streaming {
+            command.arg("--stream-cache").arg(self.root.join("stream-cache"));
+        }
         if self.editing {
             command.arg("--shared-work").arg(self.root.join("shared-work"));
         }
@@ -1029,6 +1085,214 @@ fn a_download_bigger_than_its_listed_size_reads_whole_the_first_time() {
         let first = run(Command::new("cat").arg(h.path(name)));
         assert_eq!(String::from_utf8_lossy(&first.stdout), String::from_utf8_lossy(FIXTURE), "{name}");
     }
+}
+
+/// A large file's content: `size` bytes that differ by place and by version
+fn film(size: usize, version: u8) -> Arc<Vec<u8>> {
+    Arc::new((0..size).map(|i| ((i / 7) as u8).wrapping_mul(31) ^ (i >> 16) as u8 ^ version).collect())
+}
+
+/// A mounted drive whose film.mkv, online-only, is read in parts (#516)
+fn streaming_harness(content: &Arc<Vec<u8>>) -> Harness {
+    let mut h = Harness::new();
+    h.streaming = true;
+    let mut fake = Fake::new(HashMap::from([("", vec![file("film.mkv", content.len() as u64)])]));
+    fake.streams = Mutex::new(HashMap::from([("film.mkv".to_string(), content.clone())]));
+    h.start_fake(fake);
+    h.mount();
+    h
+}
+
+fn parts_asked(h: &Harness) -> Vec<(usize, u64)> {
+    h.daemon().fake.parts.lock().unwrap().clone()
+}
+
+#[test]
+fn a_large_file_is_read_in_parts_and_stays_online_only() {
+    if !enabled() {
+        return;
+    }
+    let content = film(3 * PART as usize + 1234, 0);
+    let h = streaming_harness(&content);
+    let path = h.path("film.mkv");
+
+    let head = run(Command::new("head").arg("-c").arg("100").arg(&path));
+    assert!(head.stdout == content[..100], "{}", String::from_utf8_lossy(&head.stderr));
+    assert_eq!(parts_asked(&h), [(0, 0)], "the first bytes take one part");
+
+    let film = std::fs::File::open(&path).unwrap();
+    assert_eq!(film.metadata().unwrap().len(), content.len() as u64);
+    let mut middle = [0u8; 4000];
+    film.read_exact_at(&mut middle, 2 * PART - 2000).unwrap();
+    assert!(middle == content[2 * PART as usize - 2000..][..4000], "across two parts");
+    assert_eq!(parts_asked(&h)[1..], [(1, 1), (1, 2)]);
+    drop(film);
+
+    assert!(run(Command::new("cat").arg(&path)).stdout == *content, "the whole of it");
+    assert_eq!(h.daemon().hydrate_calls(), 0);
+    assert_eq!(std::fs::read_dir(&h.backing).unwrap().count(), 0, "nothing in the backing store");
+}
+
+#[test]
+fn a_program_that_copies_files_gets_the_whole_checked_download() {
+    if !enabled() {
+        return;
+    }
+    let content = film(2 * PART as usize, 0);
+    let h = streaming_harness(&content);
+    let copy = h.root.join("copy");
+    assert!(run(Command::new("cp").arg(h.path("film.mkv")).arg(&copy)).status.success());
+    assert_eq!(std::fs::read(&copy).unwrap(), FIXTURE, "what the download placed");
+    assert_eq!(h.daemon().hydrate_calls(), 1);
+    assert_eq!(parts_asked(&h), []);
+}
+
+#[test]
+fn a_part_that_cant_be_had_is_a_read_error_and_the_rest_still_reads() {
+    if !enabled() {
+        return;
+    }
+    let content = film(3 * PART as usize, 0);
+    let h = streaming_harness(&content);
+    h.daemon().fake.failing_parts.lock().unwrap().push(1);
+    let film = std::fs::File::open(h.path("film.mkv")).unwrap();
+    let mut buf = vec![0u8; 5000];
+    let failed = film.read_at(&mut buf, PART + 10).unwrap_err();
+    assert_eq!(failed.raw_os_error(), Some(libc::EIO));
+    // Half in a good part, half in a bad one: an error too, never a short read an app takes for the end
+    assert_eq!(film.read_at(&mut buf, PART - 100).unwrap_err().raw_os_error(), Some(libc::EIO));
+    film.read_exact_at(&mut buf, 2 * PART).unwrap();
+    assert!(buf == content[2 * PART as usize..][..5000]);
+    h.daemon().fake.failing_parts.lock().unwrap().clear();
+    film.read_exact_at(&mut buf, PART + 10).unwrap();
+    assert!(buf == content[PART as usize + 10..][..5000], "and it reads once the part comes");
+    assert_eq!(h.stderr().matches("couldn't read a part of a file").count(), 1, "{}", h.stderr());
+}
+
+#[test]
+fn a_part_gone_before_it_is_opened_is_asked_for_again() {
+    if !enabled() {
+        return;
+    }
+    let content = film(PART as usize, 0);
+    let h = streaming_harness(&content);
+    h.daemon().fake.vanishing.store(true, Ordering::SeqCst);
+    // One read of the app's own: some versions of cat try again by themselves
+    let mut buf = vec![0u8; 5000];
+    std::fs::File::open(h.path("film.mkv")).unwrap().read_exact_at(&mut buf, 10).unwrap();
+    assert!(buf == content[10..][..5000]);
+    assert_eq!(parts_asked(&h), [(0, 0), (0, 0)]);
+}
+
+#[test]
+fn an_open_reads_one_version_and_a_newer_one_never_mixes_with_it() {
+    if !enabled() {
+        return;
+    }
+    let (old, new) = (film(3 * PART as usize, 0), film(2 * PART as usize + 77, 0x55));
+    let h = streaming_harness(&old);
+    let path = h.path("film.mkv");
+    let first = std::fs::File::open(&path).unwrap();
+    let mut buf = vec![0u8; 3000];
+    first.read_exact_at(&mut buf, 0).unwrap();
+
+    // Changed elsewhere, with the first still open
+    h.daemon().fake.streams.lock().unwrap().insert("film.mkv".into(), new.clone());
+    h.daemon().set_children("", vec![file("film.mkv", new.len() as u64)]);
+    let second = std::fs::File::open(&path).unwrap();
+    for at in [0, PART - 1000, PART + 5000, 0] {
+        first.read_exact_at(&mut buf, at).unwrap();
+        assert!(buf == old[at as usize..][..3000], "the first open at {at}");
+        second.read_exact_at(&mut buf, at).unwrap();
+        assert!(buf == new[at as usize..][..3000], "the second open at {at}");
+    }
+    assert_eq!(second.metadata().unwrap().len(), new.len() as u64);
+
+    // Downloaded whole meanwhile, to be changed: what an app reads and saves there is that file's, and the first still
+    // reads its own
+    let mut local = std::fs::OpenOptions::new().read(true).append(true).open(&path).unwrap();
+    first.read_exact_at(&mut buf, 0).unwrap();
+    assert!(buf == old[..3000]);
+    local.write_all(b"added").unwrap();
+    let whole = [FIXTURE, b"added"].concat();
+    assert_eq!(std::fs::read(&path).unwrap(), whole);
+    assert_eq!(std::fs::read(h.backing.join("film.mkv")).unwrap(), whole);
+    first.read_exact_at(&mut buf, 2 * PART).unwrap();
+    assert!(buf == old[2 * PART as usize..][..3000]);
+}
+
+#[test]
+fn an_old_version_mapped_into_memory_never_shows_in_a_newer_one_downloaded_whole() {
+    if !enabled() {
+        return;
+    }
+    let old = film(3 * PART as usize, 0);
+    let h = streaming_harness(&old);
+    let path = h.path("film.mkv");
+    let first = std::fs::File::open(&path).unwrap();
+    // SAFETY: a read-only mapping of an open file, unmapped below; only its first page is read once the file is shorter
+    let map = unsafe {
+        libc::mmap(std::ptr::null_mut(), old.len(), libc::PROT_READ, libc::MAP_PRIVATE, std::os::fd::AsRawFd::as_raw_fd(&first), 0)
+    };
+    assert_ne!(map, libc::MAP_FAILED);
+    let mapped_start = || unsafe { std::slice::from_raw_parts(map as *const u8, FIXTURE.len()) }.to_vec();
+    assert_eq!(mapped_start(), old[..FIXTURE.len()]);
+
+    // Downloaded whole to be changed, and the app with the mapping reads on: that fills the kernel's page anew
+    let whole = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+    assert_eq!(mapped_start(), old[..FIXTURE.len()]);
+    let mut read = vec![0u8; FIXTURE.len()];
+    whole.read_exact_at(&mut read, 0).unwrap();
+    assert_eq!(String::from_utf8_lossy(&read), String::from_utf8_lossy(FIXTURE), "the app that opened it whole");
+    let again = std::fs::File::open(&path).unwrap();
+    assert_eq!(mapped_start(), old[..FIXTURE.len()]);
+    again.read_exact_at(&mut read, 0).unwrap();
+    assert_eq!(String::from_utf8_lossy(&read), String::from_utf8_lossy(FIXTURE), "one opened once it is here");
+    unsafe { libc::munmap(map, old.len()) };
+}
+
+#[test]
+fn a_file_still_open_whole_is_not_read_in_parts_once_its_space_is_freed() {
+    if !enabled() {
+        return;
+    }
+    let content = film(2 * PART as usize, 0);
+    let h = streaming_harness(&content);
+    let path = h.path("film.mkv");
+    let whole = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+    std::fs::remove_file(h.backing.join("film.mkv")).unwrap();
+    let online_only = || std::fs::metadata(&path).is_ok_and(|meta| meta.len() == content.len() as u64);
+    until("online-only again", online_only);
+    let mut first = [0u8; 10];
+    std::fs::File::open(&path).unwrap().read_exact_at(&mut first, 0).unwrap();
+    assert_eq!(first, FIXTURE[..10]);
+    assert_eq!((h.daemon().hydrate_calls(), parts_asked(&h).len()), (2, 0));
+
+    drop(whole);
+    std::fs::remove_file(h.backing.join("film.mkv")).unwrap();
+    until("online-only once more", online_only);
+    until("read in parts once nothing has it open whole", || {
+        std::fs::File::open(&path).unwrap().read_exact_at(&mut [0u8; 10], 0).unwrap();
+        !parts_asked(&h).is_empty()
+    });
+}
+
+#[test]
+fn a_large_file_can_be_mapped_into_memory() {
+    if !enabled() {
+        return;
+    }
+    let content = film(2 * PART as usize + 5, 0);
+    let h = streaming_harness(&content);
+    let script = "import mmap,sys\nf=open(sys.argv[1],'rb')\ntry: m=mmap.mmap(f.fileno(),0,access=mmap.ACCESS_READ)\nexcept OSError as e: sys.exit(19 if e.errno==19 else 1)\nsys.stdout.buffer.write(m[:])";
+    let mapped = run(Command::new("python3").arg("-c").arg(script).arg(h.path("film.mkv")));
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
+    let mut numbers = release.split(['.', '-']).map(|n| n.trim().parse::<u32>().unwrap_or(0));
+    let kernel = (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0));
+    if kernel < (6, 6) && mapped.status.code() == Some(19) {
+        return eprintln!("skipped: this kernel can't map files opened with direct I/O (it takes Linux 6.6)");
+    }
+    assert!(mapped.stdout == *content, "{}", String::from_utf8_lossy(&mapped.stderr));
 }
 
 #[test]

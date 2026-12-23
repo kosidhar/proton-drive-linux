@@ -25,7 +25,7 @@ downloaded, online only, or syncing.</sub>
 
 **Your Drive in Files**
 - **Everything is listed:** all of your My files shows up as a drive in Files. Files that aren't on this computer take
-  no space and download when an app opens them.
+  no space and download when an app opens them. Large ones, a film say, open at once and come down as they play.
 - **Status icons** on your files and folders: kept on this device, downloaded, partly here, online only, syncing, or
   needs attention.
 - **The right-click menu:** **Always keep on this device**, **Free up space**, **Hide from this computer**,
@@ -136,9 +136,7 @@ each release is published, its `.deb` is installed on clean Ubuntu 22.04 and Deb
 and about 2,500 automated tests run on every change. It was built with a lot of help from AI coding tools; every
 change goes through those tests and a review.
 
-**Not there yet:**
-- streaming large files ([#516](https://github.com/kosidhar/proton-drive-linux/issues/516));
-- an ARM build.
+**Not there yet:** an ARM build.
 
 The [open issues](https://github.com/kosidhar/proton-drive-linux/issues) list the rest.
 
