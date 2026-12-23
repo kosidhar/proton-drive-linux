@@ -212,6 +212,10 @@ const FILES_MISSING_CACHE_MS = 1000;
 // restart of the daemon, and a pass that fails or is cut short leaves the look to the next one.
 export const FILES_HOLD = 'filesHold';
 
+// Meta key for the local root as the last sync pass began, and which folder it was, as JSON { root, id }: one replaced
+// while the app wasn't running is known too (see folderReplaced)
+const PASS_ROOT = 'passRoot';
+
 // What the user can do about the files missing from the folder, besides waiting for them (POST /sync/files-missing):
 // delete them from Proton Drive too (confirmFilesMissingDeleted), or keep them there, online-only
 // (keepFilesMissingOnlineOnly)
@@ -317,15 +321,29 @@ function isFolderAt(dir: string): boolean {
     }
 }
 
-// Which folder is at a path: its disk and inode, which a folder made anew or another disk's there doesn't have; null when
-// there is none, or it can't be looked at
-function folderIdentity(dir: string): string | null {
+// Which folder is at a path; null when there is none, or it can't be looked at
+interface FolderIdentity {
+    dev: string;
+    ino: string;
+    born: string | null; // when it was made, in ns; null where its file system doesn't say
+}
+
+function folderIdentity(dir: string): FolderIdentity | null {
     try {
         const st = statSync(dir, { bigint: true, throwIfNoEntry: false });
-        return st?.isDirectory() ? `${st.dev}:${st.ino}` : null;
+        return st?.isDirectory() ? { dev: `${st.dev}`, ino: `${st.ino}`, born: st.birthtimeNs > 0n ? `${st.birthtimeNs}` : null } : null;
     } catch {
         return null;
     }
+}
+
+// Whether two looks found the same folder, not one made anew or another disk's. A disk's number can change when the
+// computer restarts, and an inode's can be used again: when the folder was made settles it, where that is known.
+function sameFolder(a: FolderIdentity | null, b: FolderIdentity | null): boolean {
+    if (a === null || b === null || a.ino !== b.ino) {
+        return false;
+    }
+    return a.born !== null && b.born !== null ? a.born === b.born : a.dev === b.dev;
 }
 
 // Whether an error of looking at a path says that nothing is there; any other (EACCES, EIO, ENOTCONN) says nothing
@@ -577,7 +595,8 @@ export class ProtonDriveSyncEngine {
     // FILES_HOLD too; a hold saved by an earlier run is looked at once (filesHoldResumed).
     private filesHold: { root: string; names: string[] } | null = null;
     // The local root as the last pass began, and which folder it was (see deletesUncertain)
-    private passRoot: { root: string; id: string | null } | null = null;
+    // Saved in meta PASS_ROOT; undefined until read from there
+    private passRoot: { root: string; id: FolderIdentity | null } | null | undefined;
     private filesHoldResumed = false;
     private filesGoneSaid: string | null = null; // where the hold was last told about, so it is said once
     // Signed in to another account than the records are of (see recordsAreOf): nothing is synced until the user chooses
@@ -1977,6 +1996,7 @@ export class ProtonDriveSyncEngine {
             await mkdir(this.localRoot(), { recursive: true });
             this.folderReplaced(); // Since the last pass: what is missing from it is held back in this one
             this.passRoot = { root: this.localRoot(), id: folderIdentity(this.localRoot()) };
+            this.stateDb.setMeta(PASS_ROOT, JSON.stringify(this.passRoot));
             const generation = this.accountGeneration;
             const root = await this.getRootFolder();
             if (generation !== this.accountGeneration) {
@@ -2032,8 +2052,11 @@ export class ProtonDriveSyncEngine {
             } else if (confirmedTouchFailed) {
                 keepConfirmation = true;
             }
-            // Hides that were waiting for uploads finish once those are done
-            await this.completePendingHides();
+            // Hides that were waiting for uploads finish once those are done: not after a walk cut short as the folder went
+            // away, which uploaded nothing of it (#714)
+            if (!this.folderReplaced() && this.stateDb.getMeta(FILES_HOLD) === null) {
+                await this.completePendingHides();
+            }
             // Last, so nothing on this computer waits behind it; drive changes made meanwhile go between its listings
             if (crawl) {
                 await this.crawlOnlineOnly(onlineOnly, true);
@@ -2208,6 +2231,9 @@ export class ProtonDriveSyncEngine {
                 this.watcher.suppressPath(relPath);
                 await ensureNoSymlinkDir(this.localRoot(), relPath);
                 const st = await lstat(localFullPath);
+                if (this.folderReplaced()) {
+                    return; // Made in another folder: recorded, it would read as deleted once the right one is back (#714)
+                }
                 this.recordSynced({
                     localRelPath: relPath,
                     nodeUid: remoteNode.uid,
@@ -3037,6 +3063,11 @@ export class ProtonDriveSyncEngine {
             if (result.status === 'skipped-changed') {
                 return false;
             }
+            if (this.folderReplaced()) {
+                // Placed in another folder: recorded, it would read as deleted once the right one is back (#714)
+                this.logger.warn(`Not recording the download of ${relPath}: the folder it was for is missing, or was replaced`);
+                return false;
+            }
 
             if (result.status === 'downloaded' || result.status === 'skipped-identical') {
                 const remoteMtimeMs = (
@@ -3860,8 +3891,11 @@ export class ProtonDriveSyncEngine {
     // has looked, and then held for the user (see heldBack, lookAfterHold).
     private folderReplaced(): boolean {
         const root = this.localRoot();
-        const now = folderIdentity(root);
-        if (this.passRoot?.root !== root || (now !== null && this.passRoot.id === now)) {
+        if (this.passRoot === undefined) {
+            const saved = this.stateDb.getMeta(PASS_ROOT);
+            this.passRoot = saved === null ? null : (JSON.parse(saved) as { root: string; id: FolderIdentity | null });
+        }
+        if (this.passRoot?.root !== root || sameFolder(this.passRoot.id, folderIdentity(root))) {
             return false;
         }
         if (this.stateDb.getMeta(FILES_HOLD) === null && this.stateDb.recordedTopLevelNames().length > 0) {

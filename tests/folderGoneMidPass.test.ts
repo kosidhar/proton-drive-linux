@@ -162,6 +162,106 @@ describe('what cannot be read here is never taken for deleted', () => {
         await engine.stop();
     });
 
+    test('replaced while the app was not running, what is missing from it is held, not trashed', async () => {
+        const drive = makeMockDrive();
+        const engine = engineFor(drive);
+        await engine.reconcileNow();
+        await engine.stop();
+        await replaceFolder();
+        const next = engineFor(drive);
+        await changed(next, 'Docs'); // As the watcher tells before the first pass
+        await next.reconcileNow();
+        expect(drive.calls.trashed).toEqual([]);
+        expect(next.getStatus().filesMissing?.names).toEqual(['Docs']);
+        await next.stop();
+    });
+
+    test('deleted while the app was not running, from the folder that is still there, it goes to the trash', async () => {
+        const drive = makeMockDrive();
+        const engine = engineFor(drive);
+        await engine.reconcileNow();
+        await engine.stop();
+        await rm(path.join(syncDir, 'top.txt'));
+        const next = engineFor(drive);
+        await next.reconcileNow();
+        expect(drive.calls.trashed.flat()).toHaveLength(1);
+        expect(next.getStatus().filesMissing).toBeNull();
+        await next.stop();
+    });
+
+    // What the last pass saved of the folder, changed as `change` says, then a file deleted while the app was not running
+    const deletedAfter = async (change: Record<string, string>) => {
+        const drive = makeMockDrive();
+        const engine = engineFor(drive);
+        await engine.reconcileNow();
+        await engine.stop();
+        const saved = JSON.parse(stateDb.getMeta('passRoot')!) as { root: string; id: Record<string, string> };
+        expect(Object.keys(saved.id).sort()).toEqual(['born', 'dev', 'ino']);
+        stateDb.setMeta('passRoot', JSON.stringify({ ...saved, id: { ...saved.id, ...change } }));
+        await rm(path.join(syncDir, 'top.txt'));
+        const next = engineFor(drive);
+        await next.reconcileNow();
+        const missing = next.getStatus().filesMissing?.names ?? [];
+        await next.stop();
+        return { trashed: drive.calls.trashed.flat().length, missing };
+    };
+
+    test('a disk number changed by a restart is still the same folder: a delete goes to the trash', async () => {
+        expect(await deletedAfter({ dev: '1' })).toEqual({ trashed: 1, missing: [] });
+    });
+
+    test('a folder made anew that got the same inode number is another one: what is missing is held', async () => {
+        expect(await deletedAfter({ born: '1' })).toEqual({ trashed: 0, missing: ['top.txt'] });
+    });
+
+    // The folder is replaced as the pass looks a new cloud item up, right before it is put here
+    const replacedBeforePlacing = async (added: string, name: string) => {
+        const drive = makeMockDrive();
+        const engine = engineFor(drive);
+        await engine.reconcileNow();
+        engine.availability.setPin(drive.root.uid, 'pinned', false); // So that new cloud items come to this computer
+        drive.add(added, 'new');
+        const sdk = drive.sdk as unknown as { getNode: (uid: unknown) => Promise<{ name: unknown }> };
+        const getNode = sdk.getNode;
+        let replaced = false;
+        sdk.getNode = async (uid) => {
+            const node = await getNode(uid);
+            if (!replaced && JSON.stringify(node.name).includes(name)) {
+                replaced = true;
+                await replaceFolder();
+            }
+            return node;
+        };
+        await engine.reconcileNow();
+        expect(replaced).toBe(true);
+        expect(stateDb.getItemByPath(name)).toBeNull(); // Else it reads as deleted once the disk is back
+        await rm(syncDir, { recursive: true });
+        await rename(`${syncDir}-away`, syncDir);
+        for (let i = 0; i < 3; i += 1) await engine.reconcileNow();
+        expect(drive.calls.trashed).toEqual([]);
+        expect(await stat(path.join(syncDir, added)).catch(() => null)).not.toBeNull();
+        await engine.stop();
+    };
+
+    test('a file downloaded as the folder was replaced is not recorded, and comes down again once it is back', () =>
+        replacedBeforePlacing('Fresh.txt', 'Fresh.txt'));
+
+    test('a folder made as the sync folder was replaced is not recorded, and is made again once it is back', () =>
+        replacedBeforePlacing('Zed/new.txt', 'Zed'));
+
+    test('a folder waiting to be hidden until its files upload is not hidden by a pass cut short', async () => {
+        const drive = makeMockDrive();
+        const engine = engineFor(drive);
+        await engine.reconcileNow();
+        await writeFile(path.join(syncDir, 'Docs', 'draft.txt'), 'not in the cloud yet');
+        engine.availability.setHide(stateDb.getItemByPath('Docs')!.nodeUid!, 'pending');
+        duringNextPass(drive, replaceFolder);
+        await engine.reconcileNow();
+        expect(engine.availability.hiddenBy('Docs')?.hide).toBe('pending');
+        expect(stateDb.getItemByPath('Docs/a.txt')).not.toBeNull();
+        await engine.stop();
+    });
+
     test('making a folder in it never makes the sync folder itself, which may have just gone', async () => {
         await rename(syncDir, `${syncDir}-away`);
         await expect(ensureNoSymlinkDir(syncDir, 'Docs')).rejects.toThrow('ENOENT');
