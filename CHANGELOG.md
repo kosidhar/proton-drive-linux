@@ -14,6 +14,9 @@ pre-release.
 
 ### Fixed
 
+- **The sync's own downloads leave 5 GB free on your disk too,** as saves and opens through the drive do: a file you keep
+  on this device, or a newer version of one, that wouldn't fit waits, Home says how many do, and they come down once there
+  is room (#342, #329).
 - **A file you open no longer waits for the sync's large downloads:** it goes first, and they leave places free for it. Files opened from **Shared with me** and saved copies of earlier versions do too.
 - **A folder or file with the name of a Proton document beside it is no longer left "syncing" for ever:** Proton Drive doesn't take two items of one name, and the document, shown as `Notes.protondoc`, makes `Notes` look free. The app now says so at once, and the item shows as failed until you rename either one (#763).
 - **Changes on this computer are noticed at once again after it ran out of file watchers:** Linux lets all your programs

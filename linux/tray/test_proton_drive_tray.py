@@ -348,6 +348,13 @@ class StatusLineTest(unittest.TestCase):
         problems = {"unresolvedConflicts": 1, "errorItems": 0}
         self.assertEqual(tray.status_line(status(diskFull=full, stats=problems))[0], "Disk almost full")
 
+    def test_downloads_waiting_for_room(self):
+        waits = {"items": 2, "bytes": 5}
+        self.assertEqual(tray.status_line(status(waitingForRoom=waits)), ("Waiting for disk space", "protondrive-tray-error"))
+        self.assertEqual(tray.status_line(status(backups=[{"state": "idle", "waitingForRoom": waits}]))[0], "Waiting for disk space")
+        self.assertEqual(tray.status_line(status(waitingForRoom=waits, state="syncing"))[0], "Checking for changes…")
+        self.assertEqual(tray.status_line(status(waitingForRoom=None, backups=[{"state": "idle"}]))[0], "Up to date")
+
     def test_what_moves(self):
         syncing = lambda transfers: tray.status_line(status(state="syncing", activeTransfers=transfers))  # noqa: E731
         self.assertEqual(syncing([]), ("Checking for changes…", "protondrive-tray-syncing"))

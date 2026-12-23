@@ -64,6 +64,7 @@ export interface BackupStatus {
     failedItems: number;
     heldNames: number; // copies kept here, not uploaded, after a rename in Proton Drive to a name that can't be one here
     filesMissing: FilesMissingStatus | null;
+    waitingForRoom: { items: number; bytes: number } | null; // downloads that wait for room on this computer's disk
 }
 
 // What the user can do about the files missing from a backed-up folder, besides waiting for them. It never has
@@ -90,7 +91,7 @@ export interface BackupFoldersDeps {
     hostname: string;
     logger: Logger;
     // The engine of My files: a change to its files is not one to these folders, nor the other way round
-    myFiles: { knowsNode(uid: string): boolean };
+    myFiles: { knowsNode(uid: string): boolean; roomPromised?(dev: number): number };
     engineOptions?: EngineOptions; // for tests
     mountinfo?: () => string; // for tests
     lookAgainMs?: number; // for tests (LOOK_AGAIN_MS)
@@ -218,7 +219,7 @@ export class BackupFolders {
             const running = this.running.get(folder.id);
             if (!running) {
                 const lastError = this.failed.get(folder.id) ?? 'Not running';
-                return { ...base, state: 'error', lastError, lastSyncAt: null, activeTransfers: [], items: 0, failedItems: 0, heldNames: 0, filesMissing: null };
+                return { ...base, state: 'error', lastError, lastSyncAt: null, activeTransfers: [], items: 0, failedItems: 0, heldNames: 0, filesMissing: null, waitingForRoom: null };
             }
             const status = running.engine.getStatus();
             return {
@@ -231,6 +232,7 @@ export class BackupFolders {
                 failedItems: status.stats.errorItems,
                 heldNames: status.stats.nameHolds,
                 filesMissing: status.filesMissing,
+                waitingForRoom: status.waitingForRoom,
             };
         });
     }

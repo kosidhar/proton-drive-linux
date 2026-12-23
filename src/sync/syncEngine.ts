@@ -173,6 +173,11 @@ const DISK_FULL_ROOM_BYTES = 1_000_000_000;
 // An open refused for room is logged no more than once in this long (#301; see roomToDownload), as the drive helper logs
 // the writes its guard refuses: an app retrying, or walking a folder, would otherwise write a line for every try
 const ROOM_REFUSAL_LOGGED_EVERY_MS = 30_000;
+// While a download of the sync's own runs, the disk is looked at again each time this much more of it is here (#342): it
+// stops if something else took the room meanwhile, and is tried again only after ROOM_RETRY_MS, as each try can be
+// gigabytes
+const ROOM_LOOKED_AT_EVERY_BYTES = 64_000_000;
+const ROOM_RETRY_MS = 30 * 60_000;
 // Uid prefix of the remote index entries that stand for folders made here that Proton Drive doesn't have yet, holding
 // what a pending move puts in them (see applyPendingOpsToIndex). Never a node: never resolved, moved or trashed.
 const PROVISIONAL = 'provisional:';
@@ -186,6 +191,20 @@ const SLOW_DOWNLOAD_NOTICE_MS = 2000;
 const BUSY_MOVING = 'Proton Drive is busy moving files';
 // How long a start waits to check the account signed in to before going on as if offline (#35)
 const START_ACCOUNT_CHECK_MS = 10_000;
+// A download refused for room on this computer's disk (see roomToDownload). `stopped`: it had begun
+class NoRoomError extends DriveOpError {
+    constructor(readonly stopped = false) {
+        super('ENOSPC', "Not enough room on this computer's disk");
+    }
+}
+const RESERVE_TEXT = `${LOCAL_RESERVE_BYTES / 1_000_000_000} GB`;
+// The bytes a file of Proton Drive's takes here. Without a claimed size, the stored size (encrypted, so never less)
+// stands in
+function sizeToDownload(node: NodeEntity): number {
+    return node.activeRevision?.claimedSize ?? node.activeRevision?.storageSize ?? 0;
+}
+// hydrationSizes' key for a download of the sync's own: never a path, which can't hold a NUL
+const syncDownloadKey = (relPath: string) => `sync\0${relPath}`;
 // Whether a relative path is base itself or inside it
 function isSameOrUnder(relPath: string, base: string): boolean {
     return relPath === base || relPath.startsWith(`${base}/`);
@@ -665,6 +684,9 @@ export class ProtonDriveSyncEngine {
     // Items here that can't be put in Proton Drive, as something else there has their name (#763): nothing in them can
     // either. Looked at again by every pass, at no cost, until one of the two is renamed
     private readonly namesTaken = new Set<string>();
+    // Downloads of the sync's own that wait for room on this computer's disk (#342; see onceThereIsRoom): what each needs,
+    // the last pass that found it so (reconcilePasses), and when it may be tried again, by the settle clock
+    private readonly waitingForRoom = new Map<string, { bytes: number; pass: number; retryAt: number }>();
     // Local files waiting to stay as they are before they upload (see stillBeingWritten): what they were at the last look
     // (size and times), since when (by the settle clock), how long they must stay so, and the next look
     // A file let through (settled) is kept a while with what it was then, so that looking at it again doesn't wait
@@ -759,7 +781,7 @@ export class ProtonDriveSyncEngine {
             backup?: BackupRoot;
             // The engines of the other synced folders: all are told of every change to the user's cloud files, and one
             // that is only another's is left to it (see isAnothers)
-            otherEngines?: () => Iterable<{ knowsNode(uid: string): boolean }>;
+            otherEngines?: () => Iterable<{ knowsNode(uid: string): boolean; roomPromised?(dev: number): number }>;
             // For tests: the clock a timed pause is timed by, and how its end is scheduled (see setPaused)
             pauseClock?: {
                 now?: () => number;
@@ -1244,7 +1266,17 @@ export class ProtonDriveSyncEngine {
             filesMissing,
             accountMismatch: this.accountMismatch,
             diskFull: this.diskFull(),
+            waitingForRoom: this.roomWaitedFor(),
         };
+    }
+
+    // The files whose download waits for room on this computer's disk, and what they need together; null for none
+    private roomWaitedFor(): { items: number; bytes: number } | null {
+        let bytes = 0;
+        for (const waiting of this.waitingForRoom.values()) {
+            bytes += waiting.bytes;
+        }
+        return this.waitingForRoom.size === 0 ? null : { items: this.waitingForRoom.size, bytes };
     }
 
     // Whether the status says this computer's disk is almost full (#299): for DISK_FULL_SHOWN_MS after the drive's last
@@ -2193,6 +2225,11 @@ export class ProtonDriveSyncEngine {
             }
 
             this.lastSyncAt = Date.now();
+            for (const [relPath, waiting] of this.waitingForRoom) {
+                if (waiting.pass !== this.reconcilePasses) {
+                    this.forgetWaitingForRoom(relPath); // This pass had nothing to download there
+                }
+            }
             if (failed.length > 0) {
                 // Everything else synced; these are tried again at the next pass
                 const first = failed[0]!;
@@ -2402,15 +2439,17 @@ export class ProtonDriveSyncEngine {
                 if (this.driveTouched(relPath, since)) {
                     return;
                 }
-                const live = await this.liveNode(remoteNode.uid);
-                if (!live) {
-                    return;
-                }
-                // And again once its bytes are in, before it is put in place: deleted while it downloaded, it stays gone
-                const stillWanted = async () =>
-                    !this.driveTouched(relPath, since) && (await this.liveNode(live.uid).catch(() => live)) !== null;
-                // Placed only where nothing is: a file saved at its path meanwhile stays, and the next pass keeps both
-                await this.downloadRemoteToLocal(relPath, live, localFullPath, since, stillWanted, { noReplace: true });
+                await this.onceThereIsRoom(relPath, sizeToDownload(remoteNode), async () => {
+                    const live = await this.liveNode(remoteNode.uid);
+                    if (!live) {
+                        return;
+                    }
+                    // And again once its bytes are in, before it is put in place: deleted while it downloaded, it stays gone
+                    const stillWanted = async () =>
+                        !this.driveTouched(relPath, since) && (await this.liveNode(live.uid).catch(() => live)) !== null;
+                    // Placed only where nothing is: a file saved at its path meanwhile stays, and the next pass keeps both
+                    await this.downloadRemoteToLocal(relPath, live, localFullPath, since, stillWanted, { noReplace: true });
+                });
             }
             return;
         }
@@ -2609,7 +2648,9 @@ export class ProtonDriveSyncEngine {
                     await this.uploadLocalToRemote(relPath, localFullPath, parentNode, since, remoteNode.uid);
                 } else if (!localChangedSinceSync && remoteChangedSinceSync) {
                     if (!hiding) {
-                        await this.downloadRemoteToLocal(relPath, remoteNode, localFullPath, since);
+                        await this.onceThereIsRoom(relPath, sizeToDownload(remoteNode), () =>
+                            this.downloadRemoteToLocal(relPath, remoteNode, localFullPath, since),
+                        );
                     } else {
                         this.clearPendingUpload(relPath);
                     }
@@ -2735,11 +2776,15 @@ export class ProtonDriveSyncEngine {
         this.resolutionEnds.set(relPath, new Promise<void>((resolve) => (ended = resolve)));
         try {
             // keep-both: the only strategy that settles a conflict on its own, and it never replaces either side (#91)
-            const kept = await this.keepBoth(relPath, localFullPath, localSha1, remoteNode, remoteMap, since);
+            // With no room for the cloud's version and the copy, nothing is copied: a conflict that waits loses nothing
+            let kept: { copyPath: string | null } | null = null;
+            await this.onceThereIsRoom(relPath, sizeToDownload(remoteNode) + (await this.sizeHere(localFullPath)), async () => {
+                kept = await this.keepBoth(relPath, localFullPath, localSha1, remoteNode, remoteMap, since);
+            });
             if (kept === null) {
                 return; // Changed meanwhile: the next pass keeps both again, and a conflict waiting there keeps waiting
             }
-            const conflictCopyRelPath = kept.copyPath;
+            const conflictCopyRelPath = (kept as { copyPath: string | null }).copyPath;
 
             this.stateDb.settleConflict({
                 localRelPath: relPath,
@@ -3130,6 +3175,7 @@ export class ProtonDriveSyncEngine {
                     }
                     return (await computeLocalFileSha1(localFullPath).catch(() => null)) === chosenSha1;
                 };
+                await this.refuseWithoutRoom(sizeToDownload(remoteNode));
                 if (!(await this.downloadRemoteToLocal(conflict.localRelPath, remoteNode, localFullPath, since, asChosen))) {
                     throw new ConflictRefusedError(
                         409,
@@ -3142,6 +3188,7 @@ export class ProtonDriveSyncEngine {
             } else {
                 const localSha1 = await computeLocalFileSha1(localFullPath);
                 this.refuseUploadOfHeld(conflict.localRelPath); // Again, as it was read: its copy uploads
+                await this.refuseWithoutRoom(sizeToDownload(remoteNode) + (await this.sizeHere(localFullPath))); // Before it is copied
                 const kept = await this.keepBoth(conflict.localRelPath, localFullPath, localSha1, remoteNode, remoteMap, since);
                 if (kept === null) {
                     this.refuseUploadOfHeld(conflict.localRelPath); // Held as it ran: said so (#335)
@@ -3173,6 +3220,10 @@ export class ProtonDriveSyncEngine {
             return false;
         }
         const transferId = `dl:${relPath}`;
+        const promised = syncDownloadKey(relPath);
+        const size = sizeToDownload(remoteNode);
+        const outOfRoom = new AbortController();
+        let lookedAt = 0;
         this.watcher.suppressPath(relPath, 10000);
         this.activeTransfers.set(transferId, {
             id: transferId,
@@ -3199,7 +3250,20 @@ export class ProtonDriveSyncEngine {
                         current.bytesTransferred = downloadedBytes;
                         current.totalBytes = totalBytes;
                     }
+                    if (!this.hydrationSizes.has(promised)) {
+                        return; // Over already: a part that was still coming as it stopped
+                    }
+                    this.hydrationSizes.set(promised, Math.max(0, size - downloadedBytes)); // The rest is on the disk
+                    if (downloadedBytes - lookedAt >= ROOM_LOOKED_AT_EVERY_BYTES) {
+                        lookedAt = downloadedBytes;
+                        this.diskFreeNow().then(
+                            (free) => free < LOCAL_RESERVE_BYTES && outOfRoom.abort(new NoRoomError(true)),
+                            () => {}, // A disk that can't be read stops nothing
+                        );
+                    }
                 },
+                beforeDownload: () => this.roomToDownload(promised, size),
+                signal: outOfRoom.signal,
                 // Never in another folder than the one it is for (#714). Before the caller's check, which comes last
                 beforePlacing: async () => !this.folderReplaced() && (await (beforePlacing?.() ?? true)),
                 noReplace: opts.noReplace,
@@ -3244,11 +3308,15 @@ export class ProtonDriveSyncEngine {
                 this.noteSkippedSymlink(error.symlinkRelPath);
                 return false;
             }
+            if (error instanceof NoRoomError) {
+                throw error; // Not a failure of the file: the caller has it wait
+            }
             const msg = error instanceof Error ? error.message : String(error);
             this.stateDb.setItemStatus(relPath, 'error', msg);
             this.logFailureOnce(relPath, msg, `Download failed: ${msg}`);
             throw error;
         } finally {
+            this.hydrationSizes.delete(promised);
             this.activeTransfers.delete(transferId);
             this.stateEvents.touch(relPath);
             this.watcher.suppressPath(relPath, 2500);
@@ -6516,6 +6584,9 @@ export class ProtonDriveSyncEngine {
         for (const pending of this.pendingUploads) {
             mark(pending);
         }
+        for (const waiting of this.waitingForRoom.keys()) {
+            mark(waiting);
+        }
         for (const taken of this.namesTaken) {
             if (this.localItemExists(taken)) {
                 mark(taken, 'error');
@@ -6718,47 +6789,153 @@ export class ProtonDriveSyncEngine {
     // doesn't have, which it says is 0, is checked once the node is read). A disk that can't be read refuses nothing, as
     // before the check: that is logged, once until a reading works again. Nothing runs between the reading and the
     // count, so two opens at once can't both squeeze into the room of one.
+    // A download of the sync's own (#342) is refused the same way, under its syncDownloadKey; its caller has it wait, and
+    // says so (see onceThereIsRoom).
     private async roomToDownload(rel: string, size: number, counted = 0): Promise<void> {
-        if (size === 0) {
-            this.hydrationSizes.set(rel, 0);
+        const available = size === 0 ? null : await this.diskFreeIfRead();
+        if (this.leavesReserve(available, size, counted)) {
+            this.hydrationSizes.set(rel, size); // At once: nothing may run between the reading and the count
             return;
         }
-        let available: number | null;
+        if (!rel.startsWith(syncDownloadKey(''))) {
+            this.driveRefused(size, available!);
+            this.logRoomRefusal(`download ${rel} for an app to open it`, size, available!);
+        }
+        throw new NoRoomError();
+    }
+
+    // The free bytes of the store's disk now, or null if they can't be read
+    private async diskFreeIfRead(): Promise<number | null> {
         try {
-            available = await this.diskFreeNow();
+            const available = await this.diskFreeNow();
             this.hydrateDiskUnreadLogged = false;
+            return available;
         } catch (error: unknown) {
-            available = null;
             if (!this.hydrateDiskUnreadLogged) {
                 this.hydrateDiskUnreadLogged = true;
-                this.logger.warn(`Couldn't read the free space of this computer's disk before downloading ${rel}: ${messageOf(error)}`);
+                this.logger.warn(`Couldn't read the free space of this computer's disk before a download: ${messageOf(error)}`);
             }
+            return null;
         }
+    }
+
+    // Whether the store's disk, with `available` bytes free by a reading just made, keeps the reserve once `size` more and
+    // the downloads under way are on it, those of the other engines (the backed-up folders) on the same disk included. True
+    // when it couldn't be read, or there is nothing to make room for. Never waits (see roomToDownload)
+    private leavesReserve(available: number | null, size: number, counted = 0): boolean {
+        if (available === null || size === 0) {
+            return true;
+        }
+        const dev = this.storeDisk();
         let underWay = -counted;
         for (const bytes of this.hydrationSizes.values()) {
             underWay += bytes;
         }
-        if (available !== null && available - (size + underWay) < LOCAL_RESERVE_BYTES) {
-            this.driveRefused(size, available);
-            this.logRoomRefusal(rel, size, available);
-            throw new DriveOpError('ENOSPC', "Not enough room on this computer's disk");
+        if (dev !== null) {
+            for (const other of this.options.otherEngines?.() ?? []) {
+                underWay += other.roomPromised?.(dev) ?? 0;
+            }
         }
-        this.hydrationSizes.set(rel, size);
+        return available - (size + underWay) >= LOCAL_RESERVE_BYTES;
+    }
+
+    // Whether there is room for a download now, which counts nothing: the download itself is checked again as it begins
+    private async hasRoomFor(size: number): Promise<boolean> {
+        return this.leavesReserve(await this.diskFreeIfRead(), size);
+    }
+
+    // The disk the store is on, by its device number
+    private storeDisk(): number | null {
+        try {
+            return statSync(this.localRoot()).dev;
+        } catch {
+            return null;
+        }
+    }
+
+    // What this engine's downloads under way are still to put on that disk (see leavesReserve)
+    roomPromised(dev: number): number {
+        let bytes = 0;
+        for (const size of this.hydrationSizes.values()) {
+            bytes += size;
+        }
+        return bytes > 0 && this.storeDisk() === dev ? bytes : 0;
+    }
+
+    private async sizeHere(fullPath: string): Promise<number> {
+        return (await lstat(fullPath).catch(() => null))?.size ?? 0;
+    }
+
+    // Runs a download of the sync's own if this computer's disk has room for it (#342). If not, or if the disk filled up as
+    // it ran, it waits, which is no failure: nothing here changes, the status counts it, and the next passes try again
+    // until there is room.
+    private async onceThereIsRoom(relPath: string, size: number, download: () => Promise<unknown>): Promise<void> {
+        const before = this.waitingForRoom.get(relPath);
+        let stopped = false;
+        if (!before || this.settleNow() >= before.retryAt) {
+            if (await this.hasRoomFor(size)) {
+                try {
+                    await download();
+                    this.forgetWaitingForRoom(relPath);
+                    return;
+                } catch (error: unknown) {
+                    if (!(error instanceof NoRoomError)) {
+                        this.forgetWaitingForRoom(relPath); // It fails for another reason now, which is what is said
+                        throw error;
+                    }
+                    stopped = error.stopped;
+                }
+            }
+        }
+        const retryAt = stopped ? this.settleNow() + ROOM_RETRY_MS : (before?.retryAt ?? 0);
+        if (this.waitingForRoom.size === 0) {
+            // The first of a shortage: the status counts them all
+            const details = `Waiting for room on this computer's disk: Proton Drive keeps ${RESERVE_TEXT} free on it`;
+            this.stateDb.logActivity({ action: 'sync', localRelPath: relPath, details });
+        }
+        this.waitingForRoom.set(relPath, { bytes: size, pass: this.reconcilePasses, retryAt });
+        if (!before) {
+            this.logger.info(`${relPath} waits for room to download: Proton Drive keeps ${RESERVE_TEXT} free on this computer's disk (${size} bytes asked)`);
+            this.stateEvents.touch(relPath);
+        }
+    }
+
+    private forgetWaitingForRoom(relPath: string): void {
+        if (this.waitingForRoom.delete(relPath)) {
+            this.stateEvents.touch(relPath);
+        }
+    }
+
+    private forgetWaitingForRoomWithin(relPath: string): void {
+        for (const waiting of [...this.waitingForRoom.keys()]) {
+            if (relPath === '' || isWithin(waiting, relPath)) {
+                this.forgetWaitingForRoom(waiting);
+            }
+        }
+    }
+
+    // A conflict the user settles by hand, with no room for Proton Drive's version: said before anything is done
+    private async refuseWithoutRoom(size: number): Promise<void> {
+        if (!(await this.hasRoomFor(size))) {
+            throw new ConflictRefusedError(
+                409,
+                `Not enough room on this computer's disk for Proton Drive's version: Proton Drive keeps ${RESERVE_TEXT} free on it. Free up some space, then try again`,
+            );
+        }
     }
 
     // The log's line for an open refused for room (see roomToDownload), unless one was written in the last
     // ROOM_REFUSAL_LOGGED_EVERY_MS: the status says the disk is almost full, and this is where the user finds which
     // file, and how much it asked for
-    private logRoomRefusal(rel: string, size: number, available: number): void {
+    private logRoomRefusal(what: string, size: number, available: number): void {
         const now = this.settleNow();
         const last = this.roomRefusalLoggedAt;
         if (last !== null && now >= last && now - last < ROOM_REFUSAL_LOGGED_EVERY_MS) {
             return;
         }
         this.roomRefusalLoggedAt = now;
-        const reserve = `${LOCAL_RESERVE_BYTES / 1_000_000_000} GB`;
         this.logger.info(
-            `Not enough room to download ${rel} for an app to open it: Proton Drive keeps ${reserve} free on this computer's disk (${size} bytes asked, ${available} available)`,
+            `Not enough room to ${what}: Proton Drive keeps ${RESERVE_TEXT} free on this computer's disk (${size} bytes asked, ${available} available)`,
         );
     }
 
@@ -9363,8 +9540,10 @@ export class ProtonDriveSyncEngine {
                     pinned.stillAsked = current;
                     return this.availabilityResult(relPath);
                 case 'free':
+                    this.forgetWaitingForRoomWithin(relPath); // What is still kept in it waits again from the next pass on
                     return this.freeUpSpace(relPath, entry.uid, current, keepPinned);
                 case 'hide':
+                    this.forgetWaitingForRoomWithin(relPath);
                     return this.hide(relPath, entry.uid, current, false);
                 case 'unhide':
                     return this.unhide(relPath, entry.uid);
