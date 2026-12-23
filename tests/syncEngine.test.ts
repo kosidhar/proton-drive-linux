@@ -16742,6 +16742,7 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
             let running = 0;
             let most = 0;
             let uploads = 0;
+            let uploaded = 0;
             let release!: () => void;
             const gate = new Promise<void>((resolve) => (release = resolve));
             const real = (engine as any).uploadLocalToRemote.bind(engine);
@@ -16752,6 +16753,7 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
                 most = Math.max(most, running);
                 try {
                     const result = await real(rel, ...rest);
+                    uploaded++;
                     await Bun.sleep(5);
                     if (nth === 1) await gate; // the first look stays at work after its upload
                     return result;
@@ -16762,7 +16764,7 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
             // Straight to the look, past the turns of #90: as looks resumed together after an availability change
             const look = (engine as any).handleLocalFileChangeNow.bind(engine);
             const first = look('a.txt');
-            for (let i = 0; i < 100 && uploads === 0; i++) await Bun.sleep(5); // v1 is up, and the first look holds on
+            for (let i = 0; i < 400 && uploaded === 0; i++) await Bun.sleep(5); // v1 is up, and the first look holds on
             await writeFile(file, 'v2 is longer'); // changed again: both later looks have something to upload
             const later = [look('a.txt'), look('a.txt')];
             await Bun.sleep(10);
