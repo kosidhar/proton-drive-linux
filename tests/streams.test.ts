@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { createStreams, forgetStreamCache, isCopyingTool, PART_BYTES, streamCacheDir, STREAM_MIN_BYTES, type StreamsDeps } from '../src/daemon/streams';
+import { DOWNLOAD_PLACES, downloadPlaces } from '../src/sdk/downloadPlaces';
 import { DriveOpError } from '../src/sync/driveOps';
 import { LOCAL_RESERVE_BYTES } from '../src/sync/syncEngine';
 
@@ -384,5 +385,39 @@ describe("the streams' cache (#516)", () => {
         await forgetStreamCache(dir);
         expect(readdirSync(dir)).toEqual([]);
         await forgetStreamCache(dir);
+    });
+
+    // #749
+    test("a file read in parts gets its place before the sync's files that wait, and gives it back once nothing reads", async () => {
+        const t = setup();
+        const places = downloadPlaces(t.sdk);
+        const taken = await Promise.all(Array.from({ length: DOWNLOAD_PLACES }, () => places.take({ forApp: false, size: 1 })));
+        let synced = false;
+        const waiting = places.take({ forApp: false, size: 1 }).then((giveBack) => {
+            synced = true;
+            return giveBack;
+        });
+        const opening = t.open(); // an open takes its place at once
+        await Bun.sleep(20);
+        expect(t.state.opened).toBe(0);
+        taken[0]!();
+        await t.read(await opening, 0);
+        expect(synced).toBe(false);
+        (await waiting)(); // the reader's place, once it has been idle
+        expect(t.state.places).toBe(0);
+    });
+
+    test('a file closed by a sign-out while it waits for its place leaves the line', async () => {
+        const t = setup();
+        const places = downloadPlaces(t.sdk);
+        const taken = await Promise.all(Array.from({ length: DOWNLOAD_PLACES }, () => places.take({ forApp: false, size: 1 })));
+        const opening = t.open();
+        opening.catch(() => {});
+        await Bun.sleep(20);
+        await t.streams.clear();
+        await expect(opening).rejects.toThrow();
+        taken[0]!();
+        (await places.take({ forApp: false, size: 1 }))();
+        expect(t.state.opened).toBe(0);
     });
 });

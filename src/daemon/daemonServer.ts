@@ -183,7 +183,7 @@ export async function startSyncDaemon(options: {
         return Number(fs.bavail) * Number(fs.bsize);
     };
     const fetchSharedFile = async (node: NodeEntity, toPath: string, revision?: Revision) => {
-        const result = await downloadDriveNodeToLocal({ sdk: runtime.sdk, logger: redactingLogger(runtime.logger), remoteNode: node, localPath: toPath, revision });
+        const result = await downloadDriveNodeToLocal({ sdk: runtime.sdk, logger: redactingLogger(runtime.logger), remoteNode: node, localPath: toPath, revision, forApp: true });
         if (result.status !== 'downloaded') throw new ShareError('This file can only be opened on drive.proton.me');
     };
     // The shares' trees the daemon follows, so the SDK hears of sharers' changes (#655)

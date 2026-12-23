@@ -14,6 +14,7 @@ pre-release.
 
 ### Fixed
 
+- **A file you open no longer waits for the sync's large downloads:** it goes first, and they leave places free for it. Files opened from **Shared with me** and saved copies of earlier versions do too.
 - When the Proton Drive folder goes away while it syncs (its disk unplugged or unmounted, the folder moved), nothing in it is taken for deleted any more: Proton Drive waits for the files, as it already did when they were missing before a sync began, instead of sending them to the Proton Drive trash. The same goes for a folder replaced by another one, also while the app wasn't running. A file that can't be read (no permission, a disk error) is never taken for deleted either (#714).
 - A file an app closes through the drive just as it is renamed (or the folder it is in is) is now reported under its new name: a file found not fully written (disk nearly full) is held at the right place, instead of the hold missing it and the file uploading over the version in Proton Drive (#323).
 - When the drive is unmounted in an orderly way (a remount, a layout switch), a file found not fully written (disk nearly full) just before is still held back: the drive's notice of it reaches the app before the drive stops, instead of being lost, which let the file upload over the version in Proton Drive (#322).

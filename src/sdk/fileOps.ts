@@ -16,6 +16,7 @@ import { isProtonDocument, isProtonSheet } from '@protontech/drive-sdk/internal/
 
 import { ensureNoSymlinkDir, findSymlinkInPath, SymlinkPathError } from '../sync/localPath';
 import { moveWithoutReplacing } from '../sync/localMove';
+import { downloadPlaces } from './downloadPlaces';
 import { getName, quotedName } from './node';
 
 export const THIRD_PARTY_DISCLOSURE = 'This is a third-party application not officially supported by Proton.';
@@ -410,6 +411,8 @@ export async function downloadDriveNodeToLocal(options: {
     // A new file: placed only where nothing is, never over what was saved there while it downloaded (skipped-changed)
     // (#575)
     noReplace?: boolean;
+    // An app or the user waits for it (see downloadRevisionToFile)
+    forApp?: boolean;
 }): Promise<DownloadResult> {
     const { sdk, logger, remoteNode, localPath, rootDir, onProgress } = options;
 
@@ -463,7 +466,7 @@ export async function downloadDriveNodeToLocal(options: {
     }
 
     const tempPath = path.join(parentDir, `.proton-drive-tmp-${process.pid}-${randomUUID()}`);
-    const downloaded = await downloadRevisionToFile({ sdk, logger, remoteNode, revision, filePath: tempPath, onProgress });
+    const downloaded = await downloadRevisionToFile({ sdk, logger, remoteNode, revision, filePath: tempPath, forApp: options.forApp, onProgress });
     // Its time is set, and it is looked at, before it is placed: what it is then is what was downloaded. Set after, a
     // write between the placing and the setting would get the cloud's time and pass for the download (#199). Before
     // beforePlacing too: between its check that the file here is unchanged and the placing, nothing may wait, or a
@@ -535,10 +538,12 @@ export async function downloadRevisionToFile(options: {
     remoteNode: NodeEntity;
     filePath: string;
     revision?: Revision;
+    // An app or the user waits for it: it goes before the sync's own (see DownloadPlaces)
+    forApp?: boolean;
     onStart?: () => void;
     onProgress?: (downloadedBytes: number, totalBytes: number) => void;
 }): Promise<{ sha1: string; size: number; mtimeMs: number }> {
-    const { sdk, logger, remoteNode, filePath, onStart, onProgress } = options;
+    const { sdk, logger, remoteNode, filePath, forApp = false, onStart, onProgress } = options;
     if (isUnsupportedRemoteNode(remoteNode)) {
         throw new Error(`${quotedName(getName(remoteNode))} is a Proton Docs or Sheets document, which only opens on the web`);
     }
@@ -570,13 +575,16 @@ export async function downloadRevisionToFile(options: {
         locked: false,
     };
 
+    let givePlaceBack: (() => void) | undefined;
     try {
+        givePlaceBack = await downloadPlaces(sdk).take({ forApp, size: revision.claimedSize ?? revision.storageSize ?? 0 });
         const downloader = await sdk.getFileRevisionDownloader(revision.uid);
         const controller = downloader.downloadToStream(writableStream, (downloadedBytes) => {
             onProgress?.(downloadedBytes, expectedSize);
         });
         onStart?.();
         await controller.completion();
+        givePlaceBack();
         await writer.end();
 
         const actualSha1 = await computeLocalFileSha1(filePath);
@@ -596,6 +604,8 @@ export async function downloadRevisionToFile(options: {
         }
         await unlink(filePath).catch(() => {});
         throw error;
+    } finally {
+        givePlaceBack?.();
     }
 }
 

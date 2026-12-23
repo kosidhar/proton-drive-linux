@@ -1,3 +1,5 @@
+import { shareDownloadPlaces } from '../sdk/downloadPlaces';
+
 // What a watch of the changes made to Proton Drive is told: one began, or one is over (it landed, failed or was let go)
 export interface CloudChangeWatch {
     began(): void;
@@ -46,7 +48,7 @@ const UPLOADS = new Set(['uploadFromStream', 'uploadFromFile']);
 // until it ends or is left; an upload from uploadFromStream or uploadFromFile until its completion settles, when the file
 // lands (the uploader itself is only asked for before). Reads go straight through. What is set on it is set on the client.
 export function watchCloudChanges<T extends object>(client: T, watch: CloudChangeWatch): T {
-    return new Proxy(client, {
+    const watching = new Proxy(client, {
         get(target, prop) {
             const value = Reflect.get(target, prop, target);
             if (typeof value !== 'function') {
@@ -58,6 +60,8 @@ export function watchCloudChanges<T extends object>(client: T, watch: CloudChang
             return (...args: unknown[]) => watched(watch, () => value.apply(target, args));
         },
     });
+    shareDownloadPlaces(watching, client);
+    return watching;
 }
 
 function watched(watch: CloudChangeWatch, call: () => unknown): unknown {
