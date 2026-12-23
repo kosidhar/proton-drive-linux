@@ -37,6 +37,13 @@ describe("local times follow the system's time zone rules", () => {
         }
     });
 
+    test("the tests' own dates are right on the day the clocks change too", () => {
+        const helper = path.join(import.meta.dir, 'helpers', 'clockDate');
+        const code = `import { clockDate } from '${helper}'; import { localTime } from 'SRC/localTime';
+            console.log([[2026, 10, 1, 5, 0], [2026, 2, 8, 6, 0]].map((at) => Object.values(localTime(clockDate(...at))).join(' ')).join('|'))`;
+        expect(run('EST5EDT,M3.2.0,M11.1.0', code)).toBe('2026 11 1 5 0 0|2026 3 8 6 0 0');
+    });
+
     test('a date that is none is no crash', () => {
         expect(localTime(new Date(NaN)).year).toBeNaN();
     });
