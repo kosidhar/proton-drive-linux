@@ -133,10 +133,10 @@ const LOCAL_FAILURES: Record<string, string> = {
     EROFS: "it is read-only",
 };
 
-function localFailure(e: unknown): { code: string; error: ShareError } | null {
+export function localFailure(e: unknown, what = "Couldn't save to your Downloads folder"): { code: string; error: ShareError } | null {
     const code = (e as NodeJS.ErrnoException | null)?.code;
     const why = typeof code === 'string' ? LOCAL_FAILURES[code] : undefined;
-    return why === undefined || code === undefined ? null : { code, error: new ShareError(`Couldn't save to your Downloads folder: ${why}`) };
+    return why === undefined || code === undefined ? null : { code, error: new ShareError(`${what}: ${why}`) };
 }
 
 const FALLBACK_NAME = 'Shared file';

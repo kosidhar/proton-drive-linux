@@ -6,6 +6,8 @@ import {
     NodeType,
     NodeWithSameNameExistsValidationError,
     type ProtonDriveClient,
+    RevisionState,
+    type Revision,
     ValidationError,
 } from '@protontech/drive-sdk';
 
@@ -30,6 +32,18 @@ export function makeMockDrive(options: { slashFreeUids?: boolean } = {}) {
         trashed: [] as string[][],
         renamed: [] as Array<{ uid: string; name: string }>,
         moved: [] as Array<{ uid: string; parentUid: string }>,
+        restored: [] as string[],
+    };
+    // Each file's earlier versions, newest first, by node uid: what a new revision or a restore replaced
+    const earlier = new Map<string, Array<{ revision: Revision; content: string }>>();
+    let nextRevision = 2;
+    // The node with new content as its current version; the one it had goes to its earlier ones
+    const revise = (node: MockNode, content: string, claimed: Partial<Revision> = {}) => {
+        const past = earlier.get(node.uid) ?? [];
+        earlier.set(node.uid, [{ revision: { ...node.activeRevision!, state: RevisionState.Superseded }, content: node.content ?? '' }, ...past]);
+        const made = makeMockNode({ uid: node.uid, parentUid: node.parentUid, nameStr: nameOf(node), type: NodeType.File, content });
+        const revision = { ...made.activeRevision!, ...claimed, uid: `${node.uid}~rev${nextRevision++}` };
+        nodes.set(node.uid, { ...made, activeRevision: revision });
     };
     const failListing = new Set<string>(); // folder uids whose listing fails
     // SDK methods (by name) whose next call fails with the error given, once each
@@ -142,7 +156,9 @@ export function makeMockDrive(options: { slashFreeUids?: boolean } = {}) {
             maybeFail('getFileRevisionDownloader');
             const nodeUid = revisionUid.replace(/~rev\d+$/, '');
             calls.downloads.push(pathOf(nodeUid));
-            const bytes = Buffer.from(nodes.get(nodeUid)?.content ?? '');
+            const node = nodes.get(nodeUid);
+            const old = node?.activeRevision?.uid === revisionUid ? undefined : earlier.get(nodeUid)?.find((v) => v.revision.uid === revisionUid);
+            const bytes = Buffer.from(old?.content ?? node?.content ?? '');
             return {
                 downloadToStream: (writable: WritableStream, onProgress?: (b: number) => void) => {
                     const writer = writable.getWriter();
@@ -190,20 +206,28 @@ export function makeMockDrive(options: { slashFreeUids?: boolean } = {}) {
                     const buf = await readUpload(stream, metadata);
                     const current = nodes.get(nodeUid);
                     if (!current) throw new Error(`Node ${nodeUid} not found`);
-                    nodes.set(
-                        nodeUid,
-                        makeMockNode({
-                            uid: nodeUid,
-                            parentUid: current.parentUid,
-                            nameStr: nameOf(current),
-                            type: NodeType.File,
-                            sha1: metadata.expectedSha1,
-                            content: buf.toString('utf8'),
-                        }),
-                    );
+                    revise(current, buf.toString('utf8'));
                     return { completion: async () => ({ nodeUid }) };
                 },
             };
+        },
+        iterateRevisions: async function* (node: NodeEntity | string) {
+            maybeFail('iterateRevisions');
+            const nodeUid = typeof node === 'string' ? node : node.uid;
+            const current = nodes.get(nodeUid);
+            if (!current?.activeRevision) throw new ValidationError('Item not found');
+            yield current.activeRevision;
+            for (const { revision } of earlier.get(nodeUid) ?? []) yield revision;
+        },
+        // As the API does: a new version with the old one's content, time and checksum; the one it replaces stays
+        restoreRevision: async (revisionUid: string) => {
+            maybeFail('restoreRevision');
+            const nodeUid = revisionUid.replace(/~rev\d+$/, '');
+            const old = earlier.get(nodeUid)?.find((v) => v.revision.uid === revisionUid);
+            if (!old) throw new ValidationError('Revision not found');
+            const { claimedModificationTime, claimedDigests, claimedSize } = old.revision;
+            revise(nodes.get(nodeUid)!, old.content, { claimedModificationTime, claimedDigests, claimedSize });
+            calls.restored.push(revisionUid);
         },
         // Takes nodes or uids, as the SDK does
         trashNodes: async function* (trash: Array<NodeEntity | string>) {
@@ -272,6 +296,8 @@ export function makeMockDrive(options: { slashFreeUids?: boolean } = {}) {
 
     return {
         root,
+        // A new version of a file, made on another device
+        edit: (relPath: string, content: string) => revise(nodes.get(uid(relPath))!, content),
         nodes,
         add,
         duringUploadRead,

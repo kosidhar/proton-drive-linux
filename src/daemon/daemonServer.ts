@@ -38,6 +38,7 @@ import { createSharedDrive, refreshingShared, sharedCacheDir, sharedRootName, sh
 import { createSharedEdits, currentNode, withPendingEdits } from './sharedEdits';
 import { createSharedWithMeService, redactingLogger } from './sharedWithMe';
 import { createShareService, ShareError } from './shareService';
+import { createVersionService, versionPlaces } from './versions';
 import { refuseOnTcp } from './tcpRefusals';
 import { createStatusRoute } from './statusRoute';
 import { findHelper, fuseAvailable, mergeStrayInto, VfsSupervisor } from './vfsSupervisor';
@@ -774,6 +775,10 @@ export async function startSyncDaemon(options: {
                     },
                     logActivity: (entry) => stateDb.logActivity(entry),
                     now: Date.now,
+                }),
+                versions: createVersionService({
+                    sdk: runtime.sdk,
+                    placeOf: versionPlaces({ engine, syncDir: () => stateDb.getSettings().syncDir, backups, inSharedFolder }),
                 }),
                 // Each item's path in the drive while the folder shows it, for the page's Show in Files (#636)
                 sharedWithMe: withPendingEdits(

@@ -364,6 +364,7 @@ describe('controlServerOptions wires the file manager to the engine and the driv
         const { events } = manualEvents();
         const asked: string[] = [];
         const backups = { folders: () => [], onChange: () => () => {} };
+        const versions = {};
         const opts = controlServerOptions({
             socketPath: '/nowhere',
             engine: { itemStates: (rel: string) => (asked.push(rel), null), stateEvents: events } as never,
@@ -373,7 +374,9 @@ describe('controlServerOptions wires the file manager to the engine and the driv
             signOut: async () => {},
             makeRemoteFolder: (async () => ({ uid: 'x', name: 'x' })) as never,
             backups: backups as never,
+            versions: versions as never,
         });
+        expect(opts.versions as unknown).toBe(versions);
         expect(opts.fileManager!.backups as unknown).toBe(backups);
         expect(opts.fileManager!.root()).toEqual({ syncDir: '/home/u/Drive', mode: 'plain', mounted: false });
         expect(opts.fileManager!.states('Docs')).toBeNull();

@@ -9,6 +9,7 @@ pre-release.
 ### Added
 
 - Other folders, such as `~/Documents`, can be backed up under this computer in Proton Drive's **Computers**, synced both ways: add them in **Settings › Backed-up folders**, or with `protondrive backup add <folder>`. Home and the tray show each folder's transfers and problems, and this computer can be renamed. A folder that goes missing, or whose copy in Proton Drive is deleted, waits, and nothing is deleted on the other side; when only some of its files are missing, Home offers to download them again or delete them from Proton Drive too. Files, Nemo and Dolphin show the same status icons in them as in the drive (#716, #717, #718).
+- A file's earlier versions, from the command line: `protondrive versions list <file>` shows them, `versions restore` makes one the current version (the one it replaces stays in the list), and `versions copy` saves one as a new file next to it. A file with changes that haven't synced is never overwritten by a restore (#733).
 
 ### Fixed
 

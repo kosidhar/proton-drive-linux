@@ -33,6 +33,7 @@ export function controlServerOptions(deps: {
     sharedWithMe?: ControlServerOptions['sharedWithMe'];
     shareSignedIn?: ControlServerOptions['shareSignedIn'];
     shareLog?: ControlServerOptions['shareLog'];
+    versions?: ControlServerOptions['versions'];
     backups?: BackupSource & Pick<BackupFolders, 'sync' | 'folders' | 'onChange'>;
     sharedDrive?: ControlServerOptions['sharedDrive'];
     localTopNames?: ControlServerOptions['localTopNames'];
@@ -48,6 +49,7 @@ export function controlServerOptions(deps: {
         space: deps.space,
         share: deps.share,
         sharedWithMe: deps.sharedWithMe,
+        versions: deps.versions,
         shareSignedIn: deps.shareSignedIn,
         shareLog: deps.shareLog,
         sharedDrive: deps.sharedDrive,
