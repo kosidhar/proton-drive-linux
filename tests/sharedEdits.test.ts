@@ -422,7 +422,7 @@ describe('renames, folders, deletes and the top, in shared items (#635)', () => 
         proton.top.find((n) => n.uid === 'a').membership = { ...proton.top.find((n) => n.uid === 'a').membership, role: 'editor' };
         const e = editing({}, withCache({}, proton));
         await save(e, 'photo.jpg', 'pixels');
-        await until(() => e.inDownloads().includes('photo.jpg'));
+        await until(() => e.inDownloads().includes('photo.jpg') && e.notices.length > 0);
         expect(e.notices[0]).toContain("files can't be added to the top of Shared with me");
         expect(e.uploads).toEqual([]);
 
