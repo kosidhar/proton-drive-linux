@@ -374,7 +374,7 @@ describe('drive routes', () => {
             async open(rel: string, opener: string | undefined) {
                 calls.push(['open', rel, opener]);
                 if (rel === 'hidden.mkv') throw new DriveOpError('EACCES', 'Hidden: hidden.mkv');
-                return rel === 'small.txt' ? { whole: true as const } : { stream: 'id-1', size: 100 };
+                return rel === 'small.txt' ? { whole: true as const } : { stream: 'id-1', size: 100, version: 'v1' };
             },
             async read(stream: string, offset: number) {
                 calls.push(['read', stream, offset]);
@@ -385,7 +385,7 @@ describe('drive routes', () => {
         const server = await startControlServer({ socketPath, engine: makeFake() as never, streams });
         cleanups.push(() => server.stop());
         const answer = async (route: string, body: unknown) => (await post(socketPath, route, body)).json();
-        expect(await answer('/vfs/stream', { path: 'Films/é.mkv', opener: 'vlc' })).toEqual({ ok: true, stream: 'id-1', size: 100 });
+        expect(await answer('/vfs/stream', { path: 'Films/é.mkv', opener: 'vlc' })).toEqual({ ok: true, stream: 'id-1', size: 100, version: 'v1' });
         expect(await answer('/vfs/stream', { path: 'small.txt', opener: '' })).toEqual({ ok: true, whole: true });
         expect(await answer('/vfs/stream/read', { stream: 'id-1', offset: 42 })).toEqual({ ok: true, path: '/cache/part', start: 0, length: 100 });
         expect(calls).toEqual([['open', 'Films/é.mkv', 'vlc'], ['open', 'small.txt', undefined], ['read', 'id-1', 42]]);

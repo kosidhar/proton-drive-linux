@@ -420,4 +420,19 @@ describe("the streams' cache (#516)", () => {
         (await places.take({ forApp: false, size: 1 }))();
         expect(t.state.opened).toBe(0);
     });
+
+    // #752: the helper keeps each version's pages apart by it
+    test('every open is told which version it is', async () => {
+        const t = setup();
+        const versionOf = async (rel: string) => {
+            const answer = await t.streams.open(rel, 'vlc');
+            return 'version' in answer ? answer.version : null;
+        };
+        const first = await versionOf('film.mkv');
+        expect(first).toMatch(/^[0-9a-f]{32}$/);
+        expect(await versionOf('film.mkv')).toBe(first);
+        expect(await versionOf('other.mkv')).not.toBe(first);
+        t.state.version = 2;
+        expect(await versionOf('film.mkv')).not.toBe(first);
+    });
 });

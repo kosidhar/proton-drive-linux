@@ -108,6 +108,7 @@ impl DriveFs {
             shared_cache: OnceLock::new(),
             shared_work: OnceLock::new(),
             stream_cache: OnceLock::new(),
+            outdated: Mutex::new(HashSet::new()),
         });
         start_unlinker(Arc::downgrade(&state), dropped);
         DriveFs { state }
@@ -254,6 +255,8 @@ struct State {
     shared_work: OnceLock<PathBuf>,
     /// Where the daemon keeps the parts of large files read as they come (#516); unset, every file opens whole
     stream_cache: OnceLock<PathBuf>,
+    /// Numbers whose path has a newer one: see `outdate`
+    outdated: Mutex<HashSet<u64>>,
 }
 
 /// Recently opened folders and their last-known child entries, bounded so deep walks don't grow without limit (#408).
@@ -931,22 +934,50 @@ impl State {
         })
     }
 
-    /// The size of the version an app opened last to read in parts (#516), while it is open: newer than the listing's
-    /// just after a change, and the kernel asks for a file's size without saying by which open
+    /// The size of the version read in parts under this number (#516), while it is open: newer than the listing's just
+    /// after a change, and the kernel asks for a file's size without saying by which open
     fn streamed_size(&self, ino: u64) -> Option<u64> {
-        let handles = lock(&self.handles);
-        let streamed = handles.iter().filter_map(|(fh, (of, handle))| match handle {
-            Handle::Streamed(streamed, _) if *of == ino => Some((*fh, streamed.size)),
+        lock(&self.handles).values().find_map(|(of, handle)| match handle {
+            Handle::Streamed(streamed, _) if *of == ino => Some(streamed.size),
             _ => None,
-        });
-        streamed.max().map(|(_, size)| size)
+        })
     }
 
-    /// How a file here opens. The kernel keeps one set of pages for a file, which every open of it shares, and a program
-    /// that maps a file read in parts (#516) fills them with the version it opened: while one is open, the others go
-    /// past those pages, or they would read that version as the newer one.
-    fn file_flags(&self, ino: u64) -> FopenFlags {
-        if self.streamed_size(ino).is_some() { FopenFlags::FOPEN_DIRECT_IO } else { FopenFlags::empty() }
+    // The kernel keeps one set of pages for each number, which every program that maps the file into memory shares, and
+    // so do most opens. So a number under which a version is being read in parts (#516) is that version's alone (#752):
+    // an open of anything else at the path, a newer version or the file whole, gives the path a new number, as replacing
+    // a file does on a disk, and answers ESTALE. The kernel then looks the path up again and opens what it finds there.
+    // What is open under the old number reads on.
+
+    /// The path of `ino` gets a new number at its next look-up, and `ino` is stale from now on.
+    fn outdate(&self, ino: u64) -> Errno {
+        lock(&self.outdated).insert(ino);
+        lock(&self.inodes).leave_path(ino);
+        Errno::ESTALE
+    }
+
+    /// Why nothing is at a number's path: its path has a newer number, or it is gone.
+    fn pathless(&self, ino: INodeNo) -> Errno {
+        if lock(&self.outdated).contains(&ino.0) { Errno::ESTALE } else { Errno::ENOENT }
+    }
+
+    /// Opens a file that is here, or to be written: `add_open`, unless a version is being read in parts under this
+    /// number.
+    fn open_whole(&self, ino: u64, handle: Handle, writing: Option<bool>, reply: ReplyOpen) {
+        let fh = {
+            let mut handles = lock(&self.handles);
+            let streamed = handles.values().any(|(of, open)| *of == ino && matches!(open, Handle::Streamed(..)));
+            (!streamed).then(|| {
+                let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
+                handles.insert(fh, (ino, handle));
+                fh
+            })
+        };
+        let Some(fh) = fh else { return reply.error(self.outdate(ino)) };
+        if let Some(replacing) = writing {
+            self.begin_writing(ino, fh, replacing);
+        }
+        reply.opened(FileHandle(fh), FopenFlags::empty())
     }
 
     fn is_trash_path(&self, rel: &Path) -> bool {
@@ -1410,6 +1441,14 @@ impl State {
         }
     }
 
+    /// What the file read in parts under this number is, if one is.
+    fn streamed_attr(&self, ino: u64) -> Option<FileAttr> {
+        let fh = lock(&self.handles).iter().find_map(|(fh, (of, handle))| {
+            (*of == ino && matches!(handle, Handle::Streamed(..))).then_some(*fh)
+        })?;
+        self.open_attr(ino, FileHandle(fh))
+    }
+
     fn cached_attr(&self, ino: u64, rel: Option<&Path>, meta: &Metadata) -> FileAttr {
         let mut attr = self.attr(ino, &Node::Local(meta.clone()));
         attr.perm = 0o444;
@@ -1618,16 +1657,21 @@ impl State {
         let opener = if tid == 0 { None } else { process_comm(tid) };
         let opened = self.daemon.stream_open(rel_str, opener.as_deref(), &|| opener_interrupted(tid));
         let opened = opened.map_err(|err| download_failure(rel_str, &err))?;
-        let Some((id, size)) = opened else { return Ok(None) };
-        // Not while the file is open whole, by an app that came first or from before its space was freed: that open reads
-        // through the kernel's pages (see file_flags). Looked up and added in one step, as whole opens add themselves
-        // before they look for this one
+        let Some((id, size, version)) = opened else { return Ok(None) };
+        let streamed = Streamed::new(id, size, version);
+        // Under this number only while everything open there is of the same version (see `outdate`). Not while the file is
+        // open whole, by an app that came first or from before its space was freed. Looked up and added in one step
         let mut handles = lock(&self.handles);
-        if handles.values().any(|(of, handle)| *of == ino && matches!(handle, Handle::File(_))) {
+        let open: Vec<&Handle> = handles.values().filter(|(of, _)| *of == ino).map(|(_, handle)| handle).collect();
+        if open.iter().any(|handle| matches!(handle, Handle::File(_) | Handle::Deferred(_))) {
             return Ok(None);
         }
+        if open.iter().any(|handle| matches!(handle, Handle::Streamed(other, _) if !other.same_version(&streamed))) {
+            drop(handles);
+            return Err(Failure { errno: self.outdate(ino), line: None });
+        }
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-        handles.insert(fh, (ino, Handle::Streamed(Arc::new(Streamed::new(id, size)), Arc::new(entry))));
+        handles.insert(fh, (ino, Handle::Streamed(Arc::new(streamed), Arc::new(entry))));
         Ok(Some(FileHandle(fh)))
     }
 
@@ -1673,8 +1717,7 @@ impl State {
             match self.stream_open(ino, tid, &rel) {
                 Ok(Some(fh)) => {
                     self.refresh_size(ino);
-                    // Past the kernel's cache of the file's pages, which every open of the file shares: parts of this
-                    // version must never be read as, or saved into, a newer one
+                    // Past the kernel's cache of the file's pages, which would hold each part a second time
                     return reply.opened(fh, FopenFlags::FOPEN_DIRECT_IO);
                 }
                 Ok(None) => {}
@@ -1692,7 +1735,7 @@ impl State {
         match open_backing(&self.backing.join(&rel), flags) {
             Ok(file) => {
                 self.refresh_size(ino);
-                reply.opened(self.add_open(ino, Handle::File(Arc::new(file)), writing), self.file_flags(ino))
+                self.open_whole(ino, Handle::File(Arc::new(file)), writing, reply)
             }
             Err(err) => {
                 reply.error(Errno::EIO);
@@ -2450,7 +2493,13 @@ impl Filesystem for DriveFs {
         if let Some(attr) = fh.and_then(|fh| s.open_attr(ino.0, fh)) {
             return reply.attr(&TTL, &attr);
         }
-        let Some(rel) = s.path_of(ino) else { return reply.error(Errno::ENOENT) };
+        let Some(rel) = s.path_of(ino) else {
+            // Read on in parts, under the number it had (see `outdate`)
+            return match s.streamed_attr(ino.0) {
+                Some(attr) => reply.attr(&TTL, &attr),
+                None => reply.error(s.pathless(ino)),
+            };
+        };
         let would_wait = rel.parent().is_some_and(|parent| s.listing_would_wait(parent));
         let answer = move |s: &State| match s.resolve(&rel) {
             Some(node) => reply.attr(&TTL, &s.attr(ino.0, &node)),
@@ -2516,7 +2565,12 @@ impl Filesystem for DriveFs {
             _ => {}
         }
         // Deleted or replaced through the drive: still changed through a file the app has open (fchmod, say)
-        let Some(rel) = s.path_of(ino) else { return s.reply_after_change(ino, None, &change, reply) };
+        let Some(rel) = s.path_of(ino) else {
+            if lock(&s.outdated).contains(&ino.0) {
+                return reply.error(Errno::ESTALE);
+            }
+            return s.reply_after_change(ino, None, &change, reply);
+        };
         if s.is_shared_path(&rel) {
             // A size (truncate) of a file the owner may change goes through a working copy; times have nothing to keep,
             // and are answered as they are (#635)
@@ -2793,7 +2847,7 @@ impl Filesystem for DriveFs {
 
     fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
         let s = &self.state;
-        let Some(rel) = s.path_of(ino) else { return reply.error(Errno::ENOENT) };
+        let Some(rel) = s.path_of(ino) else { return reply.error(s.pathless(ino)) };
         let writing = flags.acc_mode() != OpenAccMode::O_RDONLY;
         let truncate = flags.0 & libc::O_TRUNC != 0;
         // An open for writing is part of the file's write session, which O_TRUNC makes a replacing one (#64)
@@ -2823,7 +2877,7 @@ impl Filesystem for DriveFs {
         // Whatever the listing said a moment ago, a backing file opens as it is
         match open_backing(&path, flags.0) {
             Ok(file) => {
-                return reply.opened(s.add_open(ino.0, Handle::File(Arc::new(file)), session), s.file_flags(ino.0))
+                return s.open_whole(ino.0, Handle::File(Arc::new(file)), session, reply);
             }
             Err(err) if err.kind() != std::io::ErrorKind::NotFound => return reply.error(err.into()),
             Err(_) => {}
@@ -2854,9 +2908,7 @@ impl Filesystem for DriveFs {
             }
             return s.on_worker("truncate", move |s| {
                 match s.make_empty(&rel).and_then(|()| open_backing(&path, flags.0).map_err(Errno::from)) {
-                    Ok(file) => {
-                        reply.opened(s.add_open(ino.0, Handle::File(Arc::new(file)), session), s.file_flags(ino.0))
-                    }
+                    Ok(file) => s.open_whole(ino.0, Handle::File(Arc::new(file)), session, reply),
                     Err(errno) => reply.error(errno),
                 }
             });
@@ -2889,8 +2941,7 @@ impl Filesystem for DriveFs {
                         state: Mutex::new(Settling::Pending),
                         settled: Condvar::new(),
                     };
-                    let fh = s.add_open(ino.0, Handle::Deferred(Arc::new(deferred)), session);
-                    return reply.opened(fh, FopenFlags::empty());
+                    return s.open_whole(ino.0, Handle::Deferred(Arc::new(deferred)), session, reply);
                 }
                 // Read-only or read-write, it is downloaded as it opens, so the first read sees all of it. Never on a
                 // session thread: the download can take minutes. If the thread can't start, the dropped reply answers
