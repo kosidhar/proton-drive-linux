@@ -3,7 +3,7 @@ import path from 'node:path';
 import { type NodeEntity, type ProtonDriveClient, type Revision, RevisionState } from '@protontech/drive-sdk';
 
 import { DriveOpError } from '../sync/driveOps';
-import { LOCAL_RESERVE_BYTES, type ProtonDriveSyncEngine } from '../sync/syncEngine';
+import type { ProtonDriveSyncEngine } from '../sync/syncEngine';
 import type { BackupFolders } from './backupFolders';
 import { driveRelPath } from './fileManagerRoutes';
 import { localFailure } from './sharedWithMe';
@@ -57,7 +57,6 @@ export function versionPlaces(deps: {
 export function createVersionService(deps: {
     sdk: Pick<ProtonDriveClient, 'iterateRevisions' | 'restoreRevision' | 'getNode'>;
     placeOf: (fullPath: string) => VersionPlace;
-    freeBytes: (dir: string) => Promise<number>;
 }): VersionService {
     const { sdk } = deps;
 
@@ -111,10 +110,6 @@ export function createVersionService(deps: {
             run(fullPath, async (place) => {
                 const revision = await find(place.uid, id);
                 const node: NodeEntity = await sdk.getNode(place.uid);
-                const free = await deps.freeBytes(place.root);
-                if (!(Math.max(revision.claimedSize ?? 0, revision.storageSize) <= free - LOCAL_RESERVE_BYTES)) {
-                    throw new ShareError("There isn't enough free space on this computer to save a copy");
-                }
                 return { path: path.join(place.root, await place.engine.saveVersionCopy(place.relPath, node, revision)) };
             }),
     };

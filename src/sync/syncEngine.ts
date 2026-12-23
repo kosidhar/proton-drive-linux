@@ -4562,6 +4562,7 @@ export class ProtonDriveSyncEngine {
             if (taken(copy) || (await this.existsLocally(copy))) {
                 continue;
             }
+            await this.roomToDownload(copy, Math.max(revision.claimedSize ?? 0, revision.storageSize));
             const result = await downloadDriveNodeToLocal({
                 sdk: this.sdk,
                 logger: this.logger,
@@ -4575,7 +4576,7 @@ export class ProtonDriveSyncEngine {
                     refuseIfAway();
                     return !taken(copy);
                 },
-            });
+            }).finally(() => this.hydrationSizes.delete(copy));
             if (result.status === 'skipped-unsupported') {
                 throw new DriveOpError('EIO', 'Proton Docs and Sheets can only be opened in the browser');
             }

@@ -71,7 +71,8 @@ export async function runVersionsCommand(args: string[], opts: { socketPath?: st
 }
 
 async function ask<T>(socketPath: string, route: string, body?: unknown): Promise<T> {
-    const init: RequestInit & { unix: string } = { unix: socketPath };
+    // No time limit (Bun's is 5 minutes): a copy is answered once it has downloaded
+    const init: RequestInit & { unix: string; timeout: false } = { unix: socketPath, timeout: false };
     if (body !== undefined) {
         Object.assign(init, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     }

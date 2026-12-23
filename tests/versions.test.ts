@@ -11,30 +11,39 @@ import { PIN_ROOT_ON_FIRST_SYNC } from '../src/sync/availabilityMigration';
 import { formatVersionCopyName } from '../src/sync/conflictResolver';
 import { ProtonDriveSyncEngine } from '../src/sync/syncEngine';
 import { SyncStateDatabase } from '../src/sync/syncStateDb';
-import { uploadAtOnce } from './helpers/engineOptions';
+import { roomyDisk, uploadAtOnce } from './helpers/engineOptions';
 import { makeMockDrive } from './helpers/mockDrive';
 
 // A file's earlier versions: listed, restored and saved as a copy (#733)
-describe('version history', () => {
+describe.each(['plain', 'virtual'] as const)('version history, %s layout', (layout) => {
     let tempDir: string;
-    let root: string;
+    let root: string; // As the user sees it
+    let store: string; // Where the files are: the same in the plain layout
     let stateDb: SyncStateDatabase;
     let drive: ReturnType<typeof makeMockDrive>;
     let engine: ProtonDriveSyncEngine;
     let backups: Array<{ path: string; engine: ProtonDriveSyncEngine }>;
     let versions: VersionService;
     let free: number;
+    let asked: string[]; // The folders whose disk was asked about
     let loggedIn: boolean;
 
     beforeEach(async () => {
         tempDir = await mkdtemp(path.join(tmpdir(), 'pdv-'));
         root = path.join(tempDir, 'ProtonDrive');
+        store = layout === 'virtual' ? path.join(tempDir, 'files') : root;
         stateDb = new SyncStateDatabase(path.join(tempDir, 'state.sqlite'));
+        stateDb.setMeta('driveLayout', layout);
         stateDb.updateSettings({ syncDir: root, notificationsEnabled: false, conflictStrategy: 'keep-both' });
         drive = makeMockDrive();
-        engine = new ProtonDriveSyncEngine(drive.sdk, drive.eventsManager, { isLoggedIn: () => true }, stateDb, drive.logger as never, uploadAtOnce);
+        engine = new ProtonDriveSyncEngine(drive.sdk, drive.eventsManager, { isLoggedIn: () => true }, stateDb, drive.logger as never, {
+            ...uploadAtOnce,
+            backingDir: path.join(tempDir, 'files'),
+            diskFree: async (dir) => (asked.push(dir), free),
+        });
         backups = [];
         free = 1e12;
+        asked = [];
         loggedIn = true;
         versions = createVersionService({
             sdk: drive.sdk,
@@ -44,7 +53,6 @@ describe('version history', () => {
                 backups: { folders: () => backups },
                 inSharedFolder: (rel) => rel.startsWith('Shared with me/'),
             }),
-            freeBytes: async () => free,
         });
         drive.add('Docs/a.txt', 'first');
         drive.add('Docs/b.txt', 'other');
@@ -60,12 +68,15 @@ describe('version history', () => {
     });
 
     const at = (rel: string) => path.join(root, rel);
-    const read = (rel: string) => readFile(at(rel), 'utf8');
+    const file = (rel: string) => path.join(store, rel);
+    const read = (rel: string) => readFile(file(rel), 'utf8');
+    // What is saved at a path the user is shown
+    const saved = (shown: string) => read(path.relative(root, shown));
     let saves = 0;
     const editHere = async (content: string) => {
-        await writeFile(at('Docs/a.txt'), content);
+        await writeFile(file('Docs/a.txt'), content);
         saves += 1;
-        await utimes(at('Docs/a.txt'), new Date(), new Date(Date.now() + saves * 5_000));
+        await utimes(file('Docs/a.txt'), new Date(), new Date(Date.now() + saves * 5_000));
     };
     const saveHere = async (content: string) => {
         await editHere(content);
@@ -107,7 +118,7 @@ describe('version history', () => {
         const { versions: now } = await versions.list(at('Docs/a.txt'));
         await versions.restore(at('Docs/a.txt'), now[1]!.id);
         expect(await eventually(async () => (await read('Docs/a.txt')) === 'second')).toBe(true);
-        expect(await readdir(at('Docs'))).toHaveLength(2); // No conflict copy
+        expect(await readdir(file('Docs'))).toHaveLength(2); // No conflict copy
         expect(drive.calls.trashed).toEqual([]);
     });
 
@@ -125,10 +136,11 @@ describe('version history', () => {
             }
             return downloader;
         };
+        drive.calls.downloads.length = 0;
         await versions.restore(at('Docs/a.txt'), first!.id);
-        expect(await eventually(async () => changed && (await read('Docs/a.txt')) === 'first')).toBe(true); // Its download ends
-        expect(await eventually(async () => (await read('Docs/a.txt')) === 'second')).toBe(true);
+        expect(await eventually(() => drive.calls.downloads.length === 2)).toBe(true); // The first one, then the last
         await quiet(engine);
+        expect(await read('Docs/a.txt')).toBe('second');
         // Replaced by an edit here after that, it is a late answer again
         const before = { ...drive.nodes.get(drive.uid('Docs/a.txt'))! };
         await saveHere('third');
@@ -173,7 +185,7 @@ describe('version history', () => {
         stateDb.updateSettings({ paused: false });
         await engine.reconcileNow();
         await engine.reconcileNow();
-        const names = (await readdir(at('Docs'))).filter((name) => name.startsWith('a'));
+        const names = (await readdir(file('Docs'))).filter((name) => name.startsWith('a'));
         expect((await Promise.all(names.map((name) => read(`Docs/${name}`)))).sort()).toEqual(['first', 'not synced yet']);
         expect(await read('Docs/a.txt')).toBe('first');
     });
@@ -192,11 +204,11 @@ describe('version history', () => {
         await saveHere('second');
         const old = (await versions.list(at('Docs/a.txt'))).versions[1]!;
         const name = formatVersionCopyName('a.txt', new Date(old.savedAt));
-        await writeFile(at(`Docs/${name}`), 'mine');
+        await writeFile(file(`Docs/${name}`), 'mine');
         const downloads = drive.calls.downloads.length;
         const made = await versions.copy(at('Docs/a.txt'), old.id);
         expect(made.path).toBe(at(`Docs/${formatVersionCopyName('a.txt', new Date(old.savedAt), 1)}`));
-        expect(await readFile(made.path, 'utf8')).toBe('first');
+        expect(await saved(made.path)).toBe('first');
         expect(await read(`Docs/${name}`)).toBe('mine');
         expect(await read('Docs/a.txt')).toBe('second');
         expect(drive.calls.downloads.length - downloads).toBe(1);
@@ -215,7 +227,7 @@ describe('version history', () => {
         drive.add(taken, 'in the cloud');
         await engine.reconcileNow();
         await engine.setAvailability(taken, 'free');
-        expect(existsSync(at(taken))).toBe(false);
+        expect(existsSync(file(taken))).toBe(false);
         const downloads = drive.calls.downloads.length;
         const made = await versions.copy(at('Docs/a.txt'), old.id);
         expect(made.path).not.toBe(at(taken));
@@ -229,7 +241,7 @@ describe('version history', () => {
         const old = (await versions.list(at('Docs/a.txt'))).versions[1]!;
         const named = (n: number) => `Docs/${formatVersionCopyName('a.txt', new Date(old.savedAt), n)}`;
         const meanwhile = [
-            () => writeFile(at(named(0)), 'saved meanwhile'),
+            () => writeFile(file(named(0)), 'saved meanwhile'),
             async () => {
                 engine.remoteIndex.upsert({ ...engine.remoteIndex.getByPath('Docs/a.txt')!, uid: 'vol~new', relPath: named(1), name: path.basename(named(1)) });
             },
@@ -243,8 +255,8 @@ describe('version history', () => {
         const made = await versions.copy(at('Docs/a.txt'), old.id);
         expect(made.path).toBe(at(named(2)));
         expect(await read(named(0))).toBe('saved meanwhile');
-        expect(existsSync(at(named(1)))).toBe(false);
-        expect((await readdir(at('Docs'))).filter((name) => name.startsWith('.'))).toEqual([]);
+        expect(existsSync(file(named(1)))).toBe(false);
+        expect((await readdir(file('Docs'))).filter((name) => name.startsWith('.'))).toEqual([]);
     });
 
     test('an online-only file is restored in the cloud, and stays online only', async () => {
@@ -252,14 +264,14 @@ describe('version history', () => {
         await engine.setAvailability('Docs/a.txt', 'free');
         await versions.restore(at('Docs/a.txt'), await idOf(1));
         expect(await eventually(() => engine.remoteIndex.getByPath('Docs/a.txt')?.size === 5)).toBe(true);
-        expect(existsSync(at('Docs/a.txt'))).toBe(false);
+        expect(existsSync(file('Docs/a.txt'))).toBe(false);
         const made = await versions.copy(at('Docs/a.txt'), await idOf(1));
-        expect(await readFile(made.path, 'utf8')).toBe('second one');
+        expect(await saved(made.path)).toBe('second one');
     });
 
     test('says why it has none to show, and touches nothing', async () => {
         await saveHere('second');
-        await writeFile(at('Docs/new.txt'), 'x');
+        await writeFile(file('Docs/new.txt'), 'x');
         await engine.setAvailability('Docs/b.txt', 'hide');
         for (const [file, why] of [
             [path.join(tempDir, 'elsewhere.txt'), 'Not in Proton Drive'],
@@ -274,11 +286,15 @@ describe('version history', () => {
         }
         await expect(versions.restore(at('Docs/a.txt'), await idOf(0))).rejects.toThrow('already the current version');
         await expect(versions.restore(at('Docs/a.txt'), `${drive.uid('Docs/b.txt')}~rev1`)).rejects.toThrow("isn't there any more");
-        await chmod(at('Docs'), 0o500);
+        await chmod(file('Docs'), 0o500);
         await expect(versions.copy(at('Docs/a.txt'), await idOf(1))).rejects.toThrow("Couldn't save the copy: you don't have permission");
-        await chmod(at('Docs'), 0o700);
+        await chmod(file('Docs'), 0o700);
         free = 1_000;
-        await expect(versions.copy(at('Docs/a.txt'), await idOf(1))).rejects.toThrow('free space');
+        asked = [];
+        await expect(versions.copy(at('Docs/a.txt'), await idOf(1))).rejects.toThrow("Not enough room on this computer's disk");
+        expect(new Set(asked)).toEqual(new Set([store]));
+        free = 5_000_000_000 + 5; // Just enough, twice: the first no longer counts once it is saved
+        for (let i = 0; i < 2; i += 1) await versions.copy(at('Docs/a.txt'), await idOf(1));
         expect(drive.calls.restored).toEqual([]);
     });
 
@@ -291,6 +307,7 @@ describe('version history', () => {
         records.setMeta(PIN_ROOT_ON_FIRST_SYNC, '1');
         const its = new ProtonDriveSyncEngine(other.sdk, other.eventsManager, { isLoggedIn: () => true }, records, other.logger as never, {
             ...uploadAtOnce,
+            ...roomyDisk,
             backup: { cloudRoot: async () => other.root, localProblem: () => (existsSync(docs) ? null : 'It is missing') },
         });
         backups = [{ path: docs, engine: its }];
@@ -302,7 +319,6 @@ describe('version history', () => {
             const service = createVersionService({
                 sdk: other.sdk,
                 placeOf: versionPlaces({ engine, syncDir: () => root, backups: { folders: () => backups }, inSharedFolder: () => false }),
-                freeBytes: async () => free,
             });
             const listed = await service.list(path.join(docs, 'tax.txt'));
             expect(listed.versions.map((v) => v.size)).toEqual([4, 3]);

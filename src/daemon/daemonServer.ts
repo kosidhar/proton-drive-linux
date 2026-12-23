@@ -779,7 +779,6 @@ export async function startSyncDaemon(options: {
                 versions: createVersionService({
                     sdk: runtime.sdk,
                     placeOf: versionPlaces({ engine, syncDir: () => stateDb.getSettings().syncDir, backups, inSharedFolder }),
-                    freeBytes,
                 }),
                 // Each item's path in the drive while the folder shows it, for the page's Show in Files (#636)
                 sharedWithMe: withPendingEdits(
