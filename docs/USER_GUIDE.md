@@ -165,7 +165,13 @@ Files downloads more than 20 files in a minute, for example a code indexer or `r
   browser, as yours do. On the page, an item's **⋯** menu has **Show in Files**, which opens the folder with the item
   selected. To hide the folder, turn off **Show Shared with me in the drive** in Settings; that also removes the files
   opened from it.
-- **Activity:** what was synced, with a search.
+- **Activity:** what was synced, with a search. Click an entry for its details, and for **Show in Files**, **Open** and
+  **Version history** when the file is on this computer or in the drive.
+- **Version history:** the versions Proton Drive keeps of a file, newest first, with when each was saved, its size and
+  who made it. **Restore** asks first, then makes that version the current one on all your devices; the one it replaces
+  stays in the list. If the file here has changes that haven't synced, both are kept. **Save a copy** leaves the file
+  alone and saves that version next to it. `protondrive-gui --versions <full path>` opens it for any file in the drive or in
+  a backed-up folder.
 - **Settings:**
   - your account;
   - the drive's location, the virtual-drive switch, and whether the drive shows Shared with me;

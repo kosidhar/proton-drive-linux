@@ -63,6 +63,8 @@ const MAX_SECTION: usize = 32;
 const MAX_SHARE_PATH: usize = 4096;
 const SHARE: &str = "share";
 const SHARE_REFUSED: &str = "share-refused";
+const VERSIONS: &str = "versions";
+const VERSIONS_REFUSED: &str = "versions-refused";
 /// The most of a path a refusal carries, only to show it
 const MAX_SHOWN: usize = 1024;
 
@@ -76,6 +78,9 @@ pub enum Request {
     /// Show the window with the share window saying why the path a start named can't be shared (#216). `shown` is
     /// that path made fit to show (see `showable`): it is never used as a path.
     ShareRefused { shown: String, problem: PathProblem },
+    /// The same two for the Version history window, on the file at this absolute path (#734)
+    Versions(String),
+    VersionsRefused { shown: String, problem: PathProblem },
 }
 
 /// Why a path given to share can't be shared.
@@ -117,14 +122,30 @@ pub fn is_shareable_path(path: &str) -> bool {
 /// What a start's `--share <path>` asks, from the path as the file system has it: to share it, or, for a path that
 /// can't be shared, to say why.
 pub fn share_request(path: &OsStr) -> Request {
+    match checked_path(path) {
+        Ok(path) => Request::Share(path),
+        Err((shown, problem)) => Request::ShareRefused { shown, problem },
+    }
+}
+
+/// What a start's `--versions <path>` asks: the file's versions, or, for a path that can't be asked about, to say why.
+pub fn versions_request(path: &OsStr) -> Request {
+    match checked_path(path) {
+        Ok(path) => Request::Versions(path),
+        Err((shown, problem)) => Request::VersionsRefused { shown, problem },
+    }
+}
+
+/// The path, when it can travel on a request's line; else that path made fit to show, and why not.
+fn checked_path(path: &OsStr) -> Result<String, (String, PathProblem)> {
     let problem = match path.to_str() {
-        Some(text) if is_shareable_path(text) => return Request::Share(text.to_string()),
+        Some(text) if is_shareable_path(text) => return Ok(text.to_string()),
         Some(text) if text.contains(['\n', '\0']) => PathProblem::LineBreak,
         Some(text) if !text.starts_with('/') => PathProblem::NotAbsolute,
         Some(_) => PathProblem::TooLong,
         None => PathProblem::NotUtf8,
     };
-    Request::ShareRefused { shown: showable(&path.to_string_lossy()), problem }
+    Err((showable(&path.to_string_lossy()), problem))
 }
 
 /// A path made fit to show on one line: what would break the line shown as U+FFFD (as a byte that isn't UTF-8 already
@@ -143,7 +164,8 @@ fn showable(path: &str) -> String {
 
 /// The request a later start sends: `show`, `show <section>` to open the running app on that section (#203),
 /// `share <absolute path>` (everything after `share ` up to the newline is the path), or
-/// `share-refused <why> <the path as shown>` for a path that can't be shared (#216). A section that isn't one plain
+/// `share-refused <why> <the path as shown>` for a path that can't be shared (#216), and `versions` and
+/// `versions-refused` likewise (#734). A section that isn't one plain
 /// lowercase word isn't sent: the request is just `show`.
 fn request_message(request: &Request) -> String {
     match request {
@@ -156,19 +178,28 @@ fn request_message(request: &Request) -> String {
         Request::Share(path) if is_shareable_path(path) => format!("{SHARE} {path}\n"),
         Request::Share(path) => request_message(&share_request(OsStr::new(path))),
         Request::ShareRefused { shown, problem } => format!("{SHARE_REFUSED} {} {}\n", problem.code(), showable(shown)),
+        Request::Versions(path) if is_shareable_path(path) => format!("{VERSIONS} {path}\n"),
+        Request::Versions(path) => request_message(&versions_request(OsStr::new(path))),
+        Request::VersionsRefused { shown, problem } => format!("{VERSIONS_REFUSED} {} {}\n", problem.code(), showable(shown)),
     }
 }
 
 /// What a request line asks, or None for one this app doesn't know.
 fn parse_request(line: &str) -> Option<Request> {
-    if let Some(path) = line.strip_prefix("share ") {
+    let (asked, rest) = line.split_once(' ').unwrap_or((line, ""));
+    if [SHARE, VERSIONS].contains(&asked) {
         // A path is whole only with its newline: a line cut at the read limit is not one
-        let path = path.strip_suffix('\n')?;
-        return is_shareable_path(path).then(|| Request::Share(path.to_string()));
+        let path = rest.strip_suffix('\n').filter(|path| is_shareable_path(path))?.to_string();
+        return Some(if asked == SHARE { Request::Share(path) } else { Request::Versions(path) });
     }
-    if let Some(refusal) = line.strip_prefix("share-refused ") {
-        let (code, shown) = refusal.strip_suffix('\n')?.split_once(' ')?;
-        return Some(Request::ShareRefused { shown: showable(shown), problem: PathProblem::from_code(code)? });
+    if [SHARE_REFUSED, VERSIONS_REFUSED].contains(&asked) {
+        let (code, shown) = rest.strip_suffix('\n')?.split_once(' ')?;
+        let (shown, problem) = (showable(shown), PathProblem::from_code(code)?);
+        return Some(if asked == SHARE_REFUSED {
+            Request::ShareRefused { shown, problem }
+        } else {
+            Request::VersionsRefused { shown, problem }
+        });
     }
     let mut words = line.split_whitespace();
     if words.next() != Some(SHOW) {
@@ -425,6 +456,8 @@ mod tests {
             let message = request_message(&Request::Share(path.to_string()));
             assert_eq!(message, format!("share {path}\n"));
             assert_eq!(parse_request(&message), Some(Request::Share(path.to_string())));
+            let message = request_message(&Request::Versions(path.to_string()));
+            assert_eq!(parse_request(&message), Some(Request::Versions(path.to_string())));
         }
     }
 
@@ -482,6 +515,10 @@ mod tests {
             assert_eq!(parse_request(&message), Some(request));
         }
         // Even one made with a line break in it: it is shown on one line
+        let refused = versions_request(OsStr::new("Docs/a.pdf"));
+        assert_eq!(refused, Request::VersionsRefused { shown: "Docs/a.pdf".into(), problem: PathProblem::NotAbsolute });
+        assert_eq!(parse_request(&request_message(&refused)), Some(refused));
+        assert_eq!(parse_request("versions Docs/a.pdf\n"), None);
         let made = Request::ShareRefused { shown: "/d/a\nb".into(), problem: PathProblem::LineBreak };
         assert_eq!(request_message(&made), "share-refused line-break /d/a\u{fffd}b\n");
         assert_eq!(parse_request("share-refused not-absolute \n"), Some(Request::ShareRefused { shown: String::new(), problem: PathProblem::NotAbsolute }));

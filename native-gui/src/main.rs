@@ -11,6 +11,7 @@ mod shared_with_me;
 mod shared_with_me_view;
 mod shared_view;
 mod single_instance;
+mod versions;
 
 use std::collections::HashMap;
 use std::process::Command;
@@ -1417,6 +1418,9 @@ enum WorkerCommand {
     ShareRemovePerson { window: share::WindowId, rel_path: String, email: String },
     /// The link's password, only when Show is clicked (a read)
     SharePassword { window: share::WindowId, seq: u64, rel_path: String },
+    /// The Version history window (#734), for the file at the full `path`: its versions (a read), and Restore or Save a copy
+    VersionsLoad { window: u64, seq: u64, path: String },
+    VersionsChange { window: u64, change: versions::Change, path: String, id: String },
 }
 
 /// Set once in `main` when the app only renders a screenshot: nothing that changes anything is ever sent then, and
@@ -1578,6 +1582,9 @@ enum WorkerEvent {
     SharedDownloaded(String, Result<String, String>),
     /// How the item of the Share window that asked is shared, or why that couldn't be read (#216)
     ShareLoaded(share::WindowId, u64, Result<share::ShareInfo, String>),
+    /// The Version history window's answers: the versions, and a change to the file at that path (#734)
+    VersionsLoaded(u64, u64, Result<Vec<versions::FileVersion>, String>),
+    VersionsChanged { window: u64, change: versions::Change, path: String, result: Result<versions::Outcome, String> },
     /// A change made in that Share window went through, or why not
     ShareDone(share::WindowId, Result<(), String>),
     /// The link's password (None when Proton Drive can't show it here), or why it couldn't be read
@@ -1875,6 +1882,8 @@ struct ProtonDriveNativeApp {
     last_poll: Instant,
     /// The Share window, while one is open (#216)
     share: Option<share::ShareWindow>,
+    /// The Version history window, while one is open (#734)
+    versions: Option<versions::VersionsWindow>,
     /// What the Shared section lists (#253)
     shared: shared::SharedPage,
     /// What Shared with me lists (#487)
@@ -2030,6 +2039,7 @@ impl ProtonDriveNativeApp {
             screenshot_requested: false,
             last_poll: Instant::now(),
             share: None,
+            versions: None,
             shared,
             shared_with_me,
             share_left: Vec::new(),
@@ -2504,6 +2514,8 @@ impl ProtonDriveNativeApp {
                 }
                 WorkerEvent::ShareLoaded(window, seq, result) => self.share_loaded(window, seq, result),
                 WorkerEvent::ShareDone(window, result) => self.share_done(window, result),
+                WorkerEvent::VersionsLoaded(window, seq, list) => self.versions_loaded(window, seq, list),
+                WorkerEvent::VersionsChanged { window, change, path, result } => self.versions_changed(window, change, &path, result),
                 WorkerEvent::SharePassword(window, seq, result) => self.share_password(window, seq, result),
                 WorkerEvent::PinnedSummary(result) => self.pinned_summary_loaded(result),
                 WorkerEvent::AvailabilityDone { path, result } => {
@@ -2958,6 +2970,7 @@ impl ProtonDriveNativeApp {
                 ui.add(egui::Label::new(RichText::new(file_text).size(13.0).strong().color(TEXT_PRIMARY())).wrap());
                 ui.add_space(2.0);
                 ui.add(egui::Label::new(RichText::new(&act.details).size(12.5).color(TEXT_MUTED())).wrap());
+                let mut history = None;
                 let (show, open) = self.expanded_activity.as_ref().map(|e| (e.show.clone(), e.open.clone())).unwrap_or_default();
                 if show.is_some() || open.is_some() {
                     ui.add_space(8.0);
@@ -2972,8 +2985,15 @@ impl ProtonDriveNativeApp {
                             if home::secondary_button(ui, "Open", 28.0).clicked() {
                                 home::open_file(path);
                             }
+                            ui.add_space(6.0);
+                            if home::secondary_button(ui, "Version history", 28.0).clicked() {
+                                history = Some(path.to_string_lossy().into_owned());
+                            }
                         }
                     });
+                }
+                if let Some(path) = history {
+                    self.open_versions(&path);
                 }
             });
         ui.add_space(4.0);
@@ -3469,6 +3489,7 @@ impl ProtonDriveNativeApp {
 
         self.render_confirm_modal(ctx);
         self.render_share(ctx);
+        self.render_versions(ctx);
         self.render_unofficial_notice(ctx);
     }
 
@@ -3956,17 +3977,23 @@ impl ProtonDriveNativeApp {
             self.share_again();
             return;
         }
+        self.versions = None;
         self.leave_share();
         self.share = Some(share::ShareWindow::new(abs_path));
         self.resolve_share();
     }
 
-    /// Does what a start's `--share` asked, on a first start or from a later one: opens the Share window on the item,
-    /// or, for a path that can't be shared, opens it saying why (#216).
+    /// Does what a start's `--share` or `--versions` asked, on a first start or from a later one: opens that window on
+    /// the item, or, for a path that can't be asked about, opens it saying why (#216, #734).
     fn open_share_request(&mut self, request: single_instance::Request) {
         match request {
             single_instance::Request::Share(path) => self.open_share(&path),
+            single_instance::Request::Versions(path) => self.open_versions(&path),
+            single_instance::Request::VersionsRefused { shown, problem } => {
+                self.show_versions(versions::VersionsWindow::refused(&shown, problem));
+            }
             single_instance::Request::ShareRefused { shown, problem } => {
+                self.versions = None;
                 self.leave_share();
                 self.share = Some(share::ShareWindow::refused(&shown, problem));
             }
@@ -5215,6 +5242,13 @@ fn worker_loop(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::
                 let result = share::stop_sharing_at(&control_socket_path(), &rel_path, &uid);
                 WorkerEvent::SharedStopped(rel_path, result)
             }),
+            WorkerCommand::VersionsLoad { window, seq, path } => off_thread(&tx, &ctx, move || {
+                WorkerEvent::VersionsLoaded(window, seq, versions::list_at(&control_socket_path(), &path))
+            }),
+            WorkerCommand::VersionsChange { window, change, path, id } => off_thread(&tx, &ctx, move || {
+                let result = versions::change_at(&control_socket_path(), change, &path, &id);
+                WorkerEvent::VersionsChanged { window, change, path, result }
+            }),
             WorkerCommand::ShareLoad { window, seq, rel_path } => off_thread(&tx, &ctx, move || {
                 WorkerEvent::ShareLoaded(window, seq, share::info_at(&control_socket_path(), &rel_path))
             }),
@@ -5317,6 +5351,7 @@ OPTIONS:
   --screenshot <PATH>   render UI, save a PNG screenshot to PATH, and exit
   --search <QUERY>      pre-fill the activity search
   --share <PATH>        open the share window for the item at the absolute PATH (in a running app too)
+  --versions <PATH>     open the version history of the file at the absolute PATH (in a running app too)
   --confirm-free-all    with --screenshot: show the Free up space confirmation (for the whole drive)
   --fake-pinned <N>     with --confirm-free-all: as if N items below the top level were marked Always keep (0: none)
   --drive-status <S>    with --screenshot: show the virtual drive as S (mounted | ejected | plain | crashed | busy |
@@ -5337,6 +5372,8 @@ OPTIONS:
   --account-menu        with --screenshot: show the top bar's account menu open
   --fake-share <S>      with --screenshot: show the Share window (for --share's item, else Docs/report.pdf in the
                         drive) as S (none | link | link-password | link-expired | people | readme)
+  --fake-versions <S>   with --screenshot: show the Version history window (for --versions' file, else a made-up one)
+                        as S (list | one | error)
   --confirm-accept-unverified <NAME>  with --screenshot and --fake-shared-with-me invitations: show the question before accepting that invitation
   --confirm-leave <NAME>        with --screenshot and --fake-shared-with-me list: show the Leave confirmation for that row
   --confirm-stop-sharing <NAME>  with --screenshot and --fake-shared list: show the Stop sharing confirmation for that row
@@ -5394,6 +5431,8 @@ fn main() -> eframe::Result {
     let mut cli_pause_choices = false;
     let mut cli_account_menu = false;
     let mut cli_fake_share: Option<String> = None;
+    let mut cli_versions: Option<std::ffi::OsString> = None;
+    let mut cli_fake_versions: Option<String> = None;
     let mut cli_fake_shared: Option<String> = None;
     let mut cli_fake_shared_with_me: Option<String> = None;
     let mut cli_fake_cut_short: Option<String> = None;
@@ -5473,6 +5512,9 @@ fn main() -> eframe::Result {
             "--fake-share" => {
                 cli_fake_share = text(args.next());
             }
+            "--fake-versions" => {
+                cli_fake_versions = text(args.next());
+            }
             "--fake-cut-short" => {
                 cli_fake_cut_short = text(args.next());
             }
@@ -5517,6 +5559,9 @@ fn main() -> eframe::Result {
             "--share" => {
                 cli_share = args.next();
             }
+            "--versions" => {
+                cli_versions = args.next();
+            }
             "--tab" => {
                 if let Some(t) = text(args.next()) {
                     initial_tab = parse_tab(&t);
@@ -5549,6 +5594,7 @@ fn main() -> eframe::Result {
             || cli_pause_choices
             || cli_account_menu
             || cli_fake_share.is_some()
+            || cli_fake_versions.is_some()
             || cli_fake_shared.is_some()
             || cli_fake_shared_with_me.is_some()
             || cli_fake_cut_short.is_some()
@@ -5561,9 +5607,19 @@ fn main() -> eframe::Result {
             || cli_zoom.is_some())
     {
         eprintln!(
-            "protondrive-gui: --fake-attention, --fake-transfers, --signed-out, --account-mismatch, --paused-until-min, --pause-choices, --account-menu, --fake-share, --fake-shared, --fake-shared-with-me, --fake-cut-short, --fake-disk-full, --confirm-stop-sharing, --confirm-accept-unverified, --confirm-leave, --fake-pinned, --show-unofficial-notice and --zoom only apply together with --screenshot; ignoring them"
+            "protondrive-gui: --fake-attention, --fake-transfers, --signed-out, --account-mismatch, --paused-until-min, --pause-choices, --account-menu, --fake-share, --fake-versions, --fake-shared, --fake-shared-with-me, --fake-cut-short, --fake-disk-full, --confirm-stop-sharing, --confirm-accept-unverified, --confirm-leave, --fake-pinned, --show-unofficial-notice and --zoom only apply together with --screenshot; ignoring them"
         );
     }
+    let fake_versions = match cli_fake_versions {
+        Some(state) if screenshot_target.is_some() => {
+            let list = versions::fake_versions(&state, home::now_ms());
+            if list.is_none() {
+                eprintln!("protondrive-gui: ignoring unknown --fake-versions {state:?} (list | one | error)");
+            }
+            list
+        }
+        _ => None,
+    };
     let fake_share = match cli_fake_share {
         Some(state) if screenshot_target.is_some() => {
             let info = share::fake_share_info(&state, home::now_ms(), home::local_offset_secs);
@@ -5638,7 +5694,10 @@ fn main() -> eframe::Result {
     };
 
     // What --share asks: the item, or, for a path that can't be shared, to say why (in the window, never nothing)
-    let share_request = cli_share.as_deref().map(single_instance::share_request);
+    let share_request = cli_share
+        .as_deref()
+        .map(single_instance::share_request)
+        .or_else(|| cli_versions.as_deref().map(single_instance::versions_request));
 
     // One app window per user (#129): a second start shows the running window and exits. A screenshot runs beside it
     let mut instance_lock: Option<(std::fs::File, std::path::PathBuf)> = None;
@@ -5661,7 +5720,10 @@ fn main() -> eframe::Result {
                                 }
                                 ABOUT_REQUESTED.store(section.as_deref().is_some_and(opens_about), AtomicOrdering::SeqCst);
                             }
-                            share @ (single_instance::Request::Share(_) | single_instance::Request::ShareRefused { .. }) => {
+                            share @ (single_instance::Request::Share(_)
+                            | single_instance::Request::ShareRefused { .. }
+                            | single_instance::Request::Versions(_)
+                            | single_instance::Request::VersionsRefused { .. }) => {
                                 if let Ok(mut requested) = SHARE_REQUESTED.lock() {
                                     *requested = Some(share);
                                 }
@@ -5835,6 +5897,14 @@ fn main() -> eframe::Result {
                                 PendingConfirm::LeaveShared { uid: i.uid.clone(), question: shared_with_me::leave_question(i) }
                             });
                         }
+                    }
+                }
+                if let Some(list) = fake_versions {
+                    if app.versions.is_none() {
+                        app.open_versions("/home/user/ProtonDrive/Docs/report.pdf");
+                    }
+                    if let Some(w) = app.versions.as_mut() {
+                        w.loaded(w.seq, list);
                     }
                 }
                 if let Some(info) = fake_share {
@@ -6434,6 +6504,7 @@ mod tests {
                 screenshot_requested: false,
                 last_poll: Instant::now(),
                 share: None,
+                versions: None,
                 shared: shared::SharedPage::default(),
                 shared_with_me: shared_with_me::SharedWithMePage::default(),
                 share_left: Vec::new(),
@@ -6736,6 +6807,8 @@ mod tests {
                     WorkerCommand::SharedStop { rel_path, uid } => Some(format!("stop sharing {rel_path:?} {uid}")),
                     WorkerCommand::Logout => Some("sign out".to_string()),
                     WorkerCommand::ShareLoad { rel_path, .. } => Some(format!("share info {rel_path}")),
+                    WorkerCommand::VersionsLoad { path, .. } => Some(format!("versions {path}")),
+                    WorkerCommand::VersionsChange { change, path, id, .. } => Some(format!("{change:?} {id} of {path}")),
                     WorkerCommand::SharePassword { rel_path, .. } => Some(format!("share password {rel_path}")),
                     WorkerCommand::ShareEnsureLink { rel_path, .. } => Some(format!("share link on {rel_path}")),
                     WorkerCommand::ShareRemoveLink { rel_path, .. } => Some(format!("share link off {rel_path}")),
@@ -7338,6 +7411,11 @@ mod tests {
         h.click(h.text_at("Open").expect("Open is offered for a file here"));
         assert_eq!(launched(), vec![dir.join("Docs/report.pdf").to_string_lossy().into_owned()]);
         assert_eq!(h.sent(), Vec::<String>::new());
+        h.click(h.text_at("Version history").expect("offered for a file here"));
+        assert_eq!(h.sent(), vec![format!("versions {}", dir.join("Docs/report.pdf").display())]);
+        h.frames(2);
+        h.click(h.text_at("Done").unwrap());
+        h.frames(2);
 
         // Looked up once, as the row opened: a file gone since still offers what was found then, until opened again
         assert!(h.app.expanded_activity.as_ref().is_some_and(|e| e.open.is_some()));
@@ -7346,6 +7424,7 @@ mod tests {
         h.click(h.text_at("Gone/away.txt").unwrap());
         h.frames(2);
         assert!(h.text_at("Open").is_none());
+        assert!(h.text_at("Version history").is_none());
         h.click(h.text_at("Show in Files").unwrap());
         assert_eq!(launched(), vec![format!("show:{}", dir.display())]);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -9726,6 +9805,9 @@ mod tests {
             WorkerCommand::StartFresh,
             // The Share window's reads and changes: all over the control socket (#216)
             WorkerCommand::ShareLoad { window, seq: 1, rel_path: "a.pdf".into() },
+            // The Version history window's read and changes (#734)
+            WorkerCommand::VersionsLoad { window: 1, seq: 1, path: "/d/a.pdf".into() },
+            WorkerCommand::VersionsChange { window: 1, change: versions::Change::Restore, path: "/d/a.pdf".into(), id: "v~1".into() },
             // The Shared section's read and its Stop sharing (#253)
             WorkerCommand::SharedLoad { seq: 1 },
             WorkerCommand::SharedStop { rel_path: "a.pdf".into(), uid: "vol~a".into() },
@@ -16704,6 +16786,220 @@ mod tests {
         type_and_enter(&mut h, "YYYY-MM-DD", &date);
         let body = serde_json::json!({ "path": SHARED, "expiresAt": share::end_of_day(today + 2, home::local_offset_secs) });
         assert_eq!(h.sent(), vec![format!("share settings {body}")]);
+    }
+
+    // #734: the Version history window
+
+    const VERSIONED: &str = "/home/u/ProtonDrive/Docs/report.pdf";
+
+    fn file_version(id: &str, saved_at: i64, current: bool) -> versions::FileVersion {
+        let by = Some("you@example.com".to_string());
+        versions::FileVersion { id: id.into(), saved_at, size: 2_411_000, by, by_verified: true, current }
+    }
+
+    /// Two versions, a day apart.
+    fn two_versions() -> Vec<versions::FileVersion> {
+        vec![file_version("v~2", 1_793_750_400_000, true), file_version("v~1", 1_793_664_000_000, false)]
+    }
+
+    fn versions_window(list: Result<Vec<versions::FileVersion>, String>) -> Harness {
+        let mut h = Harness::new();
+        h.app.open_versions(VERSIONED);
+        assert_eq!(h.sent(), vec![format!("versions {VERSIONED}")], "opening it reads the versions");
+        h.frames(2);
+        assert!(h.text_at("Loading…").is_some());
+        answer_versions(&mut h, list);
+        h
+    }
+
+    fn answer_versions(h: &mut Harness, list: Result<Vec<versions::FileVersion>, String>) {
+        let w = h.app.versions.as_ref().expect("the window is open");
+        let (id, seq) = (w.id, w.seq);
+        h.event(WorkerEvent::VersionsLoaded(id, seq, list));
+        h.frames(3);
+    }
+
+    fn answer_change(h: &mut Harness, window: u64, change: versions::Change, result: Result<versions::Outcome, String>) {
+        h.event(WorkerEvent::VersionsChanged { window, change, path: VERSIONED.into(), result });
+        h.frames(3);
+    }
+
+    #[test]
+    fn restoring_a_version_asks_first_naming_it() {
+        let mut h = versions_window(Ok(two_versions()));
+        let (now, before) = (versions::version_time(1_793_750_400_000), versions::version_time(1_793_664_000_000));
+        assert!(h.text_at("Versions of \"report.pdf\"").is_some());
+        assert!(h.text_at(&now).is_some() && h.text_at(&before).is_some());
+        assert!(h.text_at("Current version").is_some());
+        let named = |h: &Harness, name: &str| accesskit_nodes(h).iter().any(|(_, n)| says(n) == name);
+        assert!(named(&h, &format!("Restore the version of {before}")));
+        assert!(!named(&h, &format!("Restore the version of {now}")), "not the one that is current");
+
+        h.click(h.text_at("Restore").unwrap());
+        h.frames(3);
+        assert_eq!(h.sent(), Vec::<String>::new(), "nothing before the answer");
+        assert!(h.text_at(&format!("Restore the version of {before}?")).is_some());
+        h.click(h.text_at("Cancel").unwrap());
+        h.frames(3);
+        assert_eq!(h.sent(), Vec::<String>::new());
+        assert!(h.app.versions.as_ref().is_some_and(|w| w.confirm.is_none()), "the window stays");
+
+        h.click(h.text_at("Restore").unwrap());
+        h.frames(3);
+        // The question's own Restore, beside its Cancel
+        let y = h.text_at("Cancel").unwrap().y;
+        let yes = h.text_at_all("Restore").into_iter().min_by(|a, b| (a.y - y).abs().total_cmp(&(b.y - y).abs())).unwrap();
+        h.click(yes);
+        assert_eq!(h.sent(), vec![format!("Restore v~1 of {VERSIONED}")]);
+        h.frames(2);
+        assert!(h.text_at("Restoring…").is_some());
+        h.click(h.text_at("Save a copy").unwrap());
+        assert_eq!(h.sent(), Vec::<String>::new(), "one change at a time");
+
+        let id = h.app.versions.as_ref().unwrap().id;
+        answer_change(&mut h, id, versions::Change::Restore, Ok(versions::Outcome::Restored));
+        assert_eq!(h.sent(), vec![format!("versions {VERSIONED}")], "read again");
+        assert!(h.text_at("Restored. This computer gets it with the next sync.").is_some());
+    }
+
+    #[test]
+    fn escape_leaves_the_restore_question_then_the_versions_window() {
+        let mut h = versions_window(Ok(two_versions()));
+        h.click(h.text_at("Restore").unwrap());
+        h.frames(3);
+        press_key(&mut h, egui::Key::Escape);
+        h.frames(2);
+        assert!(h.app.versions.as_ref().is_some_and(|w| w.confirm.is_none()), "only the question");
+        press_key(&mut h, egui::Key::Escape);
+        h.frames(2);
+        assert!(h.app.versions.is_none());
+        assert_eq!(h.sent(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_copy_of_a_version_is_saved_and_shown_in_files() {
+        let launched = || home::LAUNCHED.with(|l| std::mem::take(&mut *l.borrow_mut()));
+        launched();
+        let mut h = versions_window(Ok(two_versions()));
+        h.click(h.text_at("Save a copy").unwrap());
+        assert_eq!(h.sent(), vec![format!("Copy v~1 of {VERSIONED}")], "a copy changes nothing there: no question");
+        let copy = "/home/u/ProtonDrive/Docs/report (version of 3 Nov 2026 00-00).pdf";
+        let id = h.app.versions.as_ref().unwrap().id;
+        answer_change(&mut h, id, versions::Change::Copy, Ok(versions::Outcome::Saved(copy.into())));
+        assert!(h.text_at("Saved as \"report (version of 3 Nov 2026 00-00).pdf\"").is_some());
+        h.click(h.text_at("Show in Files").unwrap());
+        assert_eq!(launched(), vec![format!("show:{copy}")]);
+        assert_eq!(h.sent(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_versions_window_says_a_refusal_as_it_is_and_tries_again() {
+        let mut h = versions_window(Err("Not uploaded yet: it has no versions".into()));
+        assert!(h.text_at("Not uploaded yet: it has no versions").is_some());
+        h.click(h.text_at("Try again").unwrap());
+        assert_eq!(h.sent(), vec![format!("versions {VERSIONED}")]);
+        answer_versions(&mut h, Ok(vec![file_version("v~1", 1_793_664_000_000, true)]));
+        assert!(h.text_at(versions::NONE_EARLIER).is_some());
+        assert!(h.text_at("Restore").is_none() && h.text_at("Save a copy").is_none());
+        // An older read's answer changes nothing
+        let w = h.app.versions.as_ref().unwrap();
+        let (id, old) = (w.id, w.seq - 1);
+        h.event(WorkerEvent::VersionsLoaded(id, old, Ok(two_versions())));
+        h.frames(2);
+        assert!(h.text_at("Restore").is_none());
+        h.click(h.text_at("Done").unwrap());
+        assert!(h.app.versions.is_none());
+    }
+
+    #[test]
+    fn a_change_that_fails_after_its_window_closed_is_told_in_the_app() {
+        use versions::Change;
+        let mut h = versions_window(Ok(two_versions()));
+        let first = h.app.versions.as_ref().unwrap().id;
+        h.click(h.text_at("Save a copy").unwrap());
+        h.sent();
+        h.frames(2);
+        h.click(h.text_at("Done").unwrap());
+        assert!(h.app.versions.is_none());
+        answer_change(&mut h, first, Change::Copy, Err("Proton Drive is offline".into()));
+        assert_eq!(h.app.share_notices, vec!["Couldn't save a copy of report.pdf: Proton Drive is offline"]);
+        h.app.share_notices.clear();
+        // One not answered in time isn't said to have failed
+        answer_change(&mut h, first, Change::Restore, Err(versions::STILL_AT_IT.into()));
+        assert_eq!(h.app.share_notices, vec!["Didn't hear back about restoring report.pdf: open its version history to check"]);
+        h.app.share_notices.clear();
+        // Another window on the same file reads again; its own state is left alone
+        h.app.open_versions(VERSIONED);
+        h.sent();
+        answer_change(&mut h, first, Change::Restore, Ok(versions::Outcome::Restored));
+        assert_eq!(h.sent(), vec![format!("versions {VERSIONED}")]);
+        assert!(h.app.share_notices.is_empty() && h.app.versions.as_ref().unwrap().outcome.is_none());
+    }
+
+    #[test]
+    fn a_start_with_versions_opens_the_window_or_says_why_it_cant() {
+        use single_instance::{versions_request, PathProblem, Request};
+        let _statics = REQUEST_STATICS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut h = Harness::new();
+        h.app.open_share("/home/u/ProtonDrive/a.pdf");
+        h.sent();
+        *SHARE_REQUESTED.lock().unwrap() = Some(Request::Versions(VERSIONED.to_string()));
+        SHOW_REQUESTED.store(true, AtomicOrdering::SeqCst);
+        h.app.answer_show_request(&h.ctx);
+        assert_eq!(h.sent(), vec![format!("versions {VERSIONED}")]);
+        assert!(h.app.share.is_none(), "one window at a time");
+
+        h.app.open_share_request(versions_request(std::ffi::OsStr::new("Docs/report.pdf")));
+        h.frames(3);
+        assert!(h.text_at(versions::refusal(PathProblem::NotAbsolute)).is_some());
+        assert!(h.text_at("Try again").is_none());
+        assert_eq!(h.sent(), Vec::<String>::new());
+        h.app.open_share("/home/u/ProtonDrive/a.pdf");
+        assert!(h.app.versions.is_none() && h.app.share.is_some());
+    }
+
+    #[test]
+    fn versions_go_over_the_control_socket_by_the_files_full_path() {
+        use versions::{change_at, list_at, Change, Outcome};
+        let (sock, server) = serve_once(
+            b"HTTP/1.1 200 OK\r\n\r\n{\"versions\":[{\"id\":\"v~2\",\"savedAt\":1793750400000,\"size\":2411000,\"by\":\"you@example.com\",\"byVerified\":true,\"current\":true}]}",
+        );
+        assert_eq!(list_at(&sock, "/d/a&b.pdf").unwrap(), vec![file_version("v~2", 1_793_750_400_000, true)]);
+        assert!(server.join().unwrap().starts_with("GET /versions?path=%2Fd%2Fa%26b.pdf "));
+
+        let (sock, server) = serve_once(b"HTTP/1.1 200 OK\r\n\r\n{\"success\":true}");
+        assert_eq!(change_at(&sock, Change::Restore, "/d/a.pdf", "v~1"), Ok(Outcome::Restored));
+        let request = server.join().unwrap();
+        assert!(request.starts_with("POST /versions/restore "));
+        assert_eq!(request_body(&request), serde_json::json!({ "path": "/d/a.pdf", "id": "v~1" }));
+
+        let (sock, server) = serve_once(b"HTTP/1.1 200 OK\r\n\r\n{\"path\":\"/d/a (version of 3 Nov 2026 00-00).pdf\"}");
+        let saved = Outcome::Saved("/d/a (version of 3 Nov 2026 00-00).pdf".into());
+        assert_eq!(change_at(&sock, Change::Copy, "/d/a.pdf", "v~1"), Ok(saved));
+        assert!(server.join().unwrap().starts_with("POST /versions/copy "));
+
+        // An answer that doesn't say where the copy is, a refusal, and a daemon from before the routes
+        for (reply, problem) in [
+            (&b"HTTP/1.1 200 OK\r\n\r\n{}"[..], "Unreadable reply from the Proton Drive background service"),
+            (&b"HTTP/1.1 400 Bad Request\r\n\r\n{\"error\":\"Sign in to Proton Drive first\"}"[..], "Sign in to Proton Drive first"),
+            (&b"HTTP/1.1 404 Not Found\r\n\r\n{\"error\":\"Not found\"}"[..], versions::NEEDS_RESTART),
+        ] {
+            let (sock, server) = serve_once(reply);
+            assert_eq!(change_at(&sock, Change::Copy, "/d/a.pdf", "v~1"), Err(problem.to_string()));
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_versions_line_names_who_made_it_only_when_verified() {
+        let line = |by: Option<&str>, by_verified| {
+            let v = versions::FileVersion { by: by.map(String::from), by_verified, ..file_version("v", 0, false) };
+            versions::version_line(&v, "You@example.com").split(" · ").skip(1).collect::<Vec<_>>().join(" · ")
+        };
+        assert_eq!(line(Some("you@example.com"), true), "you");
+        assert_eq!(line(Some("sam@example.com"), true), "sam@example.com");
+        assert_eq!(line(Some("sam@example.com"), false), "author not verified");
+        assert_eq!(line(None, true), "");
     }
 
     #[test]
