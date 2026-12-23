@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { chmod, mkdir, mkdtemp, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -187,6 +187,53 @@ describe('what cannot be read here is never taken for deleted', () => {
         expect(drive.calls.trashed.flat()).toHaveLength(1);
         expect(next.getStatus().filesMissing).toBeNull();
         await next.stop();
+    });
+
+    // Something recorded while another folder is there, then the right one back
+    const recordedElsewhere = async (record: (engine: ProtonDriveSyncEngine) => Promise<unknown>, added?: string) => {
+        const drive = makeMockDrive();
+        const engine = engineFor(drive);
+        await engine.reconcileNow();
+        if (added) drive.add(added, 'online only');
+        await engine.reconcileNow();
+        await replaceFolder();
+        await record(engine);
+        await rm(syncDir, { recursive: true });
+        await rename(`${syncDir}-away`, syncDir);
+        for (let i = 0; i < 3; i += 1) await engine.reconcileNow();
+        expect(drive.calls.trashed).toEqual([]);
+        const missing = engine.getStatus().filesMissing?.names ?? [];
+        await engine.stop();
+        return missing;
+    };
+
+    test('a file uploaded from another folder is asked about, not trashed, once the right one is back', async () => {
+        const missing = await recordedElsewhere(async (engine) => {
+            await writeFile(path.join(syncDir, 'notes.txt'), 'notes');
+            await changed(engine, 'notes.txt');
+            expect(stateDb.getItemByPath('notes.txt')).not.toBeNull();
+        });
+        expect(missing).toEqual(['notes.txt']);
+    });
+
+    test('an online-only file opened while another folder is there is not trashed once the right one is back', async () => {
+        await recordedElsewhere((engine) => engine.hydrate('report.pdf').catch(() => {}), 'report.pdf');
+    });
+
+    test('both versions are kept of a file changed on both sides when another folder is there', async () => {
+        const drive = makeMockDrive();
+        drive.add('top.txt', 'top'); // The same on both sides, so that adding it again below is an edit of it
+        const engine = engineFor(drive);
+        await engine.reconcileNow();
+        await replaceFolder();
+        await writeFile(path.join(syncDir, 'top.txt'), 'edited here');
+        drive.add('top.txt', 'edited there');
+        await changed(engine, 'top.txt').catch(() => {});
+        const kept = async () => Promise.all((await readdir(syncDir)).map((name) => readFile(path.join(syncDir, name), 'utf8').catch(() => '')));
+        expect(await kept()).toContain('edited here');
+        for (let i = 0; i < 2; i += 1) await engine.reconcileNow();
+        expect(await kept()).toContain('edited here');
+        await engine.stop();
     });
 
     // What the last pass saved of the folder, changed as `change` says, then a file deleted while the app was not running

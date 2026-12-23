@@ -3057,18 +3057,13 @@ export class ProtonDriveSyncEngine {
                         current.totalBytes = totalBytes;
                     }
                 },
-                beforePlacing,
+                // Never in another folder than the one it is for (#714). Before the caller's check, which comes last
+                beforePlacing: async () => !this.folderReplaced() && (await (beforePlacing?.() ?? true)),
                 noReplace: opts.noReplace,
             });
             if (result.status === 'skipped-changed') {
                 return false;
             }
-            if (this.folderReplaced()) {
-                // Placed in another folder: recorded, it would read as deleted once the right one is back (#714)
-                this.logger.warn(`Not recording the download of ${relPath}: the folder it was for is missing, or was replaced`);
-                return false;
-            }
-
             if (result.status === 'downloaded' || result.status === 'skipped-identical') {
                 const remoteMtimeMs = (
                     remoteNode.activeRevision?.claimedModificationTime ?? remoteNode.modificationTime
@@ -3686,6 +3681,7 @@ export class ProtonDriveSyncEngine {
                 this.recentOwnChanges.noteRecorded(item.nodeUid, was, { sha1: item.remoteSha1, mtimeMs: item.remoteMtimeMs, size: item.size });
             }
         }
+        this.folderReplaced(); // Of a file in another folder, it is held once the right one is back, not trashed (#714)
         this.stateDb.upsertItem(item);
         if (item.type === 'folder' && !isProvisional(item.nodeUid)) {
             this.stateDb.setParentOfChildren(relPath, item.nodeUid);
@@ -3751,6 +3747,7 @@ export class ProtonDriveSyncEngine {
             this.stateDb.connection.transaction(() => {
                 if (follows) {
                     // Its record's cloud parent is where the move puts it, as renameItemPath does (#103)
+                    this.folderReplaced(); // As in recordSynced
                     this.stateDb.upsertItem({ ...item, localRelPath: now, parentNodeUid: this.cloudParentOf(now) ?? item.parentNodeUid });
                     this.journal.enqueue({
                         kind: parentOf(relPath) === parentOf(now) ? 'rename' : 'move',
@@ -6911,6 +6908,7 @@ export class ProtonDriveSyncEngine {
                         if (!edit) {
                             const base =
                                 targetRecord?.nodeUid === targetUid ? targetRecord : recordFromIndexEntry(targetEntry!, toRel);
+                            this.folderReplaced(); // As in recordSynced
                             this.stateDb.upsertItem({
                                 ...base,
                                 localSha1: null,
