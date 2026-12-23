@@ -1387,6 +1387,29 @@ fn a_file_written_over_while_it_is_read_in_parts_is_saved_and_its_close_heard() 
     let mut buf = vec![0u8; 3000];
     first.read_exact_at(&mut buf, PART).unwrap();
     assert!(buf == old[PART as usize..][..3000]);
+    // An app that gets to the old number is told to look the path up again, not that the file is gone
+    let again = std::fs::File::open(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&first)));
+    assert_eq!(again.unwrap_err().raw_os_error(), Some(libc::ESTALE));
+}
+
+#[test]
+fn a_file_open_to_be_written_is_not_read_in_parts() {
+    if !enabled() {
+        return;
+    }
+    let content = film(2 * PART as usize, 0);
+    let h = streaming_harness(&content);
+    let path = h.path("film.mkv");
+    let mut writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    assert_eq!(h.daemon().hydrate_calls(), 0, "nothing is written yet");
+    let mut first = [0u8; 10];
+    let reader = std::fs::File::open(&path).unwrap();
+    reader.read_exact_at(&mut first, 0).unwrap();
+    assert_eq!(first, FIXTURE[..10]);
+    writer.write_all(b"DOWN").unwrap();
+    reader.read_exact_at(&mut first, 0).unwrap();
+    assert_eq!(&first, b"DOWNloaded");
+    assert_eq!(parts_asked(&h), []);
 }
 
 #[test]
