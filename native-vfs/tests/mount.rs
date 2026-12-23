@@ -968,6 +968,8 @@ fn a_write_that_would_leave_the_system_disk_under_5_gb_is_refused() {
     h.mount();
 
     std::fs::write(h.path("a.txt"), b"hello").unwrap();
+    // The helper hears of a close a moment after it: opened again before that, both would be one write session (#756)
+    until("the first close reaching the daemon", || h.daemon().closes().len() == 1);
     let file = std::fs::OpenOptions::new().read(true).write(true).open(h.path("a.txt")).unwrap();
     let backing = statvfs(&h.backing);
     let local_free = backing.f_bavail * backing.f_frsize;
