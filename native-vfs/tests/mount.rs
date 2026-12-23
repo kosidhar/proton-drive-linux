@@ -1122,6 +1122,42 @@ fn parts_asked(h: &Harness) -> Vec<(usize, u64)> {
 }
 
 #[test]
+fn a_file_opened_the_moment_its_download_ends_is_there() {
+    if !enabled() {
+        return;
+    }
+    const FILES: usize = 60;
+    let names: Vec<String> = (0..FILES).map(|n| format!("notes-{n}.txt")).collect();
+    let mut h = Harness::new();
+    let listed = names.iter().map(|name| file(name, FIXTURE.len() as u64)).collect();
+    h.start_fake(Fake::new(HashMap::from([("", listed)])).slow(Duration::ZERO));
+    h.mount();
+    let mut failed = Vec::new();
+    for name in &names {
+        let path = h.path(name);
+        let downloaded = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let others: Vec<_> = (0..3)
+                .map(|_| {
+                    scope.spawn(|| {
+                        while !downloaded.load(Ordering::SeqCst) {
+                            std::fs::metadata(&path)?;
+                            drop(std::fs::File::open(&path)?);
+                        }
+                        std::io::Result::Ok(())
+                    })
+                })
+                .collect();
+            let first = std::fs::read(&path);
+            downloaded.store(true, Ordering::SeqCst);
+            failed.extend(first.err().map(|err| format!("{name}: {err}")));
+            failed.extend(others.into_iter().filter_map(|o| o.join().unwrap().err()).map(|err| format!("{name}: {err}")));
+        });
+    }
+    assert!(failed.is_empty(), "{} failed: {failed:?}", failed.len());
+}
+
+#[test]
 fn a_large_file_is_read_in_parts_and_stays_online_only() {
     if !enabled() {
         return;

@@ -1138,17 +1138,18 @@ impl State {
             return Some(Node::VolumeInfo);
         }
         // Nothing of the Shared with me folder is in the backing store (#629)
-        if !self.is_shared_path(rel) {
-            if let Ok(meta) = std::fs::symlink_metadata(self.backing.join(rel)) {
-                if meta.is_file() || meta.is_dir() {
-                    return Some(Node::Local(meta));
-                }
-            }
-        }
-        self.online_entry(parent, name).map(|entry| match &entry.placeholder {
-            Some(content) if entry.kind == Kind::File => Node::Placeholder(content.clone(), entry.mtime),
-            _ => Node::Online(entry),
-        })
+        let local = || {
+            let meta = std::fs::symlink_metadata(self.backing.join(rel)).ok().filter(|_| !self.is_shared_path(rel))?;
+            (meta.is_file() || meta.is_dir()).then_some(Node::Local(meta))
+        };
+        let online = || {
+            self.online_entry(parent, name).map(|entry| match &entry.placeholder {
+                Some(content) if entry.kind == Kind::File => Node::Placeholder(content.clone(), entry.mtime),
+                _ => Node::Online(entry),
+            })
+        };
+        // Looked for here again: downloaded since the first look, it is no longer listed as online-only (#764)
+        local().or_else(online).or_else(local)
     }
 
     /// Notes the Shared with me folder's name from the top's listing as the daemon answered it (#629): its entry marked
@@ -2835,6 +2836,13 @@ impl Filesystem for DriveFs {
             return opened_placeholder(opened, reply);
         }
         let (Some(parent), Some(name)) = (rel.parent(), rel.file_name()) else { return reply.error(Errno::ENOENT) };
+        // No longer listed as online-only: downloaded since the look above (#764), or gone
+        let downloaded_since = |reply: ReplyOpen| match open_backing(&path, flags.0) {
+            Ok(file) => {
+                reply.opened(s.add_open(ino.0, Handle::File(Arc::new(file)), session), s.file_flags(ino.0))
+            }
+            Err(err) => reply.error(err.into()),
+        };
         let online_file = |l: &Listing| l.get(name).is_some_and(|e| !e.local && e.kind == Kind::File);
         if truncate {
             if let Some(opened) = s.placeholder_open(ino.0, &rel, flags.0, true) {
@@ -2842,7 +2850,7 @@ impl Filesystem for DriveFs {
             }
             // Overwritten from the start: an empty file here does, with nothing from the cloud
             if !s.online_entry(parent, name).is_some_and(|e| e.kind == Kind::File) {
-                return reply.error(Errno::ENOENT);
+                return downloaded_since(reply);
             }
             return s.on_worker("truncate", move |s| {
                 match s.make_empty(&rel).and_then(|()| open_backing(&path, flags.0).map_err(Errno::from)) {
@@ -2859,8 +2867,10 @@ impl Filesystem for DriveFs {
             Reader::Background | Reader::Sniff => {
                 // The cached listing, however old, says whether the file is there at all; without one, it is
                 // refused all the same
-                let gone = s.cached_listing(parent).is_some_and(|l| !online_file(&l));
-                reply.error(if gone { Errno::ENOENT } else { Errno::EACCES })
+                match s.cached_listing(parent).is_some_and(|l| !online_file(&l)) {
+                    true => downloaded_since(reply),
+                    false => reply.error(Errno::EACCES),
+                }
             }
             Reader::App => {
                 if let Some(opened) = s.placeholder_open(ino.0, &rel, flags.0, true) {
@@ -2869,7 +2879,7 @@ impl Filesystem for DriveFs {
                 // With the daemon down and the listing expired, the cloud's entries are gone from the listing: the
                 // file is then ENOENT, as the local-only listing the user sees says, rather than EIO
                 if !s.online_entry(parent, name).is_some_and(|e| e.kind == Kind::File) {
-                    return reply.error(Errno::ENOENT);
+                    return downloaded_since(reply);
                 }
                 if flags.acc_mode() == OpenAccMode::O_WRONLY {
                     // Downloaded by the first write through it, if one comes (see Deferred)
