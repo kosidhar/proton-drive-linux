@@ -29,6 +29,7 @@ import {
     isSameFileAs,
     isUnsupportedRemoteNode,
     listFolderChildren,
+    NameTakenError,
     type UploadResult,
     uploadLocalFileToDrive,
 } from '../sdk/fileOps';
@@ -661,6 +662,9 @@ export class ProtonDriveSyncEngine {
     private readonly recentOwnChanges = new RecentOwnChanges();
     private readonly loggedFailures = new Map<string, string>();
     private readonly failingItems = new Map<string, { message: string; failures: number; retryAt: number }>();
+    // Items here that can't be put in Proton Drive, as something else there has their name (#763): nothing in them can
+    // either. Looked at again by every pass, at no cost, until one of the two is renamed
+    private readonly namesTaken = new Set<string>();
     // Local files waiting to stay as they are before they upload (see stillBeingWritten): what they were at the last look
     // (size and times), since when (by the settle clock), how long they must stay so, and the next look
     // A file let through (settled) is kept a while with what it was then, so that looking at it again doesn't wait
@@ -2431,7 +2435,7 @@ export class ProtonDriveSyncEngine {
                     this.clearPendingUpload(relPath);
                     return;
                 }
-                const { node: createdFolder, created } = await createRemoteFolder(this.sdk, parentNode, path.basename(relPath));
+                const { node: createdFolder, created } = await createRemoteFolder(this.sdk, parentNode, path.basename(relPath), relPath);
                 remoteMap.set(relPath, createdFolder);
                 this.indexCreatedFolder(createdFolder, relPath);
                 const item: Omit<SyncedItemRecord, 'updatedAt'> = {
@@ -2505,6 +2509,9 @@ export class ProtonDriveSyncEngine {
             if (!localInfo.isDirectory && remoteNode.type === NodeType.File) {
                 if (isUnsupportedRemoteNode(remoteNode)) {
                     this.clearPendingUpload(relPath);
+                    if (!dbRecord) {
+                        throw new NameTakenError(relPath, remoteNode);
+                    }
                     return;
                 }
                 const remoteSha1 = remoteNode.activeRevision?.claimedDigests?.sha1 ?? null;
@@ -2637,6 +2644,9 @@ export class ProtonDriveSyncEngine {
             }
             // Local file vs remote folder (or vice versa): never uploaded as is
             this.clearPendingUpload(relPath);
+            if (!dbRecord) {
+                throw new NameTakenError(relPath, remoteNode);
+            }
         }
     }
 
@@ -4055,6 +4065,9 @@ export class ProtonDriveSyncEngine {
         this.noteLocalChangePending(relPath);
         this.stateEvents.touch(relPath); // a new file shows as waiting to upload; a removed one goes
         this.failingItems.delete(relPath); // Changed here: the next pass looks at it again at once
+        if (this.nameTakenAbove(relPath)) {
+            return; // Its folder can't be made in Proton Drive: said once, for the folder
+        }
         // A report for a path whose look hasn't started yet joins it: it will see the file as it is when it runs
         const waiting = this.localWaiting.get(relPath);
         if (waiting) {
@@ -4076,7 +4089,17 @@ export class ProtonDriveSyncEngine {
                 if (this.filesGone()) {
                     return; // Not a change to sync: the files are missing from the folder (see filesGone); the pass after catches up
                 }
-                await this.tracked(() => this.handleLocalFileChangeNow(relPath));
+                try {
+                    await this.tracked(() => this.handleLocalFileChangeNow(relPath));
+                    if (this.namesTaken.has(relPath) && !this.localItemExists(relPath)) {
+                        this.forgetNamesTakenWithin(relPath);
+                    }
+                } catch (error: unknown) {
+                    if (!(error instanceof NameTakenError)) {
+                        throw error;
+                    }
+                    this.nameIsTaken(error); // Said now: the pass under way may have been past it, for minutes yet
+                }
             });
         })();
         this.localWaiting.set(relPath, look);
@@ -4209,7 +4232,7 @@ export class ProtonDriveSyncEngine {
                     this.clearPendingUpload(relPath);
                     return;
                 }
-                const { node: folder, created } = await createRemoteFolder(this.sdk, parentNode, path.basename(relPath));
+                const { node: folder, created } = await createRemoteFolder(this.sdk, parentNode, path.basename(relPath), relPath);
                 this.indexCreatedFolder(folder, relPath);
                 const item: Omit<SyncedItemRecord, 'updatedAt'> = {
                     localRelPath: relPath,
@@ -6212,7 +6235,7 @@ export class ProtonDriveSyncEngine {
             }
             const held = this.transfersBelow(rel);
             const children: Record<string, ItemState | null> = {};
-            let below: Transfer = 'syncing';
+            let below: Transfer = this.namesTaken.has(rel) || this.nameTakenAbove(rel) ? 'error' : 'syncing';
             for (const name of localNames) {
                 children[name] = this.localOnlyState(childRel(rel, name), ignorePatterns, held.get(name));
                 below = worseTransfer(below, children[name]?.transfer ?? null);
@@ -6309,6 +6332,7 @@ export class ProtonDriveSyncEngine {
     }
 
     private movePendingUploads(fromRel: string, toRel: string): void {
+        this.forgetNamesTakenWithin(fromRel);
         const moved: string[] = [];
         let changed = false;
         for (const rel of [...this.pendingUploads]) {
@@ -6436,7 +6460,8 @@ export class ProtonDriveSyncEngine {
         } catch {
             return null;
         }
-        return { availability: 'downloaded', transfer: worseTransfer('syncing', below) };
+        const taken = this.namesTaken.has(rel) || this.nameTakenAbove(rel);
+        return { availability: 'downloaded', transfer: worseTransfer(taken ? 'error' : 'syncing', below) };
     }
 
     // The worst transfer at or below each child of a folder, by the child's name: uploads and downloads under way,
@@ -6469,7 +6494,7 @@ export class ProtonDriveSyncEngine {
             out.set(row.name, worseTransfer(out.get(row.name) ?? null, row.transfer));
         }
         const ignorePatterns = this.stateDb.getSettings().ignorePatterns;
-        const markSyncing = (relPath: string) => {
+        const mark = (relPath: string, as: Exclude<Transfer, null> = 'syncing') => {
             if (!relPath || relPath === folderRel || !relPath.startsWith(prefix)) {
                 return;
             }
@@ -6477,16 +6502,21 @@ export class ProtonDriveSyncEngine {
                 return;
             }
             const name = relPath.slice(prefix.length).split('/')[0]!;
-            out.set(name, worseTransfer(out.get(name) ?? null, 'syncing'));
+            out.set(name, worseTransfer(out.get(name) ?? null, as));
         };
         for (const opening of this.hydrations.keys()) {
-            markSyncing(opening);
+            mark(opening);
         }
         for (const transfer of this.activeTransfers.values()) {
-            markSyncing(transfer.relPath);
+            mark(transfer.relPath);
         }
         for (const pending of this.pendingUploads) {
-            markSyncing(pending);
+            mark(pending);
+        }
+        for (const taken of this.namesTaken) {
+            if (this.localItemExists(taken)) {
+                mark(taken, 'error');
+            }
         }
         return out;
     }
@@ -8864,7 +8894,7 @@ export class ProtonDriveSyncEngine {
                 if (parentUid === null) {
                     return; // Renamed or deleted here meanwhile: the operation is looked at again
                 }
-                const { node, created } = await createRemoteFolder(this.sdk, parentUid, path.posix.basename(relPath));
+                const { node, created } = await createRemoteFolder(this.sdk, parentUid, path.posix.basename(relPath), relPath);
                 await this.inAvailabilityRun(async () => this.recordFolderMadeFor(relPath, node, created, since));
             }
         });
@@ -9867,7 +9897,7 @@ export class ProtonDriveSyncEngine {
                 currentParent = node;
                 continue;
             }
-            const { node: ensured, created } = await createRemoteFolder(this.sdk, currentParent, seg);
+            const { node: ensured, created } = await createRemoteFolder(this.sdk, currentParent, seg, currentRel);
             remoteMap.set(currentRel, ensured);
             this.recordFolderMadeFor(currentRel, ensured, created, since);
             currentParent = ensured;
@@ -10396,6 +10426,11 @@ export class ProtonDriveSyncEngine {
     // refusal of this one request (see permanentRefusal and unmappedApiCode) is this item's failure: an outage ends the
     // pass all the same, as the SDK answers with a plain ServerError once its requests keep failing.
     private itemFailed(relPath: string, error: unknown, failed: SyncFailure[]): void {
+        if (error instanceof NameTakenError) {
+            this.nameIsTaken(error);
+            failed.push({ relPath: error.relPath, message: error.message });
+            return;
+        }
         if (isTransient(error) && !permanentRefusal(error) && !unmappedApiCode(error)) {
             throw error;
         }
@@ -10432,6 +10467,38 @@ export class ProtonDriveSyncEngine {
     private forgetFailure(relPath: string): void {
         this.loggedFailures.delete(relPath);
         this.failingItems.delete(relPath);
+        if (this.namesTaken.delete(relPath)) {
+            this.stateEvents.touchSubtree(relPath);
+        }
+    }
+
+    // Gone from here: what comes to a path of it later is another matter
+    private forgetNamesTakenWithin(relPath: string): void {
+        for (const taken of [...this.namesTaken]) {
+            if (isWithin(taken, relPath)) {
+                this.namesTaken.delete(taken);
+                this.stateEvents.touchSubtree(taken);
+            }
+        }
+    }
+
+    private nameIsTaken({ relPath, message }: NameTakenError): void {
+        this.clearPendingUploadsWithin(relPath);
+        if (!this.namesTaken.has(relPath)) {
+            this.namesTaken.add(relPath);
+            this.stateEvents.touchSubtree(relPath);
+            this.logger.warn(`Could not sync ${relPath}: ${message}`);
+        }
+        this.logFailureOnce(relPath, message, `Could not sync: ${message}`);
+    }
+
+    private nameTakenAbove(relPath: string): boolean {
+        for (let above = parentOf(relPath); above !== ''; above = parentOf(above)) {
+            if (this.namesTaken.has(above)) {
+                return true;
+            }
+        }
+        return false;
     }
 }
 

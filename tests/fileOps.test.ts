@@ -1,12 +1,12 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 import { type NodeEntity, NodeType, NodeWithSameNameExistsValidationError, type ProtonDriveClient } from '@protontech/drive-sdk';
 
 import { DOWNLOAD_PLACES, downloadPlaces } from '../src/sdk/downloadPlaces';
-import { createRemoteFolder, downloadDriveNodeToLocal, downloadRevisionToFile } from '../src/sdk/fileOps';
+import { createRemoteFolder, downloadDriveNodeToLocal, downloadRevisionToFile, uploadLocalFileToDrive } from '../src/sdk/fileOps';
 import { makeMockNode } from './helpers/mockNodes';
 
 const cleanups: Array<() => void> = [];
@@ -155,6 +155,32 @@ describe('createRemoteFolder never adopts a trashed node or a file (#165)', () =
 
     test('a file holding the name is refused', async () => {
         const file = makeMockNode({ uid: 'vol~f', parentUid: 'vol~root', nameStr: 'Folder', type: NodeType.File });
-        await expect(createRemoteFolder(refusing(file), 'vol~root', 'Folder')).rejects.toThrow(/not a folder/);
+        await expect(createRemoteFolder(refusing(file), 'vol~root', 'Folder')).rejects.toThrow('Proton Drive has a file called "Folder" in the same place. Rename one of them');
     });
+});
+
+// #763
+test('a file with the name of a document is refused, never uploaded as a new version of it', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'pd-fileops-'));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    mkdirSync(path.join(dir, 'Docs'));
+    writeFileSync(path.join(dir, 'Docs/Plan'), 'mine');
+    const doc = { ...makeMockNode({ uid: 'vol~d', parentUid: 'vol~root', nameStr: 'Plan', type: NodeType.File }), mediaType: 'application/vnd.proton.doc' };
+    const newVersionsOf: string[] = [];
+    const sdk = {
+        getFileUploader: async () => {
+            throw new NodeWithSameNameExistsValidationError('An item with that name already exists', 2500, doc.uid);
+        },
+        getFileRevisionUploader: async (uid: string) => {
+            newVersionsOf.push(uid);
+            throw new Error('asked for a new version');
+        },
+        getNode: async () => doc,
+    } as unknown as ProtonDriveClient;
+    const upload = uploadLocalFileToDrive({ sdk, logger, parentNode: 'vol~root', localPath: path.join(dir, 'Docs/Plan'), rootDir: dir } as any);
+    await expect(upload).rejects.toMatchObject({
+        relPath: 'Docs/Plan',
+        message: 'Proton Drive has a document called "Plan" in the same place. Rename one of them',
+    });
+    expect(newVersionsOf).toEqual([]);
 });

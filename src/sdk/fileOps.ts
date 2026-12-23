@@ -84,6 +84,27 @@ export function isUnsupportedRemoteNode(node: NodeEntity): boolean {
     return isProtonDocument(node.mediaType) || isProtonSheet(node.mediaType);
 }
 
+// Something else in the same folder of Proton Drive has the name of an item here, which so can't be put there (#763).
+// Often a document: on this computer it goes by another name (test.protondoc), so its own looks free
+export class NameTakenError extends Error {
+    constructor(
+        // The item here that can't have its name
+        readonly relPath: string,
+        holder: NodeEntity,
+        options?: ErrorOptions,
+    ) {
+        const what = isProtonDocument(holder.mediaType)
+            ? 'document'
+            : isProtonSheet(holder.mediaType)
+              ? 'spreadsheet'
+              : holder.type === NodeType.Folder
+                ? 'folder'
+                : 'file';
+        super(`Proton Drive has a ${what} called ${quotedName(path.posix.basename(relPath))} in the same place. Rename one of them`, options);
+        this.name = 'NameTakenError';
+    }
+}
+
 export type UploadCollisionMode = 'new-revision' | 'rename' | 'skip';
 
 // The file was written to while an upload read it: what was read may mix two of its versions, so nothing was committed,
@@ -378,6 +399,12 @@ async function uploadOpenFile(file: OpenFile, options: UploadOptions): Promise<U
                 continue;
             }
 
+            // Never over a document, nor a folder
+            if (isUnsupportedRemoteNode(existingNode) || existingNode.type !== NodeType.File) {
+                const relPath = options.rootDir ? path.relative(options.rootDir, localPath).split(path.sep).join('/') : targetName;
+                throw new NameTakenError(relPath, existingNode, { cause: error });
+            }
+
             // Default: create a new revision on the existing file node
             revisionTargetNodeUid = conflictingUid;
         }
@@ -622,6 +649,7 @@ export async function createRemoteFolder(
     sdk: ProtonDriveClient,
     parentNode: NodeEntity | string,
     folderName: string,
+    relPath = folderName,
 ): Promise<{ node: NodeEntity; created: boolean }> {
     try {
         return { node: await sdk.createFolder(parentNode, folderName), created: true };
@@ -639,9 +667,7 @@ export async function createRemoteFolder(
                 });
             }
             if (existing.type !== NodeType.Folder) {
-                throw new Error(`${folderName} can't be made in Proton Drive: a file there has that name, not a folder`, {
-                    cause: error,
-                });
+                throw new NameTakenError(relPath, existing, { cause: error });
             }
             return { node: existing, created: false };
         }
