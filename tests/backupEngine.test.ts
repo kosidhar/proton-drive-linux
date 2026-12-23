@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -9,8 +9,11 @@ import { ConnectionError, type DriveEvent, DriveEventType } from '@protontech/dr
 import { PIN_ROOT_ON_FIRST_SYNC } from '../src/sync/availabilityMigration';
 import { ACCOUNT_ROOT, BackupRootGone, ProtonDriveSyncEngine } from '../src/sync/syncEngine';
 import { SyncStateDatabase } from '../src/sync/syncStateDb';
+import { fileWatchersReady } from './helpers/fileWatchers';
 import { uploadAtOnce } from './helpers/engineOptions';
 import { makeMockDrive } from './helpers/mockDrive';
+
+beforeAll(() => fileWatchersReady(), 65_000);
 
 // The sync engine on a backed-up folder (#514): the mock's root is the folder's cloud folder
 describe('the sync engine on a backed-up folder', () => {

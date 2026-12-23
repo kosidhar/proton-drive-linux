@@ -1,9 +1,11 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { watch } from 'node:fs';
+import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { LocalFolderWatcher } from '../src/sync/localWatcher';
+import { fileWatchersReady } from './helpers/fileWatchers';
 
 async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<boolean> {
     const deadline = Date.now() + timeoutMs;
@@ -15,6 +17,8 @@ async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<bool
     }
     return predicate();
 }
+
+beforeAll(() => fileWatchersReady(), 65_000);
 
 describe('LocalFolderWatcher', () => {
     let base: string;
@@ -274,5 +278,165 @@ describe('LocalFolderWatcher', () => {
         expect(await waitFor(() => calls > callsBeforeRetry)).toBe(true);
         await Bun.sleep(60);
         expect(warnings.length).toBe(2);
+    });
+
+    // #766: the computer's limits on watching, for all of the user's programs together
+    describe('with no file watchers left', () => {
+        let warned: string[];
+        let left: number;
+        let code: string;
+        const startShort = async () => {
+            warned = [];
+            watcher = new LocalFolderWatcher(
+                () => root,
+                () => false,
+                (event) => void changes.push(event.relPath),
+                50,
+                { warn: (message) => void warned.push(message) },
+                ((dir: string, listener: any) => {
+                    if (left <= 0) throw Object.assign(new Error(`${code}: watch '${dir}'`), { code });
+                    left -= 1;
+                    return watch(dir, listener);
+                }) as typeof watch,
+            );
+            await watcher.start();
+        };
+
+        test.each([
+            ['EMFILE', 0, 'max_user_instances'],
+            ['ENOSPC', 2, 'max_user_watches'],
+        ])('%s: said once, and watched once there are some again', async (error, some, setting) => {
+            [code, left] = [error, some];
+            for (const dir of ['A', 'B/Inner', 'C']) await mkdir(path.join(root, dir), { recursive: true });
+            await startShort();
+            expect(watchedDirs()).toHaveLength(some);
+            await watcher.watchMissing();
+            expect(watchedDirs()).toHaveLength(some);
+            expect(warned).toHaveLength(1);
+            expect(warned[0]).toContain(setting);
+
+            left = 100;
+            await watcher.watchMissing();
+            expect(['', 'A', 'B', 'B/Inner', 'C'].filter((dir) => !isWatched(dir))).toEqual([]);
+            await writeFile(path.join(root, 'B/Inner/new.txt'), 'new');
+            expect(await waitFor(() => changes.includes('B/Inner/new.txt'))).toBe(true);
+            expect(changes).toEqual(['B/Inner/new.txt']);
+
+            // A shortage later on is another one
+            left = 0;
+            await mkdir(path.join(root, 'D'));
+            expect(await waitFor(() => warned.length === 2)).toBe(true);
+        });
+
+        test('while it lasts, one folder is tried at a time, not each of thousands', async () => {
+            [code, left] = ['ENOSPC', 1];
+            for (let i = 0; i < 20; i++) await mkdir(path.join(root, `F${i}`));
+            await startShort();
+            let tried = 0;
+            Object.defineProperty(watcher, 'open', { value: () => { tried += 1; throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' }); } });
+            await watcher.watchMissing();
+            expect(tried).toBe(1);
+            Object.defineProperty(watcher, 'open', { value: watch });
+            await watcher.watchMissing();
+            expect(watchedDirs()).toHaveLength(21);
+        });
+
+        // #540: never a link's folder, nor anything reached through one
+        test.each(['A/B', 'A'])('a folder is not watched through a link put in its place (%s)', async (replaced) => {
+            [code, left] = ['ENOSPC', 2];
+            await mkdir(path.join(root, 'A/B'), { recursive: true });
+            await mkdir(path.join(base, 'elsewhere/B'), { recursive: true });
+            await startShort();
+            expect([...(watcher as any).missing.keys()]).toEqual([path.join(root, 'A/B')]);
+            await rm(path.join(root, replaced), { recursive: true });
+            await symlink(path.join(base, 'elsewhere'), path.join(root, replaced));
+            await Bun.sleep(200); // Past the debounce
+            left = 100;
+            await watcher.watchMissing();
+            expect(watchedDirs().sort()).toEqual(replaced === 'A' ? [root] : [root, path.join(root, 'A')]);
+        });
+
+        test('nor through one its parent has only just become', async () => {
+            [code, left] = ['ENOSPC', 2];
+            await mkdir(path.join(root, 'A/B'), { recursive: true });
+            await mkdir(path.join(base, 'elsewhere/B'), { recursive: true });
+            await startShort();
+            await rm(path.join(root, 'A'), { recursive: true });
+            await symlink(path.join(base, 'elsewhere'), path.join(root, 'A'));
+            left = 100;
+            await watcher.watchMissing(); // Before the change to A is looked at
+            expect(isWatched('A/B')).toBe(false);
+        });
+
+        test('a shortage is said again although another folder still cannot be watched', async () => {
+            [code, left] = ['EACCES', 1];
+            await mkdir(path.join(root, 'Locked'));
+            await startShort();
+            const open = (watcher as any).open;
+            Object.defineProperty(watcher, 'open', {
+                value: (dir: string, listener: unknown) => {
+                    if (dir.endsWith('Locked')) throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+                    return open(dir, listener);
+                },
+            });
+            for (const name of ['One', 'Two']) {
+                [code, left] = ['ENOSPC', 0];
+                await mkdir(path.join(root, name));
+                expect(await waitFor(() => warned.filter((line) => line.includes('ENOSPC')).length === (name === 'One' ? 1 : 2))).toBe(true);
+                left = 100;
+                await watcher.watchMissing();
+                expect(isWatched(name)).toBe(true);
+            }
+            expect(warned.filter((line) => line.includes('EACCES'))).toHaveLength(1);
+        });
+
+        test('the sync folder itself is tried again: made anew, or a link', async () => {
+            [code, left] = ['EMFILE', 100];
+            await rm(root, { recursive: true });
+            await startShort();
+            expect(watchedDirs()).toEqual([]);
+            expect(warned).toEqual([]);
+            await mkdir(path.join(base, 'elsewhere/In'), { recursive: true });
+            await symlink(path.join(base, 'elsewhere'), root);
+            await watcher.watchMissing();
+            expect(watchedDirs().sort()).toEqual([root, path.join(root, 'In')]);
+        });
+
+        test('a folder whose watcher fails later is watched again', async () => {
+            [code, left] = ['EMFILE', 100];
+            await mkdir(path.join(root, 'A/B'), { recursive: true });
+            await startShort();
+            (watcher as any).watchers.get(path.join(root, 'A')).emit('error', new Error('failed'));
+            expect(watchedDirs()).toEqual([root]);
+            await watcher.watchMissing();
+            expect(watchedDirs().sort()).toEqual([root, path.join(root, 'A'), path.join(root, 'A/B')]);
+        });
+
+        test('stopped and started on another folder, those of the one before are left alone', async () => {
+            [code, left] = ['ENOSPC', 1];
+            await mkdir(path.join(root, 'A'));
+            await startShort();
+            watcher.stop();
+            root = path.join(base, 'other');
+            await mkdir(root);
+            left = 100;
+            await watcher.start();
+            await watcher.watchMissing();
+            expect(watchedDirs()).toEqual([root]);
+        });
+
+        test('a folder gone meanwhile is not waited for, nor one of a stopped watcher', async () => {
+            [code, left] = ['ENOSPC', 1];
+            await mkdir(path.join(root, 'Gone'));
+            await startShort();
+            await rm(path.join(root, 'Gone'), { recursive: true });
+            left = 100;
+            await watcher.watchMissing();
+            expect(watchedDirs()).toEqual([root]);
+            expect((watcher as any).missing.size).toBe(0);
+            watcher.stop();
+            await watcher.watchMissing();
+            expect(watchedDirs()).toEqual([]);
+        });
     });
 });
