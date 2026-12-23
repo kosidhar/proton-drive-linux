@@ -4535,8 +4535,8 @@ export class ProtonDriveSyncEngine {
     // The user restored an earlier version of a file, from here (#733): it comes to this computer as a change made
     // elsewhere does (kept in both versions where the file here has changes that haven't synced), at once, even when this
     // computer replaced that version a moment ago
-    async versionRestored(node: { uid: string; parentUid: string | null }, version: PastVersion): Promise<void> {
-        this.recentOwnChanges.noteRestored(node.uid, version);
+    async versionRestored(node: { uid: string; parentUid: string | null }, version: PastVersion, others: PastVersion[]): Promise<void> {
+        this.recentOwnChanges.noteRestored(node.uid, version, others);
         await this.handleRemoteDriveEvent({
             type: DriveEventType.NodeUpdated,
             nodeUid: node.uid,

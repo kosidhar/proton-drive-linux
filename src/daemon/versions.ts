@@ -3,6 +3,7 @@ import path from 'node:path';
 import { type NodeEntity, type ProtonDriveClient, type Revision, RevisionState } from '@protontech/drive-sdk';
 
 import { DriveOpError } from '../sync/driveOps';
+import type { PastVersion } from '../sync/ownChanges';
 import type { ProtonDriveSyncEngine } from '../sync/syncEngine';
 import type { BackupFolders } from './backupFolders';
 import { driveRelPath } from './fileManagerRoutes';
@@ -77,11 +78,11 @@ export function createVersionService(deps: {
     }
 
     // Asked of Proton Drive each time: only a version it lists for this very file is ever restored or copied
-    async function find(uid: string, id: string): Promise<Revision> {
-        for await (const revision of sdk.iterateRevisions(uid)) {
-            if (revision.uid === id) return revision;
-        }
-        throw new ShareError("That version isn't there any more");
+    async function find(uid: string, id: string): Promise<{ revision: Revision; others: Revision[] }> {
+        const revisions = await Array.fromAsync(sdk.iterateRevisions(uid));
+        const revision = revisions.find((r) => r.uid === id);
+        if (!revision) throw new ShareError("That version isn't there any more");
+        return { revision, others: revisions.filter((r) => r !== revision) };
     }
 
     return {
@@ -93,26 +94,32 @@ export function createVersionService(deps: {
 
         restore: (fullPath, id) =>
             run(fullPath, async (place) => {
-                const revision = await find(place.uid, id);
+                const { revision, others } = await find(place.uid, id);
                 if (revision.state === RevisionState.Active) throw new ShareError('This is already the current version');
                 await sdk.restoreRevision(id);
-                const version = {
-                    sha1: revision.claimedDigests?.sha1 ?? null,
-                    mtimeMs: revision.claimedModificationTime?.getTime() ?? null,
-                    size: revision.claimedSize ?? 0,
-                };
                 // Not waited for: Proton Drive has it by now, and a sync may take long. One that fails is made up for by
                 // the next
-                void place.engine.versionRestored({ uid: place.uid, parentUid: place.parentUid }, version).catch(() => {});
+                void place.engine
+                    .versionRestored({ uid: place.uid, parentUid: place.parentUid }, asSynced(revision), others.map(asSynced))
+                    .catch(() => {});
                 return { restored: toVersion(revision) };
             }),
 
         copy: (fullPath, id) =>
             run(fullPath, async (place) => {
-                const revision = await find(place.uid, id);
+                const { revision } = await find(place.uid, id);
                 const node: NodeEntity = await sdk.getNode(place.uid);
                 return { path: path.join(place.root, await place.engine.saveVersionCopy(place.relPath, node, revision)) };
             }),
+    };
+}
+
+// As the sync tells a file's versions apart (see reconcileSinglePath)
+function asSynced(revision: Revision): PastVersion {
+    return {
+        sha1: revision.claimedDigests?.sha1 ?? null,
+        mtimeMs: revision.claimedModificationTime?.getTime() ?? null,
+        size: revision.claimedSize ?? 0,
     };
 }
 

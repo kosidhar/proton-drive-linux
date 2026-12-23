@@ -38,8 +38,9 @@ function sameVersion(a: PastVersion, b: PastVersion): boolean {
 export class RecentOwnChanges {
     // By node: the versions its record held until this computer replaced them (by an upload or a download), and when
     private readonly superseded = new Map<string, Array<{ version: PastVersion; at: number }>>();
-    // By node: the version the user last restored, and when, until this computer has it or replaces it
-    private readonly restored = new Map<string, { version: PastVersion; at: number }>();
+    // By node: the version the user last restored, the others there were then, and when, until this computer has it or a
+    // newer one
+    private readonly restored = new Map<string, { version: PastVersion; others: PastVersion[]; at: number }>();
     // Nodes this computer put in the Proton Drive trash, and when
     private readonly trashed = new Map<string, number>();
 
@@ -50,10 +51,13 @@ export class RecentOwnChanges {
     noteRecorded(nodeUid: string, was: CloudVersion, is: CloudVersion): void {
         this.prune();
         const restored = this.restored.get(nodeUid);
-        if (restored && sameVersion(restored.version, is)) {
-            this.restored.delete(nodeUid);
-        } else if (restored && sameVersion(restored.version, was)) {
-            return; // A download from before the restore, recorded only now: the version restored is still to come
+        if (restored && !sameVersion(restored.version, is) && restored.others.some((other) => sameVersion(other, is))) {
+            // A download from before the restore, recorded only now: the version restored is still to come
+            if (sameVersion(restored.version, was)) {
+                return;
+            }
+        } else {
+            this.endRestored(nodeUid, is); // It came, or one made since did
         }
         if (!cloudChangedSince(was, is)) {
             return;
@@ -70,10 +74,11 @@ export class RecentOwnChanges {
         return (this.superseded.get(nodeUid) ?? []).some((seen) => sameVersion(seen.version, version));
     }
 
-    // The user made this version the current one again, from here (#733): Proton Drive answering with it is no late answer
-    noteRestored(nodeUid: string, version: PastVersion): void {
+    // The user made this version the current one again, from here (#733), with these others there: Proton Drive answering
+    // with it is no late answer
+    noteRestored(nodeUid: string, version: PastVersion, others: PastVersion[]): void {
         this.endRestored(nodeUid, version);
-        this.restored.set(nodeUid, { version, at: this.now() });
+        this.restored.set(nodeUid, { version, others, at: this.now() });
         const versions = this.superseded.get(nodeUid) ?? [];
         this.superseded.set(
             nodeUid,

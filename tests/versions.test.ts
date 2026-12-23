@@ -167,17 +167,37 @@ describe.each(['plain', 'virtual'] as const)('version history, %s layout', (layo
 
     test('an edit uploaded before the restored version came down is not undone when that version is answered late', async () => {
         await saveHere('second');
+        await saveHere('third');
         stateDb.updateSettings({ paused: true });
         const now = { ...drive.nodes.get(drive.uid('Docs/a.txt'))! };
-        await versions.restore(at('Docs/a.txt'), await idOf(1));
+        await versions.restore(at('Docs/a.txt'), await idOf(2));
         const restored = { ...drive.nodes.get(now.uid)! };
         expect(restored.content).toBe('first');
         drive.nodes.set(now.uid, now); // Proton Drive still answers as before the restore
-        await editHere('third');
+        await editHere('second'); // As an earlier version was
         stateDb.updateSettings({ paused: false });
         await engine.reconcileNow();
-        expect(drive.nodes.get(now.uid)?.content).toBe('third');
+        expect(drive.nodes.get(now.uid)?.content).toBe('second');
         drive.nodes.set(now.uid, restored); // Then with the version restored, for a moment
+        await engine.reconcileNow();
+        expect(await read('Docs/a.txt')).toBe('second');
+    });
+
+    test('a change made elsewhere before the restored version came down is not undone when that version is answered late', async () => {
+        await saveHere('second');
+        const uid = drive.uid('Docs/a.txt');
+        stateDb.updateSettings({ paused: true });
+        await versions.restore(at('Docs/a.txt'), await idOf(1));
+        const restored = { ...drive.nodes.get(uid)! };
+        drive.edit('Docs/a.txt', 'third');
+        const newest = { ...drive.nodes.get(uid)! };
+        stateDb.updateSettings({ paused: false });
+        await engine.reconcileNow();
+        expect(await read('Docs/a.txt')).toBe('third');
+        drive.nodes.set(uid, restored);
+        await engine.reconcileNow();
+        expect(await read('Docs/a.txt')).toBe('third');
+        drive.nodes.set(uid, newest);
         await engine.reconcileNow();
         expect(await read('Docs/a.txt')).toBe('third');
     });

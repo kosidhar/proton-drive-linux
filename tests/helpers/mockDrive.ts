@@ -296,6 +296,8 @@ export function makeMockDrive(options: { slashFreeUids?: boolean } = {}) {
 
     return {
         root,
+        // A new version of a file, made on another device
+        edit: (relPath: string, content: string) => revise(nodes.get(uid(relPath))!, content),
         nodes,
         add,
         duringUploadRead,

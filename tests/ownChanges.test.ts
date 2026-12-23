@@ -41,13 +41,13 @@ describe('RecentOwnChanges (#567)', () => {
             const own = new RecentOwnChanges(() => 0);
             own.noteRecorded('n', v('aaa'), v('bbb'));
             own.noteRecorded('n', v('bbb'), v('ccc'));
-            own.noteRestored('n', v('aaa'));
+            own.noteRestored('n', v('aaa'), []);
             expect([late(own, v('aaa')), late(own, v('bbb'))]).toEqual([false, true]);
         });
 
         test('is late again once this computer has had it and moved on', () => {
             const own = new RecentOwnChanges(() => 0);
-            own.noteRestored('n', v('aaa'));
+            own.noteRestored('n', v('aaa'), [v('bbb')]);
             own.noteRecorded('n', v('aaa'), v('bbb')); // A download from before the restore, recorded after it
             expect(late(own, v('aaa'))).toBe(false);
             own.noteRecorded('n', v('bbb'), v('aaa')); // It came
@@ -58,30 +58,44 @@ describe('RecentOwnChanges (#567)', () => {
 
         test('is late once an upload went over it, whether or not it ever came down', () => {
             const own = new RecentOwnChanges(() => 0);
-            own.noteRestored('n', v('aaa'));
+            own.noteRestored('n', v('aaa'), []);
             own.noteUploaded('n', v('ccc'));
             own.noteRecorded('n', v('bbb'), v('ccc'));
             expect([late(own, v('aaa')), late(own, v('bbb')), late(own, v('ccc'))]).toEqual([true, true, false]);
             // Unless it is that very content that was uploaded
             const same = new RecentOwnChanges(() => 0);
-            same.noteRestored('n', v('aaa'));
+            same.noteRestored('n', v('aaa'), []);
             same.noteUploaded('n', v('aaa'));
             expect(late(same, v('aaa'))).toBe(false);
         });
 
         test('is late once the user restored another, whether or not it ever came down', () => {
             const own = new RecentOwnChanges(() => 0);
-            own.noteRestored('n', v('aaa'));
-            own.noteRestored('n', v('bbb'));
+            own.noteRestored('n', v('aaa'), []);
+            own.noteRestored('n', v('bbb'), []);
             expect([late(own, v('aaa')), late(own, v('bbb'))]).toEqual([true, false]);
-            own.noteRestored('n', v('aaa'));
+            own.noteRestored('n', v('aaa'), []);
             expect([late(own, v('aaa')), late(own, v('bbb'))]).toEqual([false, true]);
+        });
+
+        test('is late once a version made since is here', () => {
+            // Whether or not the version restored came down before it
+            const skipped = new RecentOwnChanges(() => 0);
+            skipped.noteRestored('n', v('aaa'), [v('bbb')]);
+            skipped.noteRecorded('n', v('bbb'), v('ccc'));
+            expect([late(skipped, v('aaa')), late(skipped, v('bbb')), late(skipped, v('ccc'))]).toEqual([true, true, false]);
+            // Or was the one here all along: restored, and back before it came
+            const same = new RecentOwnChanges(() => 0);
+            same.noteRestored('n', v('aaa'), [v('bbb')]);
+            same.noteRestored('n', v('bbb'), [v('aaa')]);
+            same.noteRecorded('n', v('bbb'), v('ccc'));
+            expect([late(same, v('aaa')), late(same, v('bbb')), late(same, v('ccc'))]).toEqual([true, true, false]);
         });
 
         test('is let through for the window only', () => {
             let now = 0;
             const own = new RecentOwnChanges(() => now);
-            own.noteRestored('n', v('aaa'));
+            own.noteRestored('n', v('aaa'), [v('bbb')]);
             now += OWN_CHANGE_WINDOW_MS;
             own.noteRecorded('n', v('aaa'), v('bbb'));
             expect(late(own, v('aaa'))).toBe(true);
@@ -91,7 +105,7 @@ describe('RecentOwnChanges (#567)', () => {
             const own = new RecentOwnChanges(() => 0);
             own.noteRecorded('n', v(null, 1, 10), v('ccc'));
             own.noteRecorded('n', v(null, 2, 20), v('ccc'));
-            own.noteRestored('n', v(null, 1, 10));
+            own.noteRestored('n', v(null, 1, 10), [v(null, 2, 20), v(null, 3, 30), v('ccc')]);
             expect([late(own, v(null, 1, 10)), late(own, v(null, 2, 20))]).toEqual([false, true]);
             // Another one of them, recorded from before the restore, is not taken for it
             own.noteRecorded('n', v(null, 1, 10), v(null, 3, 30));
@@ -102,7 +116,7 @@ describe('RecentOwnChanges (#567)', () => {
             const own = new RecentOwnChanges(() => 0);
             own.noteRecorded('n', v(null, 1, 10), v('ccc'));
             own.noteRecorded('n', v(null, 2, 20), v('ccc'));
-            own.noteRestored('n', { sha1: null, mtimeMs: null, size: 10 }); // Proton Drive gives it a new time
+            own.noteRestored('n', { sha1: null, mtimeMs: null, size: 10 }, []); // Proton Drive gives it a new time
             expect([late(own, v(null, 1, 10)), late(own, v(null, 2, 20))]).toEqual([false, true]);
         });
     });
