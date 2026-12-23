@@ -83,6 +83,8 @@ struct Fake {
     parts: Mutex<Vec<(usize, u64)>>,
     /// Parts that can't be had
     failing_parts: Mutex<Vec<u64>>,
+    /// How long opening one takes the daemon
+    stream_takes: Mutex<Duration>,
     /// The next part named is gone by the time it is opened
     vanishing: AtomicBool,
 }
@@ -107,6 +109,7 @@ impl Fake {
             opened: Mutex::new(Vec::new()),
             parts: Mutex::new(Vec::new()),
             failing_parts: Mutex::new(Vec::new()),
+            stream_takes: Mutex::new(Duration::ZERO),
             vanishing: AtomicBool::new(false),
         }
     }
@@ -340,6 +343,8 @@ fn serve(mut stream: UnixStream, backing: &Path, mountpoint: &Path, fake: &Fake,
         ("POST", None) if target == "/vfs/stream" => {
             let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let copying = body["opener"] == json!("cp");
+            let takes = *fake.stream_takes.lock().unwrap();
+            thread::sleep(takes);
             let content = fake.streams.lock().unwrap().get(body["path"].as_str().unwrap_or("")).cloned();
             match content.filter(|_| !copying) {
                 Some(content) => {
@@ -1275,6 +1280,31 @@ fn a_file_still_open_whole_is_not_read_in_parts_once_its_space_is_freed() {
         std::fs::File::open(&path).unwrap().read_exact_at(&mut [0u8; 10], 0).unwrap();
         !parts_asked(&h).is_empty()
     });
+}
+
+#[test]
+fn a_file_opened_whole_while_its_stream_is_being_opened_is_read_whole_by_both() {
+    if !enabled() {
+        return;
+    }
+    let content = film(2 * PART as usize, 0);
+    let h = streaming_harness(&content);
+    let path = h.path("film.mkv");
+    *h.daemon().fake.stream_takes.lock().unwrap() = Duration::from_secs(1);
+    let reader = thread::spawn({
+        let path = path.clone();
+        move || {
+            let mut first = [0u8; 10];
+            std::fs::File::open(path).unwrap().read_exact_at(&mut first, 0).unwrap();
+            first
+        }
+    });
+    thread::sleep(Duration::from_millis(300));
+    let whole = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+    assert!(!reader.is_finished(), "opened whole while the other waited for its stream");
+    assert_eq!(reader.join().unwrap(), FIXTURE[..10]);
+    assert_eq!(parts_asked(&h), []);
+    drop(whole);
 }
 
 #[test]

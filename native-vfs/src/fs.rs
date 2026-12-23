@@ -1614,16 +1614,20 @@ impl State {
         let (Some(_), Some(rel_str)) = (self.stream_cache.get(), rel.to_str()) else { return Ok(None) };
         let entry = rel.parent().zip(rel.file_name()).and_then(|(parent, name)| self.online_entry(parent, name));
         let Some(entry) = entry else { return Ok(None) };
-        // Still open whole, from before its space was freed: that open reads through the kernel's pages (see file_flags)
-        if self.open_file_of(ino).is_some() {
-            return Ok(None);
-        }
         let opener = if tid == 0 { None } else { process_comm(tid) };
         let opened = self.daemon.stream_open(rel_str, opener.as_deref(), &|| opener_interrupted(tid));
         let opened = opened.map_err(|err| download_failure(rel_str, &err))?;
-        Ok(opened.map(|(id, size)| {
-            self.add_handle(ino, Handle::Streamed(Arc::new(Streamed::new(id, size)), Arc::new(entry)))
-        }))
+        let Some((id, size)) = opened else { return Ok(None) };
+        // Not while the file is open whole, by an app that came first or from before its space was freed: that open reads
+        // through the kernel's pages (see file_flags). Looked up and added in one step, as whole opens add themselves
+        // before they look for this one
+        let mut handles = lock(&self.handles);
+        if handles.values().any(|(of, handle)| *of == ino && matches!(handle, Handle::File(_))) {
+            return Ok(None);
+        }
+        let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
+        handles.insert(fh, (ino, Handle::Streamed(Arc::new(Streamed::new(id, size)), Arc::new(entry))));
+        Ok(Some(FileHandle(fh)))
     }
 
     /// The part of an open file that holds the offset. One the daemon removed from its cache before it was opened here
