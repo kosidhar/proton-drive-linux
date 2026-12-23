@@ -29,7 +29,7 @@ downloaded, online only, or syncing.</sub>
 - **Status icons** on your files and folders: kept on this device, downloaded, partly here, online only, syncing, or
   needs attention.
 - **The right-click menu:** **Always keep on this device**, **Free up space**, **Hide from this computer**,
-  **Share…** and **Copy Link**.
+  **Share…**, **Copy Link** and **Version history…**.
 - **Proton Docs and Sheets** show up as files that open in your browser.
 
 **Sync you can trust**

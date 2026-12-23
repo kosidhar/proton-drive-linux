@@ -51,6 +51,7 @@ FREE_LABEL = "Free up space"
 HIDE_LABEL = "Hide from this computer"
 COPY_LINK_LABEL = "Copy Link"
 SHARE_LABEL = "Share…"
+VERSIONS_LABEL = "Version history…"
 NOT_RUNNING = "Proton Drive isn't running"
 
 UNKNOWN = object()  # a state not fetched yet (None is "no emblem": a local item matching an ignore pattern)
@@ -553,7 +554,7 @@ class ProtonDriveFiles:
         self.clock = clock
         self.later = later or (lambda fn, seconds: None)  # later(fn, seconds): fn on the main loop that much later
         self.root = None
-        self.backups = ()  # the backed-up folders (#514): the drive's emblems there, and none of its actions
+        self.backups = ()  # the backed-up folders (#514): the drive's emblems there, and of its actions only Version history…
         self.root_asked_at = None
         self.root_retry_due = False
         self.fetch_failures = {}  # folder -> how many fetches of its states failed in a row
@@ -753,10 +754,29 @@ class ProtonDriveFiles:
         if problem:
             self.notify("Couldn't open Share", problem)
             return
+        self.open_app("--share", path, "Couldn't open Share")
+
+    def has_versions(self, path, folder):
+        """Whether to offer Version history… (#735): for a file in the drive or a backed-up folder, but not one the drive
+        keeps for itself, one an ignore pattern leaves out, or one shared with the user."""
+        if not path or folder:
+            return False
+        for top in (self.menu_root(), *self.backups):
+            rel = rel_to_root(top, path)
+            if rel:
+                state = self.state_of(path)
+                return not skipped(rel) and state is not None and not read_only(state)
+        return False
+
+    def versions(self, path):
+        """Opens the app's Version history window on the file (#734). The app says why when it can't show them."""
+        self.open_app("--versions", path, "Couldn't open Version history")
+
+    def open_app(self, option, path, failed):
         found_but_failed = False
         for command in launch_candidates("protondrive-gui"):
             try:
-                _spawn_detached(command + ["--share", path])
+                _spawn_detached(command + [option, path])
                 return
             except (FileNotFoundError, NotADirectoryError):
                 continue
@@ -764,9 +784,9 @@ class ProtonDriveFiles:
                 found_but_failed = True
                 continue
         if found_but_failed:
-            self.notify("Couldn't open Share", "protondrive-gui didn't start.")
+            self.notify(failed, "protondrive-gui didn't start.")
         else:
-            self.notify("Couldn't open Share", "The Proton Drive app isn't installed.")
+            self.notify(failed, "The Proton Drive app isn't installed.")
 
     def copy_link(self, path):
         """Asks the daemon for the item's share link (making one only if none exists) and puts it on the clipboard.
@@ -1117,7 +1137,8 @@ class ProtonDriveNautilusExtension(
             return []
         paths = [f.get_location().get_path() if f.get_uri_scheme() == "file" else None for f in files]
         kind = self.files.selection(paths)
-        if kind == "outside":
+        history = len(files) == 1 and self.files.has_versions(paths[0], files[0].is_directory())
+        if kind == "outside" and not history:
             return []
         items = []
         labels = {
@@ -1140,6 +1161,11 @@ class ProtonDriveNautilusExtension(
                     item = Nautilus.MenuItem(name="ProtonDrive::CopyLink", label=COPY_LINK_LABEL, tip="Copy a link anyone can use to view this")
                     item.connect("activate", lambda _menu: self.files.copy_link(paths[0]))
                 items.append(item)
+        # A backed-up folder's files have this one too, and none of the others
+        if history:
+            item = Nautilus.MenuItem(name="ProtonDrive::Versions", label=VERSIONS_LABEL, tip="See this file's earlier versions in the Proton Drive app, to restore or save as a copy")
+            item.connect("activate", lambda _menu: self.files.versions(paths[0]))
+            items.append(item)
 
         # Only actions on what was clicked (#214): syncing and the app are in the tray
         return items
