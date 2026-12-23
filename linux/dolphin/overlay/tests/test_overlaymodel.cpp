@@ -268,6 +268,33 @@ private Q_SLOTS:
         }
     }
 
+    // Nothing of the drive was opened in this Dolphin: the root must be asked again all the same
+    void aFolderAddedWithOnlyItsOwnWindowOpenGetsItsEmblems_data() {
+        QTest::addColumn<bool>("failsOnce");
+        QTest::newRow("answered") << false;
+        QTest::newRow("answered at the second ask") << true;
+    }
+    void aFolderAddedWithOnlyItsOwnWindowOpenGetsItsEmblems() {
+        QFETCH(bool, failsOnce);
+        Rig r;
+        r.d.setReply("/fm/root", rootJson(kDrive, "virtual"));
+        r.d.setReply(statesTarget(kDocs), statesJson(kDocs, {{"a.txt", state("downloaded")}}));
+        QVERIFY(streamUp(r));
+        QCOMPARE(r.model.overlaysFor(kDocs + QStringLiteral("/a.txt")), QStringList());
+        QTRY_COMPARE(asked(r.d, "/fm/root"), 1);
+        QTest::qWait(900);  // more than 2 x rootRetryMs
+        QCOMPARE(asked(r.d, "/fm/root"), 1);  // with nothing of the drive open, its mount isn't checked again and again
+
+        if (failsOnce) r.d.setReply("/fm/root", R"({"error":"starting"})", 503);
+        else r.d.setReply("/fm/root", rootJson(kDrive, "virtual", true, {kDocs}));
+        r.d.pushEvent(R"({"type":"reset","syncDir":"/home/u/ProtonDrive","mode":"virtual","backups":["/home/u/Documents"]})");
+        QTRY_COMPARE(asked(r.d, "/fm/root"), 2);
+        if (failsOnce) r.d.setReply("/fm/root", rootJson(kDrive, "virtual", true, {kDocs}));
+        QTRY_COMPARE_WITH_TIMEOUT(r.spy.size(), 1, 2000);
+        QCOMPARE(r.emittedPath(0), kDocs + QStringLiteral("/a.txt"));
+        QCOMPARE(r.emittedOverlays(0), QStringList{kLocal});
+    }
+
     void onlyTheLatestItemsOutsideAreRemembered() {
         Rig r;
         r.d.setReply("/fm/root", rootJson());

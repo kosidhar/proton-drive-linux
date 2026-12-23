@@ -39,7 +39,8 @@ OverlayModel::OverlayModel(DaemonClient *client, Timings timings, QObject *paren
     : QObject(parent), m_client(client), m_t(std::move(timings)), m_rootDelay(m_t.rootRetryMs) {
     m_rootRetry.setSingleShot(true);
     connect(&m_rootRetry, &QTimer::timeout, this, [this] {
-        if (!m_tracked.isEmpty() && (!m_rootKnown || m_hidden || m_virtual)) askRoot();
+        // Items elsewhere only wait to hear which folders are shown, not for the drive to be mounted
+        if (m_rootKnown ? !m_tracked.isEmpty() && (m_hidden || m_virtual) : anyAsked()) askRoot();
     });
     connect(m_client, &DaemonClient::changed, this, &OverlayModel::onChanged);
     connect(m_client, &DaemonClient::reset, this, &OverlayModel::onReset);
@@ -98,7 +99,7 @@ void OverlayModel::askRoot() {
 void OverlayModel::onRoot(quint64 generation, const std::optional<QJsonDocument> &body, int status) {
     m_rootAsking = false;
     if (generation != m_generation) {  // a reset came meanwhile: this answer may be older than it
-        if (!m_tracked.isEmpty()) askRoot();
+        if (anyAsked()) askRoot();
         return;
     }
     const QJsonObject root = body && status == 200 ? body->object() : QJsonObject();
@@ -353,7 +354,7 @@ void OverlayModel::onReset() {
     m_cache.clear();
     for (const QString &folder : m_queue) m_pending.remove(folder);
     m_queue.clear();
-    if (!m_tracked.isEmpty()) askRoot();  // then the items are fetched again
+    if (anyAsked()) askRoot();  // then the items are fetched again
 }
 
 // A stream that was up and is lost means the daemon is down (or can't be heard): items show no emblem, later asks fetch

@@ -71,6 +71,7 @@ private:
     bool inBackup(const QString &folder) const;
     // Whether the daemon has states for the folder: in the drive while it can be seen, or in a backed-up folder
     bool shows(const QString &folder) const { return m_rootKnown && ((!m_hidden && inDrive(folder)) || inBackup(folder)); }
+    bool anyAsked() const { return !m_tracked.isEmpty() || !m_elsewhere.isEmpty(); }
     void rememberElsewhere(const QString &path);
     void trackShownNow();
     void askRoot();
