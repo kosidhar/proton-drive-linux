@@ -1446,7 +1446,8 @@ export class ProtonDriveSyncEngine {
         }
         this.filesHoldResumed = true;
         const saved = parseFilesHold(this.stateDb.getMeta(FILES_HOLD));
-        if (this.filesHold === null && saved?.root === root) {
+        // One that names nothing (see folderReplaced) is for the pass to look into (see lookAfterHold)
+        if (this.filesHold === null && saved?.root === root && saved.names.length > 0) {
             this.filesHold = saved;
         }
     }
@@ -1558,6 +1559,9 @@ export class ProtonDriveSyncEngine {
     private lookAfterHold(confirmation: { root: string; names: Set<string> } | null): void {
         if (this.filesHold !== null || this.stateDb.getMeta(FILES_HOLD) === null) {
             return; // No hold to look after, or held again meanwhile
+        }
+        if (this.missingConfirmed !== null && this.missingConfirmed !== confirmation) {
+            return; // Confirmed as deleted while this pass ran: the next one takes them for deletes, then looks
         }
         const root = this.localRoot();
         const confirmed = confirmation?.root === root ? [...confirmation.names] : [];
@@ -1971,6 +1975,7 @@ export class ProtonDriveSyncEngine {
         try {
             this.recoverLocalMove();
             await mkdir(this.localRoot(), { recursive: true });
+            this.folderReplaced(); // Since the last pass: what is missing from it is held back in this one
             this.passRoot = { root: this.localRoot(), id: folderIdentity(this.localRoot()) };
             const generation = this.accountGeneration;
             const root = await this.getRootFolder();
@@ -3839,25 +3844,30 @@ export class ProtonDriveSyncEngine {
     }
 
     // Whether an item missing here can't be told from the folder itself having gone while a pass or a change was under way
-    // (a disk unmounted, the folder moved away). Every file missing holds, as at the start of a pass (see filesGone). A
-    // folder that isn't the one the last pass began with (an unmounted disk's mount point, one made anew) says nothing
-    // about what was in that one: what is missing from it is held back until a pass has looked, and then held for the user
-    // (see heldBack, lookAfterHold). Asked last, right before anything goes to the Proton Drive trash for having been
-    // deleted here (#714).
+    // (a disk unmounted, the folder moved away): every file missing holds, as at the start of a pass (see filesGone), and
+    // so does a folder replaced by another one. Asked last, right before anything goes to the Proton Drive trash for
+    // having been deleted here (#714).
     private deletesUncertain(what: string): boolean {
-        if (this.filesGone(true)) {
-            this.logger.warn(`Not trashing ${what}: the files are missing from the folder`);
-            return true;
+        if (!this.filesGone(true) && !this.folderReplaced()) {
+            return false;
         }
+        this.logger.warn(`Not trashing ${what}: the folder it was in is missing, or was replaced by another one`);
+        return true;
+    }
+
+    // Whether the local root is no longer the folder the last pass began with: gone, an unmounted disk's mount point, one
+    // made anew. That says nothing about what was in the other one, so what is missing from it is held back until a pass
+    // has looked, and then held for the user (see heldBack, lookAfterHold).
+    private folderReplaced(): boolean {
         const root = this.localRoot();
-        if (this.passRoot?.root === root && this.passRoot.id !== folderIdentity(root)) {
-            if (this.stateDb.getMeta(FILES_HOLD) === null) {
-                this.stateDb.setMeta(FILES_HOLD, JSON.stringify({ root, names: [] }));
-            }
-            this.logger.warn(`Not trashing ${what}: the folder was replaced by another one while syncing`);
-            return true;
+        if (this.passRoot?.root !== root || this.passRoot.id === folderIdentity(root)) {
+            return false;
         }
-        return false;
+        if (this.stateDb.getMeta(FILES_HOLD) === null && this.stateDb.recordedTopLevelNames().length > 0) {
+            this.logger.warn(`The folder ${root} is missing, or was replaced by another one, since the last sync began`);
+            this.stateDb.setMeta(FILES_HOLD, JSON.stringify({ root, names: [] }));
+        }
+        return true;
     }
 
     private async handleLocalFileChange(relPath: string): Promise<void> {
@@ -3985,7 +3995,7 @@ export class ProtonDriveSyncEngine {
                 this.clearPendingUploadsWithin(relPath);
                 // Not a delete of this item: every file is missing from the folder; or the files came back after a hold
                 // and no pass has looked at what is still missing yet (a copy cancelled part-way removes what it wrote)
-                if (this.filesGone() || this.heldBack(relPath)) {
+                if (this.filesGone() || this.folderReplaced() || this.heldBack(relPath)) {
                     return;
                 }
                 // Local item was deleted: an edit baseline there stands for nothing any more, nor a hold of what was cut
@@ -9638,8 +9648,8 @@ export class ProtonDriveSyncEngine {
         walk: { fetchAhead: boolean; fetched?: ListingAhead } = { fetchAhead: false },
     ): Promise<void> {
         const liveSettings = this.stateDb.getSettings();
-        if (liveSettings.paused) {
-            return;
+        if (liveSettings.paused || this.folderReplaced()) {
+            return; // Gone since the pass began: nothing is looked for or made in what is there now (#714)
         }
         if (
             prefix &&
@@ -9785,7 +9795,7 @@ export class ProtonDriveSyncEngine {
         try {
             for (const name of childNames) {
                 const stepSettings = this.stateDb.getSettings();
-                if (stepSettings.paused || temporaryError) {
+                if (stepSettings.paused || temporaryError || this.folderReplaced()) {
                     await newDownloadsDone(); // Those already going finish; a temporary error of one ends the pass
                     return;
                 }

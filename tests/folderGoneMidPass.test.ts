@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { chmod, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -115,6 +115,101 @@ describe('what cannot be read here is never taken for deleted', () => {
         await engine.reconcileNow();
         expect(drive.calls.trashed).toEqual([]);
         expect(engine.getStatus().filesMissing?.names).toEqual(['Docs']);
+        await engine.stop();
+    });
+
+    // As an unmounted disk leaves it: another folder at the path, with a file of the same name left in it
+    const replaceFolder = async () => {
+        await rename(syncDir, `${syncDir}-away`);
+        await mkdir(syncDir);
+        await writeFile(path.join(syncDir, 'top.txt'), 'top');
+    };
+
+    test('replaced between two passes, what is missing from it is held, not trashed', async () => {
+        const drive = makeMockDrive();
+        const engine = engineFor(drive);
+        await engine.reconcileNow();
+        await replaceFolder();
+        await engine.reconcileNow();
+        expect(drive.calls.trashed).toEqual([]);
+        expect(engine.getStatus().filesMissing?.names).toEqual(['Docs']);
+        await engine.stop();
+    });
+
+    test('gone once the pass is in it, the folder is not made anew, and the next pass holds', async () => {
+        await mkdir(path.join(syncDir, 'Empty'));
+        const drive = makeMockDrive();
+        const engine = engineFor(drive);
+        await engine.reconcileNow();
+        drive.add('Zed/new.txt', 'new'); // would be downloaded into the folder made anew
+        const sdk = drive.sdk as unknown as { iterateFolderChildren: (parent: { uid: string }) => AsyncGenerator };
+        const listing = sdk.iterateFolderChildren;
+        let gone = false;
+        sdk.iterateFolderChildren = async function* (parent) {
+            if (!gone && parent.uid !== drive.root.uid) {
+                gone = true; // the top level was looked at, and all of it was there
+                await rename(syncDir, `${syncDir}-away`);
+            }
+            yield* listing(parent);
+        };
+        await engine.reconcileNow();
+        expect(gone).toBe(true);
+        await engine.reconcileNow();
+        expect(await stat(syncDir).catch(() => null)).toBeNull();
+        expect(drive.calls.trashed).toEqual([]);
+        expect(engine.getStatus().filesMissing?.names).toEqual(expect.arrayContaining(['Docs', 'Empty', 'top.txt']));
+        await engine.stop();
+    });
+
+    test('a file held as not fully written stays held when its folder was replaced', async () => {
+        const drive = makeMockDrive();
+        const engine = engineFor(drive);
+        await engine.reconcileNow();
+        stateDb.holdCutShort({ relPath: 'Docs/a.txt', nodeUid: null, detectedAt: 1, size: 1, mtimeMs: 1 } as never);
+        await replaceFolder();
+        await changed(engine, 'Docs/a.txt');
+        expect(stateDb.getCutShort('Docs/a.txt')).not.toBeNull();
+        expect(stateDb.getItemByPath('Docs/a.txt')).not.toBeNull();
+        await engine.stop();
+    });
+
+    test('stopped before the next look, the whole folder missing at the next start holds, and is not made anew', async () => {
+        const drive = makeMockDrive();
+        const engine = engineFor(drive);
+        await engine.reconcileNow();
+        await replaceFolder();
+        await changed(engine, 'Docs');
+        await engine.stop();
+        await rm(syncDir, { recursive: true });
+        const next = engineFor(drive);
+        await next.start();
+        expect(await stat(syncDir).catch(() => null)).toBeNull();
+        expect(next.getStatus().filesMissing?.names.sort()).toEqual(['Docs', 'top.txt']);
+        expect(drive.calls.trashed).toEqual([]);
+        await next.stop();
+    });
+
+    test('confirmed as deleted while the pass that found them missing still runs, they go to the trash', async () => {
+        const drive = makeMockDrive();
+        const engine = engineFor(drive);
+        await engine.reconcileNow();
+        const sdk = drive.sdk as unknown as { iterateFolderChildren: (parent: unknown) => AsyncGenerator };
+        const listing = sdk.iterateFolderChildren;
+        let confirmed: Promise<unknown> | null = null;
+        sdk.iterateFolderChildren = async function* (parent) {
+            if (confirmed === null) {
+                await rename(syncDir, `${syncDir}-away`);
+                await changed(engine, 'top.txt'); // Which finds every file missing, and holds
+                const missing = engine.getStatus().filesMissing!;
+                confirmed = engine.confirmFilesMissingDeleted({ root: missing.root, names: missing.names });
+                await confirmed;
+            }
+            yield* listing(parent);
+        };
+        await engine.reconcileNow();
+        for (let i = 0; i < 100 && drive.calls.trashed.length < 2; i += 1) await Bun.sleep(5);
+        expect(drive.calls.trashed.flat()).toHaveLength(2);
+        expect(engine.getStatus().filesMissing).toBeNull();
         await engine.stop();
     });
 
