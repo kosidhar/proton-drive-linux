@@ -1,5 +1,6 @@
 import { readdirSync } from 'node:fs';
 import { statfs } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 
 import { syncLoginEntry } from '../linux/autostart';
@@ -25,6 +26,7 @@ import { backingDirFor, virtualDriveWanted } from '../sync/driveMode';
 import { drivePathOrNull, ProtonDriveSyncEngine } from '../sync/syncEngine';
 import { SyncStateDatabase } from '../sync/syncStateDb';
 import { NodeWithSameNameExistsValidationError, RevisionState, type Logger, type NodeEntity, type Revision } from '@protontech/drive-sdk';
+import { BackupFolders } from './backupFolders';
 import { defaultControlSocketPath, startControlServer } from './controlServer';
 import { controlServerOptions } from './controlWiring';
 import { resolveDownloadsDir } from './downloadsDir';
@@ -112,27 +114,43 @@ export async function startSyncDaemon(options: {
     const stateDb = new SyncStateDatabase(stateDbPath);
 
     const syncLogger = wireSyncLogging(runtime, stateDb);
-    const engine = new ProtonDriveSyncEngine(
+    const engine: ProtonDriveSyncEngine = new ProtonDriveSyncEngine(
         runtime.sdk,
         runtime.eventsManager,
         runtime.auth,
         stateDb,
         syncLogger,
-        { backingDir: backingDirFor(runtime.config.appDir) },
+        { backingDir: backingDirFor(runtime.config.appDir), otherEngines: () => backups.engines() },
     );
+    // The other folders backed up under this computer (#514), each with an engine of its own
+    const backups: BackupFolders = new BackupFolders({
+        sdk: runtime.sdk,
+        freshNode: runtime.freshNode,
+        eventsManager: runtime.eventsManager,
+        auth: runtime.auth,
+        stateDb,
+        syncFolders: () => drive.syncFolders(),
+        dir: path.join(runtime.config.appDir, 'backups'),
+        ownDirs: [runtime.config.appDir, runtime.config.cacheDir, runtime.config.logDir],
+        hostname: os.hostname(),
+        logger: runtime.getLogger('backup'),
+        myFiles: engine,
+    });
+    engine.onPauseEnded = () => backups.sync();
 
     // The drive: the files move between the sync folder and the backing store to match the mode, and the helper runs
     // while they are in the store. FUSE and the helper are looked for once, here, so /api/status stays cheap.
     const appDir = runtime.config.appDir;
     const backingDir = backingDirFor(appDir);
     const helperPath = findHelper();
-    const drive = new DriveController({
+    const drive: DriveController = new DriveController({
         stateDb,
         engine,
         appDir,
         backingDir,
         logger: runtime.logger,
         fuseOk: fuseAvailable(helperPath),
+        otherFolders: () => backups.paths(),
         makeSupervisor: (mountpoint) =>
             new VfsSupervisor({
                 mountpoint,
@@ -431,7 +449,7 @@ export async function startSyncDaemon(options: {
         });
 
         // Run authViaWeb in background and resolve signInUrl as soon as ready
-        void runtime.auth
+        const signingIn = runtime.auth
             .authViaWeb((signInUrl) => {
                 void openBrowserUrl(signInUrl).then((r) => {
                     if (!r.ok) {
@@ -445,8 +463,9 @@ export async function startSyncDaemon(options: {
                 // it was checked) goes before anything runs under this session, and start() checks it afresh (#35)
                 // Unsent edits of the account before go to Downloads first, before anything else can upload them
                 // under this session (#635)
+                const backupsStopped = backups.stop(); // At once: a folder being added is not added to this account
                 await rescueEdits();
-                await engine.stop();
+                await Promise.all([engine.stop(), backupsStopped]);
                 // What was shared with the account before goes too, listings and files (#630)
                 await sharedDrive.clearCache().catch((e: unknown) => runtime.logger.warn(`Shared with me: emptying the cache failed: ${String(e)}`));
                 await runtime.eventsManager.startSubscriptions();
@@ -467,7 +486,10 @@ export async function startSyncDaemon(options: {
             })
             .catch((err: unknown) => {
                 runtime.logger.error('Web authentication failed', err);
-            });
+            })
+            // Whatever came of it: stopped above, they go on with the account signed in to
+            .then(() => backups.goOn());
+        backups.signingIn(signingIn);
 
         const signInUrl = await Promise.race([
             signInUrlPromise,
@@ -477,7 +499,7 @@ export async function startSyncDaemon(options: {
     };
 
     const signOut = async () => {
-        await engine.stop();
+        await Promise.all([engine.stop(), backups.stop()]);
         await runtime.auth.logout();
         await runtime.clearCaches();
         // What was shared with this account leaves this computer with it; unsent edits go to Downloads first (#635)
@@ -502,6 +524,11 @@ export async function startSyncDaemon(options: {
         return { uid: created.uid, name: getName(created) };
     };
 
+    const syncAll = () => {
+        void engine.reconcileNow();
+        backups.sync();
+    };
+
     const settings = stateDb.getSettings();
     let controlServer: { stop(): void } | null = null;
     const reconcileTimer = setInterval(() => {
@@ -514,7 +541,7 @@ export async function startSyncDaemon(options: {
         if (runtime.auth.isLoggedIn()) {
             void refreshAccountInfo();
             if (!s.paused) {
-                void engine.reconcileNow();
+                syncAll();
             }
         }
     }, Math.max(30, settings.reconcileIntervalSec) * 1000);
@@ -525,7 +552,7 @@ export async function startSyncDaemon(options: {
         await drive.stop();
         server.stop();
         controlServer?.stop();
-        await engine.stop();
+        await Promise.all([engine.stop(), backups.close(SHUTDOWN_LOOK_WAIT_MS)]);
         // A file being uploaded once written gets a few seconds to finish; the shutdown never waits longer
         if (!(await engine.waitForRunningLooks(SHUTDOWN_LOOK_WAIT_MS))) {
             runtime.logger.warn('Shutting down with an upload of a file still under way; it uploads again at the next start');
@@ -545,6 +572,7 @@ export async function startSyncDaemon(options: {
         sdkVersion: runtime.config.sdkVersion,
         disclosure: THIRD_PARTY_DISCLOSURE,
         getEngineStatus: () => engine.getStatus() as unknown as Record<string, unknown>,
+        getBackups: () => backups.list(),
         getVfsStatus: () => drive.status(),
         getVirtualDriveWanted: () => virtualDriveWanted(stateDb),
         getAccount: async () => {
@@ -613,12 +641,23 @@ export async function startSyncDaemon(options: {
                 }
 
                 if (req.method === 'POST' && pathname === '/api/sync') {
-                    void engine.reconcileNow();
+                    syncAll();
                     return Response.json({ ok: true, message: 'Reconciliation triggered' });
                 }
 
                 if (req.method === 'POST' && pathname === '/api/pause') {
-                    return pauseRoute(await req.json().catch(() => ({})), engine, Date.now());
+                    return pauseRoute(
+                        await req.json().catch(() => ({})),
+                        {
+                            setPaused: async (paused, until) => {
+                                const done = engine.setPaused(paused, until); // Stored at once; resuming, it then syncs
+                                backups.sync();
+                                await done;
+                            },
+                            getStatus: () => engine.getStatus(),
+                        },
+                        Date.now(),
+                    );
                 }
 
                 if (req.method === 'GET' && pathname === '/api/conflicts') {
@@ -700,6 +739,7 @@ export async function startSyncDaemon(options: {
         }
     });
     await engine.start({ backgroundInitialReconcile: true }); // does nothing while a move that stopped holds it
+    void backups.start();
     ensureSystemTrayIndicator();
 
     // The only way to pin, free, hide or unhide, to change settings or the drive folder or the virtual drive, to sign in
@@ -709,6 +749,7 @@ export async function startSyncDaemon(options: {
             controlServerOptions({
                 socketPath: defaultControlSocketPath(),
                 engine,
+                backups,
                 drive,
                 stateDb,
                 signIn,

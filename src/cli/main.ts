@@ -28,6 +28,7 @@ import {
 import { APP_PACKAGE_VERSION } from '../version';
 import { openDoc } from './openDoc';
 import { DAEMON_NOT_RUNNING_MESSAGE, runAvailabilityCli } from './availabilityCommands';
+import { runBackupCommand } from './backupCommands';
 import type { AvailabilityAction } from '../sync/syncEngine';
 import { controlSocketDirProblem, daemonRunning, MOVING_FILES_MESSAGE, pendingMoveMarker, syncPassError } from './daemonProbe';
 import { defaultControlSocketPath } from '../daemon/controlServer';
@@ -156,6 +157,9 @@ Daemon & Desktop GUI Commands:
   sync                           Trigger an immediate two-way synchronization pass
   pause                          Pause background synchronization
   resume                         Resume background synchronization
+  backup add <folder>            Back up another folder under this computer in Proton Drive, synced both ways
+  backup remove <folder>         Stop backing it up: the folder and its copy in Proton Drive both stay
+  backup list                    Show the folders backed up and how each is doing
 
 Files Commands:
   open-doc <file>                Open a Proton Docs or Sheets placeholder in the browser
@@ -274,6 +278,8 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
                 console.log(`Synced Files: ${status.stats.totalFiles} (${formatBytes(status.stats.totalBytes)})`);
                 console.log(`Folders:      ${status.stats.totalFolders}`);
                 console.log(`Conflicts:    ${status.stats.unresolvedConflicts}`);
+                // An older daemon says nothing of them
+                if (status.backups?.length > 0) console.log(`Backed up:    ${status.backups.length} other folder(s) (protondrive backup list)`);
             }
             return;
         }
@@ -310,6 +316,12 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
         } finally {
             await runtime.dispose();
         }
+        return;
+    }
+
+    if (cmd === 'backup') {
+        const code = await runBackupCommand(args.slice(1));
+        if (code !== 0) process.exit(code);
         return;
     }
 

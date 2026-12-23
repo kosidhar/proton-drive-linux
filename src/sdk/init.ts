@@ -12,6 +12,7 @@ import { createCaches } from './cache';
 import { getOrGenerateClientUid } from './clientUid';
 import { getConfig, InitConfig } from './config';
 import { initCredentials } from './credentials';
+import { freshNode } from './freshNode';
 import { Manager, NoEventsProvider, PersistedEventsProvider } from './events';
 import { Paths } from './paths';
 import { disableSentry, initTelemetry } from './telemetry';
@@ -93,6 +94,8 @@ export async function init(configOptions: InitConfig) {
         eventsManager,
         eventsProvider,
         metrics,
+        // A node as Proton Drive has it now, never the SDK's own copy; null when it has none
+        freshNode: (uid: string) => freshNode(sdk, caches.entitiesCache, uid),
         dispose: async () => {
             await Promise.all([flushTelemetry(), eventsManager.dispose()]);
         },

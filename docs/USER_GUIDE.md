@@ -203,3 +203,25 @@ explains why.
 
 **Move…** in Settings moves the drive to another folder, which must be empty or new. If a move stops partway, for
 example because the disk is full, Home lets you finish it, move it back, or retry.
+
+## Backing up other folders
+
+Folders outside your Proton Drive folder, such as `~/Documents`, can be backed up too. Each appears in Proton Drive under
+**Computers**, in this computer's name, and syncs both ways: a change on either side reaches the other. For now this is
+done in a terminal:
+
+```bash
+protondrive backup add ~/Documents
+protondrive backup list
+protondrive backup remove ~/Documents   # the folder and its copy in Proton Drive both stay
+```
+
+- Everything in the folder is kept on this computer: there are no online-only files in it.
+- Deleting a file in it puts its copy in the Proton Drive trash, and deleting it in Proton Drive removes it here, as for
+  your Proton Drive folder.
+- If the whole folder goes missing, its disk isn't mounted, or its copy in Proton Drive is deleted or moved, the folder
+  waits and you get a notification. Nothing is deleted on the other side.
+- Pausing, the ignore patterns and notifications are the same as for your Proton Drive folder. A file changed on both
+  sides is always kept in both versions.
+
+[The command line guide](CLI.md) says which folders can't be backed up.

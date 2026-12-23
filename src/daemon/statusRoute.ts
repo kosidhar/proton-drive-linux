@@ -10,6 +10,8 @@ export type StatusRouteDeps = {
     disclosure: string;
     getEngineStatus: () => Record<string, unknown>;
     getVfsStatus: () => unknown;
+    // The folders backed up under this computer (#514)
+    getBackups?: () => unknown[];
     getVirtualDriveWanted: () => boolean;
     getAccount: () => Promise<unknown>;
     getSessionFields: () => Record<string, unknown>;
@@ -29,6 +31,7 @@ export function createStatusRoute(deps: StatusRouteDeps): {
             const [account, systemd] = await Promise.all([deps.getAccount(), deps.getSystemdStatus()]);
             return Response.json({
                 ...deps.getEngineStatus(),
+                backups: deps.getBackups?.() ?? [],
                 vfs: deps.getVfsStatus(),
                 virtualDriveWanted: deps.getVirtualDriveWanted(),
                 account,

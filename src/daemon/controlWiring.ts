@@ -1,6 +1,7 @@
 import { autostartEntryPath, syncLoginEntry } from '../linux/autostart';
 import type { ProtonDriveSyncEngine } from '../sync/syncEngine';
 import type { SyncStateDatabase } from '../sync/syncStateDb';
+import type { BackupFolders } from './backupFolders';
 import type { ControlServerOptions } from './controlServer';
 import type { DriveController } from './driveController';
 import { driveSettings } from './settingsRoute';
@@ -31,6 +32,7 @@ export function controlServerOptions(deps: {
     sharedWithMe?: ControlServerOptions['sharedWithMe'];
     shareSignedIn?: ControlServerOptions['shareSignedIn'];
     shareLog?: ControlServerOptions['shareLog'];
+    backups?: Pick<BackupFolders, 'list' | 'add' | 'remove' | 'sync'>;
     sharedDrive?: ControlServerOptions['sharedDrive'];
     localTopNames?: ControlServerOptions['localTopNames'];
     sharedEdits?: ControlServerOptions['sharedEdits'];
@@ -40,6 +42,7 @@ export function controlServerOptions(deps: {
     return {
         socketPath,
         engine,
+        backups: deps.backups,
         mountAgain: () => drive.mountAgain(),
         space: deps.space,
         share: deps.share,
@@ -55,7 +58,13 @@ export function controlServerOptions(deps: {
             driveSettings(change, {
                 stateDb,
                 drive,
-                engine,
+                // The ignore patterns are the backed-up folders' too
+                engine: {
+                    reconcileNow: async () => {
+                        deps.backups?.sync();
+                        await engine.reconcileNow();
+                    },
+                },
                 onSharedInDriveChanged: deps.onSharedInDriveChanged,
                 // The setting as just saved, which wins over what the entry says (#92)
                 applyStartAtLogin: () => {

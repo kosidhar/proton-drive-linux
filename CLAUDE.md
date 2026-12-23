@@ -50,7 +50,7 @@ Follow `RELEASING.md` step by step. In short:
 Only when the owner asks, or as the last step of finished work they expect to use. Their real files sync through it.
 
 1. **Wait until the daemon is idle:** `curl -s localhost:49152/api/status` shows `"state":"idle"`, no
-   `activeTransfers`, and `filesMissing` null.
+   `activeTransfers`, and `filesMissing` null, and no folder in `backups` is `"syncing"`.
 2. **Back up the sync database first,** with SQLite's backup (not `cp`), named after the commit being installed:
    ```bash
    D=~/.local/share/proton-drive-ubuntu

@@ -119,7 +119,7 @@ function setup(opts: { fuseOk?: boolean; wanted?: boolean; loggedIn?: boolean; m
     let engine!: ProtonDriveSyncEngine;
     let controller!: DriveController;
     // A daemon start: a new engine and controller on the same database and folders
-    const start = (more: { fuseOk?: boolean; moveSeams?: MoveSeams } = {}) => {
+    const start = (more: { fuseOk?: boolean; moveSeams?: MoveSeams; otherFolders?: () => string[] } = {}) => {
         engine = new ProtonDriveSyncEngine(drive.sdk, drive.eventsManager, { isLoggedIn: () => opts.loggedIn ?? false }, stateDb, logger, {
             ...uploadAtOnce,
             backingDir,
@@ -132,6 +132,7 @@ function setup(opts: { fuseOk?: boolean; wanted?: boolean; loggedIn?: boolean; m
             backingDir,
             logger,
             fuseOk: more.fuseOk ?? opts.fuseOk ?? true,
+            otherFolders: more.otherFolders,
             makeSupervisor: (mountpoint) => {
                 const s = new FakeSupervisor(mountpoint);
                 supervisors.push(s);
@@ -149,7 +150,7 @@ function setup(opts: { fuseOk?: boolean; wanted?: boolean; loggedIn?: boolean; m
         return { engine, controller };
     };
     // What startSyncDaemon does with them
-    const boot = async (more: { fuseOk?: boolean; moveSeams?: MoveSeams } = {}) => {
+    const boot = async (more: Parameters<typeof start>[0] = {}) => {
         const started = start(more);
         await started.controller.settleAtStart();
         await started.engine.start({ backgroundInitialReconcile: false });
@@ -669,6 +670,36 @@ describe('DriveController: relocating the drive folder', () => {
         await expect(controller.relocate(s.root)).rejects.toThrow(/inside|overlaps/);
         expect(s.stateDb.getSettings().syncDir).toBe(s.syncDir);
         expect(s.supervisors.map((x) => x.events)).toEqual([['start']]);
+    });
+
+    test('a folder that overlaps one backed up is refused, changing nothing (#716)', async () => {
+        const s = setup();
+        s.leftVirtual();
+        const docs = path.join(s.root, 'Documents');
+        const { controller } = await s.boot({ otherFolders: () => [docs] });
+        await expect(controller.relocate(docs)).rejects.toThrow('which is backed up');
+        await expect(controller.relocate(path.join(docs, 'Drive'))).rejects.toThrow('which is backed up');
+        expect(s.stateDb.getSettings().syncDir).toBe(s.syncDir);
+    });
+
+    test('both ends of a move are the sync folder while it runs, and while it is stopped (#716)', async () => {
+        const s = setup();
+        s.leftVirtual();
+        const target = path.join(s.root, 'Elsewhere');
+        const { controller, engine } = await s.boot();
+        expect(controller.syncFolders()).toEqual([s.syncDir]);
+        const relocate = engine.relocateSyncFolder.bind(engine);
+        let during: string[] = [];
+        engine.relocateSyncFolder = async (from, to) => {
+            during = controller.syncFolders();
+            return relocate(from, to);
+        };
+        await controller.relocate(target);
+        expect(during).toEqual([s.syncDir, target]);
+        expect(controller.syncFolders()).toEqual([target]);
+        s.stateDb.setMeta('syncDirMoving', JSON.stringify({ from: target, to: s.syncDir }));
+        expect(controller.syncFolders()).toEqual([target, target, s.syncDir]);
+        s.stateDb.deleteMeta('syncDirMoving');
     });
 
     test('a folder overlapping the app dir or the backing store is refused, changing nothing', async () => {
