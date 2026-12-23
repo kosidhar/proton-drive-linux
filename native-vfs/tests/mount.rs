@@ -690,6 +690,9 @@ impl Harness {
             assert!(started.elapsed() < LIMIT, "the helper never mounted: {}", self.stderr());
             thread::sleep(Duration::from_millis(20));
         }
+        // It is in the mount table before the helper and the kernel are done agreeing on it, and an unmount in between is
+        // a mount that failed (#751). The kernel holds this question until they are
+        std::fs::metadata(&self.mountpoint).unwrap();
     }
 
     fn path(&self, rel: &str) -> PathBuf {
@@ -698,9 +701,13 @@ impl Harness {
 
     /// Unmounts as the user's eject does, and gives the helper's exit status.
     fn eject(&mut self) -> ExitStatus {
-        assert!(fusermount(&["-u"], &self.mountpoint), "fusermount3 -u failed");
-        let helper = self.helper.as_mut().unwrap();
         let started = Instant::now();
+        // The desktop looks at a drive that has just been mounted, which keeps it busy for a moment (#751)
+        while !fusermount(&["-u"], &self.mountpoint) {
+            assert!(started.elapsed() < LIMIT, "fusermount3 -u failed");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let helper = self.helper.as_mut().unwrap();
         loop {
             if let Some(status) = helper.try_wait().unwrap() {
                 self.helper = None;
