@@ -4,6 +4,7 @@ import path from 'node:path';
 
 import { NodeType, ValidationError, type Logger, type ProtonDriveClient } from '@protontech/drive-sdk';
 
+import { downloadPlaces } from '../sdk/downloadPlaces';
 import { DriveOpError } from '../sync/driveOps';
 import { LOCAL_RESERVE_BYTES } from '../sync/syncEngine';
 
@@ -166,7 +167,15 @@ export function createStreams(deps: StreamsDeps): Streams {
         };
         const timer = setTimeout(end, placeTimeoutMs);
         try {
-            const making = sdk.getFileRevisionDownloader(revisionUid, ctrl.signal);
+            // Before the sync's own downloads (#749), until the reader ends
+            const making = downloadPlaces(sdk).take({ forApp: true, size: 0 }, ctrl.signal).then((givePlaceBack) => {
+                if (ctrl.signal.aborted) {
+                    givePlaceBack();
+                    throw gone();
+                }
+                ctrl.signal.addEventListener('abort', givePlaceBack, { once: true });
+                return sdk.getFileRevisionDownloader(revisionUid, ctrl.signal);
+            });
             making.then((late) => ctrl.signal.aborted && giveBack(late)).catch(() => {});
             const downloader = await Promise.race([making, ended]);
             if (ctrl.signal.aborted) {

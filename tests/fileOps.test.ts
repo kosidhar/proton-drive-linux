@@ -5,6 +5,7 @@ import path from 'node:path';
 
 import { type NodeEntity, NodeType, NodeWithSameNameExistsValidationError, type ProtonDriveClient } from '@protontech/drive-sdk';
 
+import { DOWNLOAD_PLACES, downloadPlaces } from '../src/sdk/downloadPlaces';
 import { createRemoteFolder, downloadDriveNodeToLocal, downloadRevisionToFile } from '../src/sdk/fileOps';
 import { makeMockNode } from './helpers/mockNodes';
 
@@ -66,6 +67,32 @@ describe('downloadRevisionToFile', () => {
         expect(await Promise.race([done, Bun.sleep(2000).then(() => 'waited for a slot for ever')])).toBe('downloaded');
         expect(readFileSync(filePath, 'utf8')).toBe('content');
         expect(free()).toBe(5);
+    });
+
+    // #749: who goes next among those that wait
+    test("downloads what an app waits for before the sync's own, and one that fails gives its place back", async () => {
+        const dir = mkdtempSync(path.join(os.tmpdir(), 'pd-fileops-'));
+        cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+        const { sdk } = slottedSdk('content');
+        const node = (name: string) =>
+            makeMockNode({ uid: `vol~${name}`, parentUid: 'vol~root', nameStr: name, type: NodeType.File, content: 'content' }) as NodeEntity;
+        const taken = await Promise.all(Array.from({ length: DOWNLOAD_PLACES }, () => downloadPlaces(sdk).take({ forApp: false, size: 1 })));
+        const done: string[] = [];
+        const start = (name: string, forApp?: boolean) =>
+            downloadDriveNodeToLocal({ sdk, logger, remoteNode: node(name), localPath: path.join(dir, name), forApp }).then(() => void done.push(name));
+        const both = [start('synced.txt'), Bun.sleep(20).then(() => start('opened.txt', true))];
+        await Bun.sleep(50);
+        expect(done).toEqual([]);
+        taken[0]!();
+        await Promise.all(both);
+        expect(done).toEqual(['opened.txt', 'synced.txt']);
+
+        const failing = { getFileRevisionDownloader: async () => Promise.reject(new Error('offline')) } as unknown as ProtonDriveClient;
+        for (let i = 0; i <= DOWNLOAD_PLACES; i++) {
+            const attempt = downloadRevisionToFile({ sdk: failing, logger, remoteNode: node('a.txt'), filePath: path.join(dir, 'a.txt') });
+            const late = Bun.sleep(1000).then(() => Promise.reject(new Error('waited for a place for ever')));
+            await expect(Promise.race([attempt, late])).rejects.toThrow('offline');
+        }
     });
 });
 

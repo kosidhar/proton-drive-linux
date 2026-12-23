@@ -17,6 +17,7 @@ import {
 } from '@protontech/drive-sdk';
 
 import * as notifications from '../src/linux/notifications';
+import { DOWNLOAD_PLACES, downloadPlaces } from '../src/sdk/downloadPlaces';
 import type { Manager as EventsManager } from '../src/sdk/events/manager';
 import * as fileOpsModule from '../src/sdk/fileOps';
 import * as fsPromises from 'node:fs/promises';
@@ -12872,6 +12873,37 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
                 expect(d.journal()).toEqual([]);
                 expect(d.engine.availability.stateOf('New/x.txt')).toBe('downloaded');
             });
+        });
+
+        // #749: the sync holds every download place, and more of its files wait
+        test("a file an app opens is downloaded before the sync's files that wait", async () => {
+            const d = setup();
+            const engine = new ProtonDriveSyncEngine(d.sdk, d.eventsManager, { isLoggedIn: () => true }, stateDb, d.logger, {
+                ...uploadAtOnce,
+                ...roomyDisk,
+                backingDir: path.join(tempDir, 'files'),
+                moveToDesktopTrash: async () => false,
+            });
+            d.add('a.txt', 'opened');
+            await engine.reconcileNow();
+            const places = downloadPlaces(d.sdk);
+            const taken = await Promise.all(Array.from({ length: DOWNLOAD_PLACES }, () => places.take({ forApp: false, size: 1 })));
+            let synced = false;
+            const waiting = places.take({ forApp: false, size: 1 }).then((giveBack) => {
+                synced = true;
+                return giveBack;
+            });
+            const opened = engine.hydrate('a.txt');
+            await Bun.sleep(50);
+            expect(d.calls.downloads).toEqual([]);
+            const next = places.take({ forApp: true, size: 1 }); // asked for last, it goes after the open and before the sync
+            taken[0]!();
+            await opened;
+            await next;
+            expect(d.calls.downloads).toEqual(['a.txt']);
+            expect(synced).toBe(false);
+            taken[1]!();
+            (await waiting)();
         });
 
         describe('streamable: which files an app may read in parts (#516)', () => {

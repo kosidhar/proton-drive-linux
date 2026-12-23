@@ -4575,6 +4575,7 @@ export class ProtonDriveSyncEngine {
                 logger: this.logger,
                 remoteNode: node,
                 revision,
+                forApp: true,
                 localPath: this.localPath(copy),
                 rootDir: this.localRoot(),
                 noReplace: true,
@@ -6771,6 +6772,7 @@ export class ProtonDriveSyncEngine {
                     logger: this.logger,
                     remoteNode: node,
                     filePath: staging,
+                    forApp: true,
                     onStart: downloadStarted,
                     onProgress: (bytes, total) => {
                         const transfer = this.activeTransfers.get(transferId);
