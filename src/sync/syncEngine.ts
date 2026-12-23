@@ -2118,6 +2118,9 @@ export class ProtonDriveSyncEngine {
             if (!this.options.backup) {
                 await mkdir(this.localRoot(), { recursive: true }); // A backed-up folder is the user's: never made anew
             }
+            if (this.watcher.missesSome()) {
+                await this.watcher.watchMissing(); // First: the pass then looks at what changed in them unseen (#766)
+            }
             this.folderReplaced(); // Since the last pass: what is missing from it is held back in this one
             this.passRoot = { root: this.localRoot(), id: folderIdentity(this.localRoot()) };
             this.stateDb.setMeta(PASS_ROOT, JSON.stringify(this.passRoot));

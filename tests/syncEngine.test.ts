@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, setSystemTime, spyOn, test } from 'bun:test';
+import { afterEach, beforeAll, beforeEach, describe, expect, setSystemTime, spyOn, test } from 'bun:test';
 import { appendFileSync, lstatSync, utimesSync, writeFileSync } from 'node:fs';
 import { chmod, cp, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -44,6 +44,7 @@ import { LAYOUT_MOVING } from '../src/sync/layoutMigration';
 import { RemoteOpsJournal } from '../src/sync/remoteOps';
 import { SyncStateDatabase } from '../src/sync/syncStateDb';
 import { APICodeError, APIHTTPError } from '@protontech/drive-sdk/internal/apiService/errors';
+import { fileWatchersReady } from './helpers/fileWatchers';
 import { localFiles } from './helpers/localFiles';
 import { makeMockDrive } from './helpers/mockDrive';
 import { makeMockNode } from './helpers/mockNodes';
@@ -52,6 +53,8 @@ import { clockDate } from './helpers/clockDate';
 
 // What an engine can be given beyond its SDK, events, auth, database and logger
 type EngineOptions = NonNullable<ConstructorParameters<typeof ProtonDriveSyncEngine>[5]>;
+
+beforeAll(() => fileWatchersReady(), 65_000);
 
 describe('Proton Drive Ubuntu Sync Suite', () => {
     let tempDir: string;
@@ -2976,6 +2979,29 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
             await rm(path.join(d.localRoot, 'Docs/a.txt'));
             await d.engine.reconcileNow();
             expect(d.calls.trashed).toEqual([['vol~Docs/a.txt']]);
+        });
+
+        // #766
+        test('a folder that could not be watched for changes is watched from the next sync pass on', async () => {
+            const d = setup();
+            await synced(d);
+            const engine = d.restart();
+            const watcher = (engine as any).watcher;
+            const open = watcher.open;
+            watcher.open = () => {
+                throw Object.assign(new Error('EMFILE: too many open files, watch'), { code: 'EMFILE' });
+            };
+            try {
+                await engine.start({ backgroundInitialReconcile: false });
+                expect(watcher.watchers.size).toBe(0);
+                watcher.open = open;
+                await engine.reconcileNow();
+                await writeFile(path.join(d.localRoot, 'Docs/new.txt'), 'new');
+                for (let i = 0; i < 300 && !d.calls.uploads.includes('Docs/new.txt'); i++) await Bun.sleep(10);
+                expect(d.calls.uploads).toEqual(['Docs/new.txt']);
+            } finally {
+                await engine.stop();
+            }
         });
 
         test('a sync folder deleted and made again is watched afresh once the files are back', async () => {

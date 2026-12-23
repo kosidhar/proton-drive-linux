@@ -1,5 +1,5 @@
 import { existsSync, watch, type FSWatcher } from 'node:fs';
-import { lstat, readdir } from 'node:fs/promises';
+import { lstat, readdir, realpath } from 'node:fs/promises';
 import path from 'node:path';
 
 import { BUILTIN_IGNORE_PATTERNS } from './ignoreDefaults';
@@ -67,8 +67,17 @@ export function matchesPatternList(relPath: string, patterns: readonly string[])
     return false;
 }
 
+// The computer's limits on watching, each for all of a user's programs together: the kernel setting that raises it
+const WATCH_LIMITS: Record<string, string> = {
+    EMFILE: 'fs.inotify.max_user_instances',
+    ENOSPC: 'fs.inotify.max_user_watches',
+};
+
 export class LocalFolderWatcher {
     private watchers = new Map<string, FSWatcher>();
+    // Folders that couldn't be watched, nor so anything in them, with the error's code: tried again by watchMissing (#766)
+    private missing = new Map<string, string>();
+    private missingSaid = new Set<string>();
     private debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
     private suppressedPaths = new Map<string, number>();
     private renamedPaths = new Set<string>();
@@ -83,6 +92,7 @@ export class LocalFolderWatcher {
         private readonly onLocalChange: (event: LocalFileChangeEvent) => void | Promise<void>,
         private readonly debounceMs = 450,
         private readonly logger?: { warn(message: string): void },
+        private readonly open: typeof watch = watch,
     ) {}
 
     suppressPath(relPath: string, durationMs = 3000): void {
@@ -111,8 +121,70 @@ export class LocalFolderWatcher {
         await this.watchDirectoryTree(this.getRootDir());
     }
 
+    // Whether some folder couldn't be watched
+    missesSome(): boolean {
+        return this.missing.size > 0;
+    }
+
+    // Watches the folders that couldn't be before. What changed in them meanwhile isn't reported: for a sync pass to call
+    // as it begins, which then looks at everything.
+    async watchMissing(): Promise<void> {
+        for (const dirPath of [...this.missing.keys()]) {
+            this.missing.delete(dirPath);
+            if (!(await this.isOwnFolder(dirPath))) {
+                continue;
+            }
+            const error = await this.watchDirectoryTree(dirPath);
+            if (error !== null && error in WATCH_LIMITS) {
+                return; // Still none left: the others would fail too
+            }
+        }
+        const still = new Set(this.missing.values());
+        for (const code of this.missingSaid) {
+            if (!still.has(code)) {
+                this.missingSaid.delete(code);
+            }
+        }
+    }
+
+    // Whether a folder is there, and neither a link nor reached through one: a link's folder is never watched (#540). The
+    // root may be a link
+    private async isOwnFolder(dirPath: string): Promise<boolean> {
+        const rootDir = this.getRootDir();
+        if (dirPath === rootDir) {
+            return true;
+        }
+        try {
+            const own = path.join(await realpath(rootDir), path.relative(rootDir, dirPath));
+            return (await realpath(dirPath)) === own && (await lstat(dirPath)).isDirectory();
+        } catch (error: unknown) {
+            this.notWatched(dirPath, error);
+            return false;
+        }
+    }
+
+    // Kept for watchMissing, unless the folder is gone (the root is kept even so: it may be made anew)
+    private notWatched(dirPath: string, error: unknown): string {
+        const code = (error as NodeJS.ErrnoException)?.code ?? String(error);
+        const gone = code === 'ENOENT' || code === 'ENOTDIR';
+        if (!gone || dirPath === this.getRootDir()) {
+            this.missing.set(dirPath, code);
+        }
+        if (!gone && !this.missingSaid.has(code)) {
+            this.missingSaid.add(code);
+            const limit = WATCH_LIMITS[code];
+            this.logger?.warn(
+                `Can't watch ${dirPath} for changes (${code}): they are found by the next full sync instead. ` +
+                    (limit ? `The programs running use up what ${limit} allows` : 'Tried again then'),
+            );
+        }
+        return code;
+    }
+
     stop(): void {
         this.running = false;
+        this.missing.clear();
+        this.missingSaid.clear();
         for (const timer of this.debounceTimers.values()) {
             clearTimeout(timer);
         }
@@ -142,20 +214,21 @@ export class LocalFolderWatcher {
     // `reportExisting`: the folder appeared while running (an event found it), so files saved into it before its watcher
     // attached raised no event of their own; those already in it are reported now (#13). Not at start: the first sync
     // pass looks at everything then.
-    private async watchDirectoryTree(dirPath: string, reportExisting = false): Promise<void> {
+    // Answers why the folder itself can't be watched, if so.
+    private async watchDirectoryTree(dirPath: string, reportExisting = false): Promise<string | null> {
         if (!this.running) {
-            return;
+            return null;
         }
         const rootDir = this.getRootDir();
         const relDir = path.relative(rootDir, dirPath).split(path.sep).join('/');
         if (relDir && this.shouldIgnore(relDir)) {
-            return;
+            return null;
         }
 
         const newlyWatched = !this.watchers.has(dirPath);
         if (newlyWatched) {
             try {
-                const watcher = watch(dirPath, (eventType, filename) => {
+                const watcher = this.open(dirPath, (eventType, filename) => {
                     if (!filename) {
                         return;
                     }
@@ -170,15 +243,16 @@ export class LocalFolderWatcher {
                     const relPath = path.relative(rootDir, fullPath).split(path.sep).join('/');
                     this.handleRawFsEvent(eventType, relPath, fullPath);
                 });
-                watcher.on('error', () => {
+                watcher.on('error', (error) => {
                     // Its subtree goes too, so a path without a watcher never has watched folders under it
                     if (this.watchers.get(dirPath) === watcher) {
                         this.unwatchTree(dirPath);
+                        this.notWatched(dirPath, error);
                     }
                 });
                 this.watchers.set(dirPath, watcher);
-            } catch {
-                return;
+            } catch (error: unknown) {
+                return this.notWatched(dirPath, error);
             }
         }
 
@@ -194,6 +268,7 @@ export class LocalFolderWatcher {
                 }
             }
         } catch {}
+        return null;
     }
 
     private handleRawFsEvent(eventType: 'change' | 'rename', relPath: string, fullPath: string): void {
