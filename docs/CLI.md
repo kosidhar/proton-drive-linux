@@ -27,6 +27,11 @@ protondrive backup add <folder>            # Back a folder up, synced both ways
 protondrive backup remove <folder>         # Stop: the folder and its copy in Proton Drive both stay
 protondrive backup list                    # The folders backed up and how each is doing
 
+# Earlier versions of a file
+protondrive versions list <file>           # Its versions, newest first
+protondrive versions restore <file> <id>   # Make one the current version (asks first)
+protondrive versions copy <file> <id>      # Save one as a new file next to it
+
 # Conflicts
 protondrive conflicts                      # List conflicts
 protondrive conflicts resolve <id> <mode>  # Resolve one: keep-both, keep-local or keep-remote
@@ -58,6 +63,13 @@ protondrive help                           # This list
 - To act on the whole drive (pin and free only), name it explicitly: `/my-files` or the sync folder itself. A relative path that would mean the whole drive, such as `.` at the top of the sync folder, is refused, and so is anything outside the sync folder.
 - `status <path>` answers `Not in Proton Drive: <path>` for a path that is neither in Proton Drive nor in the sync folder.
 - These commands go through the running daemon's user-only control socket, so `protondrive daemon` must be running.
+
+**Earlier versions:** Proton Drive keeps a file's earlier versions each time it changes. `protondrive versions list report.pdf` shows them with an id, when each was saved, its size and who made it.
+
+- `versions restore report.pdf <id>` makes one the current version, on every device. The version it replaces stays in the list, so you can go back. It names the version and asks first; `--yes` answers for you.
+- If the file here has changes that haven't synced yet, they are not lost: they are treated as a conflict, as your settings say.
+- `versions copy report.pdf <id>` leaves the file alone and saves that version next to it, as `report (version of 12 Nov 2026 14-05).pdf`.
+- The first few characters of an id are enough. It works for files in Proton Drive and in backed-up folders, not for Proton Docs and Sheets or items shared with you: see those on drive.proton.me.
 
 **Backing up other folders:** `protondrive backup add ~/Documents` adds this computer to Proton Drive's **Computers**, under its hostname, and syncs the folder both ways with a folder of its name there.
 - If that folder is there already, from an earlier backup of the same folder, the two are merged: nothing is deleted, and a file that differs is kept in both versions.

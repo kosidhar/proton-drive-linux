@@ -18,6 +18,8 @@ import { BACKUP_ROUTES, backupRoute, type BackupSource } from './backupRoutes';
 import { type FileManagerSource, FM_ROUTES, fileManagerRoute } from './fileManagerRoutes';
 import { parseSettingsRequest, type SettingsChange } from './settingsValidation';
 import { shareRoute } from './shareRoutes';
+import type { VersionService } from './versions';
+import { versionsRoute } from './versionsRoutes';
 import type { SharedEdits } from './sharedEdits';
 import type { SharedWithMeService } from './sharedWithMe';
 import { SHARED_ROOT_NAME, sharedRootName, type SharedDrive, type SharedEntry } from './sharedDrive';
@@ -86,6 +88,8 @@ export interface ControlServerOptions {
     // What is shared with the user (see SharedWithMeService), on the /share/with-me routes
     sharedWithMe?: SharedWithMeService;
     shareSignedIn?: () => boolean;
+    // A file's earlier versions (see VersionService), on the /versions routes
+    versions?: VersionService;
     // The drive's read-only Shared with me folder (#629), there while shareSignedIn says so. localTopNames: the names at
     // the top of the backing store, which keep theirs against the folder as the engine's do
     sharedDrive?: SharedDrive;
@@ -650,6 +654,9 @@ export async function startControlServer(opts: ControlServerOptions): Promise<{ 
             }
             if (BACKUP_ROUTES.includes(url.pathname)) {
                 return backupRoute(req, url.pathname, opts.backups);
+            }
+            if (url.pathname === '/versions' || url.pathname.startsWith('/versions/')) {
+                return versionsRoute(req, url, opts.versions, opts.shareSignedIn ?? (() => false), opts.shareLog);
             }
             if (CUT_SHORT_ROUTES.includes(url.pathname)) {
                 return cutShortRoute(req, url.pathname, engine);

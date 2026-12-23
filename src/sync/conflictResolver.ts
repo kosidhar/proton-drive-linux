@@ -15,6 +15,19 @@ export function formatNotFullyWrittenName(originalName: string, date = new Date(
     return markedName(originalName, `${nameMark('not fully written', date, host)}${n > 0 ? `-${n}` : ''}`, NAME_MAX);
 }
 
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+// How a version of a file is named to the user: "12 Nov 2026 14:05"
+export function versionTime(date: Date): string {
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${date.getDate()} ${MONTHS[date.getMonth()]} ${date.getFullYear()} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+// The name an earlier version of a file is saved under beside it (#733). No colon, which Windows takes in no name.
+export function formatVersionCopyName(originalName: string, date: Date, n = 0): string {
+    return markedName(originalName, ` (version of ${versionTime(date).replace(':', '-')})${n > 0 ? `-${n}` : ''}`, NAME_MAX);
+}
+
 // The longest name a Linux file system takes, in bytes
 const NAME_MAX = 255;
 

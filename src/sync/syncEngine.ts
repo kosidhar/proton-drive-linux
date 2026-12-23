@@ -14,6 +14,7 @@ import {
     NodeType,
     NodeWithSameNameExistsValidationError,
     type ProtonDriveClient,
+    type Revision,
     ValidationError,
 } from '@protontech/drive-sdk';
 
@@ -39,7 +40,7 @@ import { Slots } from './slots';
 import { type CloudChangeWatch, watchCloudChanges } from './cloudChanges';
 import { StateEvents } from './stateEvents';
 import { PIN_ROOT_ON_FIRST_SYNC } from './availabilityMigration';
-import { createLocalConflictCopy, formatConflictFileName, formatNotFullyWrittenName } from './conflictResolver';
+import { createLocalConflictCopy, formatConflictFileName, formatNotFullyWrittenName, formatVersionCopyName } from './conflictResolver';
 import { isTransient, permanentRefusal, unmappedApiCode } from './remoteErrors';
 import { type CloudVersion, cloudChangedSince, RecentOwnChanges } from './ownChanges';
 import { homeTrash, type MoveToDesktopTrash } from './desktopTrash';
@@ -3309,7 +3310,7 @@ export class ProtonDriveSyncEngine {
             if (result.nodeUid && result.replaced) {
                 // What Proton Drive had just before this revision: answering with it for a while is a late answer, whatever
                 // the record said (a conflict kept as here replaces another device's version, say) (#567)
-                this.recentOwnChanges.noteRecorded(result.nodeUid, result.replaced, { sha1: result.sha1, mtimeMs: Date.now(), size: result.size });
+                this.recentOwnChanges.noteRecorded(result.nodeUid, result.replaced, { sha1: result.sha1, mtimeMs: Date.now(), size: result.size }, true);
             }
             if (
                 result.nodeUid &&
@@ -4526,6 +4527,68 @@ export class ProtonDriveSyncEngine {
             return false;
         }
         return [...others].some((other) => other.knowsNode(parent ?? event.nodeUid));
+    }
+
+    // The user restored an earlier version of a file, from here (#733): it comes to this computer as a change made
+    // elsewhere does (kept in both versions where the file here has changes that haven't synced), at once, even when this
+    // computer replaced that version a moment ago
+    async versionRestored(node: { uid: string; parentUid: string | null }, version: CloudVersion): Promise<void> {
+        this.recentOwnChanges.noteRestored(node.uid, version);
+        await this.handleRemoteDriveEvent({
+            type: DriveEventType.NodeUpdated,
+            nodeUid: node.uid,
+            parentNodeUid: node.parentUid ?? undefined,
+            isTrashed: false,
+            isShared: false,
+            treeEventScopeId: this.ownScopeId ?? '',
+            eventId: '',
+        });
+    }
+
+    // Saves an earlier version of the file at relPath as a new file beside it, over nothing here or in Proton Drive, and
+    // answers where (#733). It then syncs as any new file does
+    async saveVersionCopy(relPath: string, node: NodeEntity, revision: Revision): Promise<string> {
+        await this.refuseUntilAccountChecked();
+        const refuseIfAway = () => {
+            if (this.stopped || this.holding()) throw new DriveOpError('EIO', BUSY_MOVING);
+            this.refuseWhileFilesGone();
+            if (this.folderReplaced()) throw new DriveOpError('EIO', filesMissingMessage(this.shownPlace()));
+        };
+        const taken = (copy: string) => Boolean(this.index.getByPath(copy) || this.stateDb.getItemByPath(copy));
+        const name = path.posix.basename(relPath);
+        for (let n = 0; n < 1000; n++) {
+            refuseIfAway();
+            const copy = joinRel(parentOf(relPath), formatVersionCopyName(name, revision.creationTime, n));
+            if (taken(copy) || (await this.existsLocally(copy))) {
+                continue;
+            }
+            const result = await downloadDriveNodeToLocal({
+                sdk: this.sdk,
+                logger: this.logger,
+                remoteNode: node,
+                revision,
+                localPath: this.localPath(copy),
+                rootDir: this.localRoot(),
+                noReplace: true,
+                // Never in another folder than the one it is for, nor in the way of an item that came meanwhile
+                beforePlacing: async () => {
+                    refuseIfAway();
+                    return !taken(copy);
+                },
+            });
+            if (result.status === 'skipped-unsupported') {
+                throw new DriveOpError('EIO', 'Proton Docs and Sheets can only be opened in the browser');
+            }
+            if (result.status === 'skipped-changed') {
+                continue; // The name was taken as it downloaded
+            }
+            // At once, not once the watcher sees it: its folder may be too new to be watched yet
+            void this.handleLocalFileChange(copy).catch((error: unknown) => {
+                this.logger.warn(`${copy} uploads with the next sync: ${error instanceof Error ? error.message : String(error)}`);
+            });
+            return copy;
+        }
+        throw new DriveOpError('EEXIST', `No free name for a copy of ${relPath}`);
     }
 
     // Whether a backed-up folder's cloud folder is where it was, asked of Proton Drive now: what is deleted here goes to

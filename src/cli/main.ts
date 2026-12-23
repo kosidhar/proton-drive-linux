@@ -29,6 +29,7 @@ import { APP_PACKAGE_VERSION } from '../version';
 import { openDoc } from './openDoc';
 import { DAEMON_NOT_RUNNING_MESSAGE, runAvailabilityCli } from './availabilityCommands';
 import { runBackupCommand } from './backupCommands';
+import { runVersionsCommand } from './versionsCommands';
 import type { AvailabilityAction } from '../sync/syncEngine';
 import { controlSocketDirProblem, daemonRunning, MOVING_FILES_MESSAGE, pendingMoveMarker, syncPassError } from './daemonProbe';
 import { defaultControlSocketPath } from '../daemon/controlServer';
@@ -162,6 +163,9 @@ Daemon & Desktop GUI Commands:
   backup list                    Show the folders backed up and how each is doing
 
 Files Commands:
+  versions list <file>           List a file's earlier versions
+  versions restore <file> <id>   Make one the current version; the one it replaces stays in the list
+  versions copy <file> <id>      Save one as a new file next to it
   open-doc <file>                Open a Proton Docs or Sheets placeholder in the browser
 
 Authentication Commands (OS Keyring / XDG Fallback):
@@ -321,6 +325,12 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
 
     if (cmd === 'backup') {
         const code = await runBackupCommand(args.slice(1));
+        if (code !== 0) process.exit(code);
+        return;
+    }
+
+    if (cmd === 'versions') {
+        const code = await runVersionsCommand(args.slice(1));
         if (code !== 0) process.exit(code);
         return;
     }
