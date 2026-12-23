@@ -59,6 +59,27 @@ describe('the daemon log file', () => {
         expect(text).not.toContain('GET /drive/shares');
     });
 
+    // A film read in parts takes a block every 4 MB, each with this line of the SDK's (#755)
+    test("a file read in parts leaves one line that its blocks aren't checked, however many it reads", async () => {
+        const dir = tempDir();
+        const t = initTelemetry({ logDir: dir, logLevel: LogLevel.INFO, sdkLogLevel: LogLevel.WARNING, enableConsoleLog: false, enableMetrics: false } as never);
+        const log = t.telemetry.getLogger('download');
+        for (let block = 1; block <= 20; block++) {
+            log.warn(`revision A block ${block}: Skipping hash check`);
+            log.warn(`revision B block ${block}: Skipping hash check`);
+        }
+        log.warn('revision A block 7: Token expired, fetching new token and retrying');
+        log.warn('revision A block 8: Token expired, fetching new token and retrying');
+        await t.flush();
+        const lines = readFileSync(path.join(dir, 'proton-drive.log'), 'utf8').trim().split('\n').map((line) => line.replace(/^\S+ /, ''));
+        expect(lines).toEqual([
+            'WARNING [download] revision A block 1: Skipping hash check',
+            'WARNING [download] revision B block 1: Skipping hash check',
+            'WARNING [download] revision A block 7: Token expired, fetching new token and retrying',
+            'WARNING [download] revision A block 8: Token expired, fetching new token and retrying',
+        ]);
+    });
+
     test('a log handler failing never fails the activity entry, nor what logged it', async () => {
         const dir = tempDir();
         const stateDb = new SyncStateDatabase(path.join(dir, 'state.sqlite'));
