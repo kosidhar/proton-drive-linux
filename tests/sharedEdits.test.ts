@@ -128,7 +128,7 @@ describe('working copies of shared items (#635)', () => {
         await e.edits.create('Team/Plans/.~lock.q1.txt#');
         expect(e.edits.pending()).toEqual([{ rel: 'Team/Plans/new.txt', parentUid: 'plans' }]);
         await expect(e.edits.create(Q1)).rejects.toMatchObject({ code: 'EEXIST' });
-        for (const name of ['.~lock.a.odt#', '.a.txt.swp', '.a.txt.swx', '.a.txt.swo', 'notes.txt~', 'x.part', 'a.crdownload', '.proton-drive-tmp-1']) {
+        for (const name of ['.~lock.a.odt#', '~$a.docx', '.a.txt.swp', '.a.txt.swx', '.a.txt.swo', 'notes.txt~', 'x.part', 'a.crdownload', '.proton-drive-tmp-1']) {
             expect(isLocalOnlyName(name)).toBe(true);
         }
         for (const name of ['#notes.txt#', '.notes.txt.kate-swp']) expect(isLocalOnlyName(name)).toBe(true); // emacs, Kate

@@ -34,8 +34,8 @@ describe('the built-in ignore patterns (#425)', () => {
         expect(matchesIgnorePatterns('notes.txt', [])).toBe(false);
     });
 
-    test('the built-ins are exactly the app\'s own temporary and junk files', () => {
-        expect([...BUILTIN_IGNORE_PATTERNS]).toEqual(['.proton-drive-tmp-*', '*.part', '*.crdownload', '.DS_Store', '.Trash-*']);
+    test('the built-ins are exactly the temporary, lock and junk files that must never sync', () => {
+        expect([...BUILTIN_IGNORE_PATTERNS]).toEqual(['.proton-drive-tmp-*', '*.part', '*.crdownload', '.DS_Store', '.Trash-*', '.~lock.*#', '~$*']);
     });
 
     test('a new install starts with the editable defaults only', () => {

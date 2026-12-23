@@ -32,6 +32,7 @@ export function isLocalOnlyName(name: string): boolean {
         name.endsWith('.part') ||
         name.endsWith('.crdownload') ||
         /^\.~lock\..*#$/.test(name) || // LibreOffice
+        name.startsWith('~$') || // Microsoft Office
         /^\..+\.sw[pxo]$/.test(name) || // vim
         (name.length > 1 && name.endsWith('~')) || // backups
         /^#.+#$/.test(name) || // emacs's auto-saves
