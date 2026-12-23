@@ -3,7 +3,7 @@ Type=Service
 # KDE 5 needs the service type; KDE 6 ignores it and goes by MimeType and Actions
 X-KDE-ServiceTypes=KonqPopupMenu/Plugin
 MimeType=inode/directory;all/allfiles;
-Actions=ProtonDriveKeep;ProtonDriveFree;ProtonDriveHide;ProtonDriveShare;ProtonDriveSyncNow;ProtonDriveOpenGui;
+Actions=ProtonDriveKeep;ProtonDriveFree;ProtonDriveHide;ProtonDriveShare;ProtonDriveVersions;ProtonDriveSyncNow;ProtonDriveOpenGui;
 X-KDE-Priority=TopLevel
 X-KDE-Submenu=Proton Drive
 
@@ -29,6 +29,11 @@ Exec=protondrive hide --notify %F
 Name=Share…
 Icon=io.github.kosidhar.ProtonDrive
 Exec=protondrive-gui --share %f
+
+[Desktop Action ProtonDriveVersions]
+Name=Version history…
+Icon=io.github.kosidhar.ProtonDrive
+Exec=protondrive-gui --versions %f
 
 [Desktop Action ProtonDriveSyncNow]
 Name=Sync Now

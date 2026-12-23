@@ -88,6 +88,7 @@ On one item:
 - **Copy Link:** copies the item's link, making one if it has none. An existing link is never changed. It won't copy
   an expired link (set a new expiry date in **Share…**) or an older link whose password sits in the URL (copy it from
   **Share…**, so you can send the password separately).
+- **Version history…**, on a file: opens the app's window with the file's earlier versions, to restore or save as a copy.
 
 In Files and Nemo these are in the menu itself, and only for items in Proton Drive. In Dolphin they are in the
 **Proton Drive** submenu, next to **Sync Now** and **Status & Settings…**; Dolphin can't show a submenu for one folder
@@ -95,8 +96,8 @@ only, so it is in every right-click menu, and outside Proton Drive the actions s
 no window for results, so what happened (done, refused, kept, or that Proton Drive isn't running) is shown as a desktop
 notification, the same words as in Files.
 
-In a [backed-up folder](#backing-up-other-folders) Files and Nemo add nothing to the menu: everything in it is always on
-this computer, and sharing its items from here isn't possible yet
+In a [backed-up folder](#backing-up-other-folders) Files and Nemo add only **Version history…**: everything in it is
+always on this computer, and sharing its items from here isn't possible yet
 ([#731](https://github.com/kosidhar/proton-drive-linux/issues/731)).
 
 The icons and the right-click actions also work when Proton Drive is a plain folder, for what is on this computer.
@@ -170,8 +171,8 @@ Files downloads more than 20 files in a minute, for example a code indexer or `r
 - **Version history:** the versions Proton Drive keeps of a file, newest first, with when each was saved, its size and
   who made it. **Restore** asks first, then makes that version the current one on all your devices; the one it replaces
   stays in the list. If the file here has changes that haven't synced, both are kept. **Save a copy** leaves the file
-  alone and saves that version next to it. `protondrive-gui --versions <full path>` opens it for any file in the drive or in
-  a backed-up folder.
+  alone and saves that version next to it. A file's right-click menu opens it
+  too, and so does `protondrive-gui --versions <full path>`, in the drive or in a backed-up folder.
 - **Settings:**
   - your account;
   - the drive's location, the virtual-drive switch, and whether the drive shows Shared with me;

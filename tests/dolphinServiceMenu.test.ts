@@ -69,6 +69,7 @@ describe('the Dolphin service menu', () => {
             'Free up space',
             'Hide from this computer',
             'Share…',
+            'Version history…',
             'Sync Now',
             'Status & Settings…',
         ]);
@@ -82,6 +83,10 @@ describe('the Dolphin service menu', () => {
 
     test('Share opens the app on the one item (%f)', () => {
         expect(action('Share…').Exec).toBe('protondrive-gui --share %f');
+    });
+
+    test('Version history opens the app on the one file (%f)', () => {
+        expect(action('Version history…').Exec).toBe('protondrive-gui --versions %f');
     });
 
     test('Sync Now and Status & Settings are as they were', () => {

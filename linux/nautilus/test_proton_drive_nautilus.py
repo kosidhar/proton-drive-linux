@@ -59,8 +59,9 @@ HELD = {}  # path -> the FakeFile Files has there now, as Nautilus.FileInfo.look
 class FakeFile:
     """An item Files holds, from when it's made until a test lets go of it (del HELD[path])."""
 
-    def __init__(self, path, scheme="file"):
+    def __init__(self, path, scheme="file", folder=False):
         self.path = path
+        self.folder = folder
         self.scheme = scheme
         self.emblems = []
         self.invalidated = 0
@@ -68,6 +69,9 @@ class FakeFile:
 
     def get_uri_scheme(self):
         return self.scheme
+
+    def is_directory(self):
+        return self.folder
 
     def get_location(self):
         return types.SimpleNamespace(get_path=lambda: self.path)
@@ -737,7 +741,7 @@ class FileMenuTest(unittest.TestCase):
 
     def test_the_items_menu_offers_only_actions_on_the_selection(self):
         ext.ProtonDriveNautilusExtension.get_file_items(self.menu, [FakeFile(f"{ROOT}/Docs/b.txt")])
-        self.assertEqual(self.labels(), ["Always keep on this device", "Free up space", "Hide from this computer", "Share…", "Copy Link"])
+        self.assertEqual(self.labels(), ["Always keep on this device", "Free up space", "Hide from this computer", "Share…", "Copy Link", "Version history…"])
         for label in self.labels():
             self.assertFalse(label.startswith("Proton Drive"), label)
 
@@ -746,9 +750,9 @@ class FileMenuTest(unittest.TestCase):
         self.assertNotIn("Copy Link", self.labels())
         ext.Nautilus.MenuItem.reset_mock()
         ext.ProtonDriveNautilusExtension.get_file_items(self.menu, [FakeFile(f"{ROOT}/Docs/a.txt")])
-        self.assertEqual(self.labels()[-1], "Copy Link")
+        self.assertEqual(self.labels()[-2], "Copy Link")
         item = ext.Nautilus.MenuItem.return_value
-        activate = [c for c in item.connect.call_args_list if c.args[0] == "activate"][-1].args[1]
+        activate = [c for c in item.connect.call_args_list if c.args[0] == "activate"][-2].args[1]
         self.h.answers[("POST", "/share/link")] = {"url": "https://drive.proton.me/urls/X", "created": False}
         activate(item)
         self.h.release()
@@ -757,11 +761,11 @@ class FileMenuTest(unittest.TestCase):
     def test_share_opens_the_app_on_the_item(self):
         path = f"{ROOT}/Docs/a.txt"
         ext.ProtonDriveNautilusExtension.get_file_items(self.menu, [FakeFile(path)])
-        self.assertEqual(self.labels()[-2], "Share…")
+        self.assertEqual(self.labels()[-3], "Share…")
         item = ext.Nautilus.MenuItem.return_value
         activates = [c.args[1] for c in item.connect.call_args_list if c.args[0] == "activate"]
         with mock.patch.object(ext, "_spawn_detached") as spawn:
-            activates[-2](item)
+            activates[-3](item)
         argv = spawn.call_args.args[0]
         self.assertTrue(argv[0].endswith("protondrive-gui"), argv)
         self.assertEqual(argv[1:], ["--share", path])
@@ -1263,6 +1267,74 @@ class BackedUpFolders(unittest.TestCase):
         self.h.files.on_event({"type": "hello", "syncDir": ROOT, "mode": "virtual", "backups": [self.DOCS]})
         self.assertEqual(self.h.files.selection([f"{self.DOCS}/a.txt"]), "outside")
         self.assertEqual(self.h.files.selection([f"{ROOT}/b.txt", f"{self.DOCS}/a.txt"]), "outside")
+
+
+class MenuItem:
+    def __init__(self, name, label, tip):
+        self.label = label
+        self.handlers = {}
+
+    def connect(self, signal, handler):
+        self.handlers[signal] = handler
+
+
+class VersionHistory(unittest.TestCase):
+    """#735: Version history… for one file, in the drive or a backed-up folder, opens the app's window on it."""
+
+    DOCS = "/home/u/Documents"
+    LABEL = "Version history…"
+
+    def setUp(self):
+        HELD.clear()
+        states = lambda **children: {"self": None, "children": children}  # noqa: E731
+        self.h = Harness({
+            states_query(f"{ROOT}/Docs"): states(**{"a.txt": {"availability": "online"}, "left-out": None, "theirs.txt": {"availability": "online", "readOnly": True}}),
+            states_query(self.DOCS): states(**{"b.txt": {"availability": "pinned"}}),
+        })
+        self.h.files.on_event({"type": "hello", "syncDir": ROOT, "mode": "virtual", "backups": [self.DOCS]})
+        for path in (f"{ROOT}/Docs/a.txt", f"{self.DOCS}/b.txt"):
+            self.h.files.file_info(FakeFile(path))
+        self.h.release()
+        self.menu = types.SimpleNamespace(files=self.h.files)
+        patched = mock.patch.object(ext.Nautilus, "MenuItem", MenuItem)
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    def items(self, *paths, **kind):
+        return ext.ProtonDriveNautilusExtension.get_file_items(self.menu, [FakeFile(path, **kind) for path in paths])
+
+    def offered(self, *paths, **kind):
+        return self.LABEL in [item.label for item in self.items(*paths, **kind)]
+
+    def test_it_is_offered_for_exactly_one_file(self):
+        self.assertTrue(self.offered(f"{ROOT}/Docs/a.txt"))
+        self.assertTrue(self.offered(f"{ROOT}/Elsewhere/not-asked-about.txt"))
+        self.assertFalse(self.offered(f"{ROOT}/Docs/a.txt", f"{ROOT}/Docs/b.txt"))
+        self.assertFalse(self.offered(f"{ROOT}/Docs/Sub", folder=True))
+        self.assertFalse(self.offered(ROOT, folder=True) or self.offered(ROOT))
+        for path in (f"{ROOT}/Docs/left-out", f"{ROOT}/Docs/theirs.txt", f"{ROOT}/Docs/.xdg-volume-info", "/tmp/a.txt", f"{self.DOCS}-old/b.txt"):
+            self.assertFalse(self.offered(path), path)
+        self.assertFalse(self.offered(f"{ROOT}/Docs/a.txt", scheme="smb"))
+
+    def test_in_a_backed_up_folder_it_is_the_only_action(self):
+        self.assertEqual([item.label for item in self.items(f"{self.DOCS}/b.txt")], [self.LABEL])
+        self.assertEqual(self.items(f"{self.DOCS}/Sub", folder=True), [])
+        self.assertEqual(self.items(self.DOCS, folder=True), [])
+        self.assertEqual(self.items(f"{self.DOCS}/b.txt", f"{ROOT}/Docs/a.txt"), [])
+
+    def test_it_opens_the_app_on_the_file(self):
+        for path in (f"{ROOT}/Docs/a.txt", f"{self.DOCS}/b.txt"):
+            item = next(item for item in self.items(path) if item.label == self.LABEL)
+            with mock.patch.object(ext, "_spawn_detached") as spawn:
+                item.handlers["activate"](item)
+            ((command,), _), = spawn.call_args_list
+            self.assertTrue(command[0].endswith("protondrive-gui"), command)
+            self.assertEqual(command[-2:], ["--versions", path])
+
+    def test_an_app_that_isnt_there_is_said(self):
+        with mock.patch.object(ext, "_spawn_detached", mock.Mock(side_effect=FileNotFoundError)):
+            self.h.files.versions(f"{ROOT}/Docs/a.txt")
+        self.assertEqual(self.h.notes, [("Couldn't open Version history", "The Proton Drive app isn't installed.")])
 
 
 if __name__ == "__main__":
