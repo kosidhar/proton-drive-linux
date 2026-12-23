@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { homeTrash, homeTrashDir, trashCommand, trashInfoPath } from '../src/sync/desktopTrash';
+import { clockDate } from './helpers/clockDate';
 
 // The real `gio trash` is never run here: these use stand-in commands to check how the outcome is read
 describe('desktop Trash command', () => {
@@ -41,7 +42,7 @@ describe('the home Trash, with the path the user knows (#40)', () => {
         const trash = path.join(dir, 'Trash');
         const fallbacks: string[] = [];
         const fallback = async (p: string) => (fallbacks.push(p), true);
-        const at = new Date(2026, 10, 2, 9, 5, 7);
+        const at = clockDate(2026, 10, 2, 9, 5, 7);
         return { dir, store, trash, fallbacks, move: homeTrash(trash, fallback, () => at) };
     };
 

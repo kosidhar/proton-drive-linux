@@ -1,6 +1,7 @@
 import { lstat, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { localTime } from './localTime';
 
 // Moves a file or folder to the desktop Trash, where the file manager shows it and can restore it. True when moved.
 // shownPath, when given, is where the user knows the item (its path under the virtual drive), to record as its origin.
@@ -40,11 +41,12 @@ export function trashInfoPath(absolutePath: string): string {
 }
 
 // DeletionDate=: local time, YYYY-MM-DDThh:mm:ss
-function deletionDate(at: Date): string {
+export function deletionDate(date: Date): string {
+    const at = localTime(date);
     const two = (n: number) => String(n).padStart(2, '0');
     return (
-        `${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())}` +
-        `T${two(at.getHours())}:${two(at.getMinutes())}:${two(at.getSeconds())}`
+        `${at.year}-${two(at.month)}-${two(at.day)}` +
+        `T${two(at.hours)}:${two(at.minutes)}:${two(at.seconds)}`
     );
 }
 

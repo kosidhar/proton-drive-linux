@@ -2,6 +2,7 @@ import { constants } from 'node:fs';
 import { copyFile, lstat } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import path from 'node:path';
+import { localTime } from './localTime';
 
 export function formatConflictFileName(originalName: string, date = new Date(), host = hostname(), n = 0): string {
     return markedName(originalName, `${conflictMark(date, host)}${n > 0 ? `-${n}` : ''}`, NAME_MAX);
@@ -20,7 +21,8 @@ const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', '
 // How a version of a file is named to the user: "12 Nov 2026 14:05"
 export function versionTime(date: Date): string {
     const pad = (n: number) => String(n).padStart(2, '0');
-    return `${date.getDate()} ${MONTHS[date.getMonth()]} ${date.getFullYear()} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+    const at = localTime(date);
+    return `${at.day} ${MONTHS[at.month - 1]} ${at.year} ${pad(at.hours)}:${pad(at.minutes)}`;
 }
 
 // The name an earlier version of a file is saved under beside it (#733). No colon, which Windows takes in no name.
@@ -39,7 +41,8 @@ export function conflictMark(date = new Date(), host = hostname()): string {
 // " (<word> <date time> <host>)", which a copy's name adds between the stem and the extension
 function nameMark(word: string, date: Date, host: string): string {
     const pad = (n: number) => String(n).padStart(2, '0');
-    const stamp = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}-${pad(date.getMinutes())}-${pad(date.getSeconds())}`;
+    const at = localTime(date);
+    const stamp = `${at.year}-${pad(at.month)}-${pad(at.day)} ${pad(at.hours)}-${pad(at.minutes)}-${pad(at.seconds)}`;
     const safeHost = host.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24) || 'ubuntu';
     return ` (${word} ${stamp} ${safeHost})`;
 }
