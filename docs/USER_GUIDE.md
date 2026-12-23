@@ -134,6 +134,7 @@ Files downloads more than 20 files in a minute, for example a code indexer or `r
   - whether everything is in sync, and what needs you: conflicts, missing files, a drive that isn't mounted, or being
     signed in to a different Proton account than your files were synced with;
   - what is uploading or downloading;
+  - the [other folders you back up](#backing-up-other-folders), and how each is;
   - your storage, with **Open in Files** and **Free up space…** for the whole drive;
   - an item someone you share with renamed, in Proton Drive, to a name Linux can't use (a `/` in it, `..`, or too
     long): your copy stays on this computer and isn't uploaded until you choose **Upload as new** or **Keep only
@@ -207,20 +208,20 @@ example because the disk is full, Home lets you finish it, move it back, or retr
 ## Backing up other folders
 
 Folders outside your Proton Drive folder, such as `~/Documents`, can be backed up too. Each appears in Proton Drive under
-**Computers**, in this computer's name, and syncs both ways: a change on either side reaches the other. For now this is
-done in a terminal:
+**Computers**, in this computer's name, and syncs both ways: a change on either side reaches the other.
 
-```bash
-protondrive backup add ~/Documents
-protondrive backup list
-protondrive backup remove ~/Documents   # the folder and its copy in Proton Drive both stay
-```
+In the app, **Settings › Backed-up folders** has **Add a folder…**, **Remove…** for each folder (the folder and its copy
+in Proton Drive both stay), and **Rename…** for this computer's name in Proton Drive. Home shows how each folder is, what
+it uploads and downloads, and what needs you. In a terminal, `protondrive backup add ~/Documents`, `backup list` and
+`backup remove ~/Documents` do the same.
 
 - Everything in the folder is kept on this computer: there are no online-only files in it.
 - Deleting a file in it puts its copy in the Proton Drive trash, and deleting it in Proton Drive removes it here, as for
   your Proton Drive folder.
 - If the whole folder goes missing, its disk isn't mounted, or its copy in Proton Drive is deleted or moved, the folder
   waits and you get a notification. Nothing is deleted on the other side.
+- If only some of its files are missing once it is back, it waits for those too. Home offers **Download them again**, or
+  **Delete them from Proton Drive too** if you deleted them on purpose.
 - Pausing, the ignore patterns and notifications are the same as for your Proton Drive folder. A file changed on both
   sides is always kept in both versions.
 

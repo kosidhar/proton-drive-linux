@@ -255,11 +255,25 @@ def _transfers_line(transfers) -> str:
     return f"{verb} {count} files"
 
 
+def _backups(status: dict) -> list:
+    """The other folders backed up under this computer (#514); none from an older daemon."""
+    return [f for f in status.get("backups") or [] if isinstance(f, dict)]
+
+
+def _backup_problems(folder: dict) -> int:
+    """As the app counts them: while its files are missing only that, else why it stopped, failed and held files."""
+    if folder.get("filesMissing"):
+        return 1
+    failed, held = int(folder.get("failedItems") or 0), int(folder.get("heldNames") or 0)
+    return bool(str(folder.get("lastError") or "").strip()) + (failed > 0) + (held > 0)
+
+
 def problem_count(status: dict) -> int:
     """How many things need the user, counted as the app's Needs attention lists them: another account's records,
     files missing, a stopped move, the drive not mounted, each unresolved conflict, each file the disk guard cut short
     (one problem for all of them above three, as the app's summary row is), failed files (one line), and the last error
-    when neither another account nor missing files explains it."""
+    when neither another account nor missing files explains it; then each backed-up folder's, unless another account
+    explains them."""
     count = 0
     if status.get("accountMismatch"):
         count += 1
@@ -284,6 +298,8 @@ def problem_count(status: dict) -> int:
         count += 1
     if not status.get("filesMissing") and not status.get("accountMismatch") and str(status.get("lastError") or "").strip():
         count += 1
+    if not status.get("accountMismatch"):
+        count += sum(_backup_problems(folder) for folder in _backups(status))
     return count
 
 
@@ -302,8 +318,12 @@ def status_line(status: dict, now=None):
     vfs = status.get("vfs")
     if isinstance(vfs, dict) and vfs.get("reason") == "moving":
         return "Moving files…", "protondrive-tray-syncing"
-    if status.get("state") == "syncing":
-        return _transfers_line(status.get("activeTransfers") or []), "protondrive-tray-syncing"
+    backups = _backups(status)
+    if status.get("state") == "syncing" or any(folder.get("state") == "syncing" for folder in backups):
+        transfers = list(status.get("activeTransfers") or [])
+        for folder in backups:
+            transfers += folder.get("activeTransfers") or []
+        return _transfers_line(transfers), "protondrive-tray-syncing"
     if problem_count(status):
         # The count is on the clickable item just below (problems_label), so this line doesn't repeat it
         return "Needs attention", "protondrive-tray-error"
