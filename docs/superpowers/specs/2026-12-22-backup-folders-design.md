@@ -43,6 +43,8 @@ After the folder was missing, what is still missing once it is back is held for 
 - a folder that is, holds or is in the Proton Drive folder, the app's own data, cache or log folders, or another
   backed-up folder (so the home folder itself is refused);
 - a folder with something mounted inside it, one that isn't the user's own, or that other users can change;
+- a folder on a network drive or a `fuse.*` file system (`fuseblk` disks are fine): changes there aren't seen, and a
+  connection dropping out can look like files deleted;
 - moving the Proton Drive folder to where it would overlap a backed-up folder is refused too.
 
 ## Removing
