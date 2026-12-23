@@ -6,7 +6,7 @@ import path from 'node:path';
 
 import { type Device, DeviceType, type DriveEvent, DriveEventType, NodeType } from '@protontech/drive-sdk';
 
-import { BACKUP_FOLDERS, BackupFolders } from '../src/daemon/backupFolders';
+import { BACKUP_FOLDERS, BackupFolders, BackupRefused } from '../src/daemon/backupFolders';
 import { ProtonDriveSyncEngine } from '../src/sync/syncEngine';
 import { SyncStateDatabase } from '../src/sync/syncStateDb';
 import { uploadAtOnce } from './helpers/engineOptions';
@@ -22,6 +22,8 @@ describe('backed-up folders', () => {
     let deviceCount = 0;
     let backups: BackupFolders;
     let myFiles: ProtonDriveSyncEngine;
+    let movingTo: string[]; // where the Proton Drive folder is moving
+    let onFreshLook: ((uid: string) => void) | null;
     const listeners = new Set<(context: 'drive' | 'photos', event: DriveEvent) => Promise<void>>();
 
     const addDevice = (name: string, type = DeviceType.Linux): Device => {
@@ -35,7 +37,11 @@ describe('backed-up folders', () => {
     const open = () => {
         backups = new BackupFolders({
             sdk: drive.sdk,
-            freshNode: async (uid) => drive.nodes.get(uid) ?? null,
+            freshNode: async (uid) => {
+                onFreshLook?.(uid);
+                return drive.nodes.get(uid) ?? null;
+            },
+            syncFolders: () => [stateDb.getSettings().syncDir, ...movingTo],
             eventsManager: drive.eventsManager,
             auth: { isLoggedIn: () => true },
             stateDb,
@@ -73,6 +79,8 @@ describe('backed-up folders', () => {
         drive = makeMockDrive();
         devices = [];
         deviceCount = 0;
+        movingTo = [];
+        onFreshLook = null;
         listeners.clear();
         Object.assign(drive.eventsManager, {
             addEventListener: (cb: never) => {
@@ -258,6 +266,139 @@ describe('backed-up folders', () => {
         expect(await fire('vol~new', 'vol~unknown')).toEqual(['docs', 'mine', 'pics']);
         const moved = [...drive.nodes.values()].find((n) => drive.nameOf(n) === 'p.jpg')!;
         expect(await fire(moved.uid, cloudOf(docs))).toEqual(['docs', 'pics']);
+    });
+
+    // Runs `once` as the next add makes its cloud folder
+    const whileAdding = (once: () => unknown) => {
+        const sdk = drive.sdk as unknown as { createFolder: (...args: unknown[]) => Promise<unknown> };
+        const create = sdk.createFolder;
+        sdk.createFolder = async (...args) => {
+            sdk.createFolder = create;
+            await once();
+            return create(...args);
+        };
+    };
+
+    test('signed out, or stopped, while a folder is being added: nothing is added, and trying again works', async () => {
+        const docs = await folder('Documents', { 'a.txt': 'a' });
+        whileAdding(() => backups.stop());
+        await expect(backups.add(docs)).rejects.toThrow(BackupRefused);
+        expect(backups.list()).toEqual([]);
+        expect(backups.engines()).toEqual([]);
+        await expect(backups.add(docs)).rejects.toThrow('try again'); // Still signing in or out
+        await backups.start();
+        await backups.add(docs);
+        await settled();
+        expect(devices).toHaveLength(1);
+        expect(under('vol~device1')).toEqual(['Documents']);
+    });
+
+    test('another account signed in to while a folder is being added: nothing of the two is mixed', async () => {
+        whileAdding(() => {
+            const other = makeMockNode({ uid: 'vol~other-root', parentUid: undefined, nameStr: 'root', type: NodeType.Folder });
+            (drive.sdk as unknown as Record<string, unknown>).getMyFilesRootFolder = async () => other;
+        });
+        await expect(backups.add(await folder('Documents'))).rejects.toThrow(BackupRefused);
+        expect(backups.list()).toEqual([]);
+        expect(JSON.parse(stateDb.getMeta(BACKUP_FOLDERS)!)).toEqual({
+            devices: [{ uid: 'dev1', rootFolderUid: 'vol~device1', accountRoot: drive.root.uid }], // of the first account
+            folders: [],
+            past: [],
+        });
+    });
+
+    test('another account signed in to while its computer is looked up: nothing is saved', async () => {
+        const sdk = drive.sdk as unknown as Record<string, unknown>;
+        const create = sdk.createDevice as (name: string, type: DeviceType) => Promise<Device>;
+        sdk.createDevice = async (name: string, type: DeviceType) => {
+            sdk.getMyFilesRootFolder = async () => makeMockNode({ uid: 'vol~other-root', parentUid: undefined, nameStr: 'root', type: NodeType.Folder });
+            return create(name, type);
+        };
+        await expect(backups.add(await folder('Documents'))).rejects.toThrow(BackupRefused);
+        expect(stateDb.getMeta(BACKUP_FOLDERS)).toBeNull();
+    });
+
+    test('quitting waits for a folder being added or removed, and takes no other', async () => {
+        const docs = await folder('Documents', { 'a.txt': 'a' });
+        await backups.add(docs);
+        await settled();
+        let closing: Promise<void> | null = null;
+        whileAdding(() => void (closing = backups.close(2000)));
+        await expect(backups.add(await folder('Pictures'))).rejects.toThrow(BackupRefused);
+        await closing;
+        expect(backups.engines()).toEqual([]);
+        await expect(backups.remove(docs)).rejects.toThrow(BackupRefused);
+        expect(readdirSync(path.join(home, 'app', 'backups')).filter((f) => f.endsWith('.sqlite'))).toHaveLength(1);
+        open();
+        expect(backups.paths()).toEqual([docs]);
+        await backups.start();
+        await backups.remove(docs);
+        expect(readdirSync(path.join(home, 'app', 'backups'))).toEqual([]);
+    });
+
+    test('quitting while a folder is being removed waits for that, and nothing of it is left', async () => {
+        const docs = await folder('Documents', { 'a.txt': 'a' });
+        await backups.add(docs);
+        await settled();
+        const [engine] = backups.engines();
+        const hold = engine!.holdForMove.bind(engine);
+        engine!.holdForMove = async (opts) => {
+            engine!.holdForMove = hold;
+            await Bun.sleep(80); // Still syncing
+            await hold(opts);
+        };
+        let removed = false;
+        const removing = backups.remove(docs).then(() => (removed = true));
+        await Bun.sleep(10);
+        await backups.close(2000);
+        expect(removed).toBe(true);
+        await removing;
+        expect(readdirSync(path.join(home, 'app', 'backups'))).toEqual([]);
+        expect(open().list()).toEqual([]);
+    });
+
+    test('never overlaps a folder the Proton Drive folder is moving to, nor the other way round', async () => {
+        const docs = await folder('Documents');
+        movingTo = [path.join(docs, 'Drive')];
+        await expect(backups.add(docs)).rejects.toThrow(BackupRefused);
+        movingTo = [];
+        let taken: string[] = [];
+        whileAdding(() => void (taken = backups.paths()));
+        await backups.add(docs);
+        expect(taken).toEqual([docs]); // What a move started meanwhile is refused for
+        expect(backups.paths()).toEqual([docs]);
+    });
+
+    test('a cloud folder renamed since it was listed is not taken for the one of the old name', async () => {
+        const device = addDevice('laptop');
+        const listed = makeMockNode({ uid: 'vol~tax', parentUid: device.rootFolderUid, nameStr: 'Documents', type: NodeType.Folder });
+        await backups.add(await folder('Pictures')); // Uses the empty computer
+        drive.nodes.set(listed.uid, listed);
+        onFreshLook = (uid) => {
+            if (uid === listed.uid) drive.nodes.set(uid, makeMockNode({ uid, parentUid: device.rootFolderUid, nameStr: 'Taxes', type: NodeType.Folder }));
+        };
+        const docs = await folder('Documents', { 'a.txt': 'a' });
+        await backups.add(docs);
+        await settled();
+        expect(cloudOf(docs)).not.toBe(listed.uid);
+        expect(under(listed.uid)).toEqual([]);
+        expect(under(device.rootFolderUid)).toEqual(['Documents', 'Pictures', 'Taxes']);
+    });
+
+    test('each account keeps its own computer when signing in to one, then the other, and back', async () => {
+        await backups.add(await folder('Documents'));
+        const [mine, sdk] = [devices, drive.sdk as unknown as Record<string, unknown>];
+        const myRoot = sdk.getMyFilesRootFolder;
+        const other = makeMockNode({ uid: 'vol~other-root', parentUid: undefined, nameStr: 'root', type: NodeType.Folder });
+        sdk.getMyFilesRootFolder = async () => other;
+        devices = [];
+        await backups.add(await folder('Work'));
+        expect(devices).toHaveLength(1);
+        devices = mine;
+        sdk.getMyFilesRootFolder = myRoot;
+        await backups.add(await folder('Pictures'));
+        expect(devices).toHaveLength(1);
+        expect(under('vol~device1')).toEqual(['Documents', 'Pictures']);
     });
 
     test('pauses with the app', async () => {

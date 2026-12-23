@@ -31,8 +31,14 @@ export interface BackupFolder {
     accountRoot: string; // the My files root of the account it is backed up to
 }
 
+interface SavedDevice {
+    uid: string;
+    rootFolderUid: string;
+    accountRoot: string; // the account it is in, by its My files root
+}
+
 interface Saved {
-    device: { uid: string; rootFolderUid: string; accountRoot: string } | null;
+    devices: SavedDevice[]; // this computer, in each account it backed up to
     folders: BackupFolder[];
     // The cloud folders of folders removed: one is used again only for the same local folder
     past: Array<{ path: string; rootUid: string }>;
@@ -61,6 +67,8 @@ export interface BackupFoldersDeps {
     eventsManager: EventsManager;
     auth: { isLoggedIn(): boolean };
     stateDb: SyncStateDatabase; // the app's: the settings, and which folders are backed up
+    // The Proton Drive folder, and where it is moving to or was when a move stopped (see DriveController.syncFolders)
+    syncFolders(): string[];
     dir: string; // where the folders' records go
     ownDirs: readonly string[]; // the app's own folders, which can't be backed up
     hostname: string;
@@ -85,6 +93,10 @@ export class BackupFolders {
     private readonly running = new Map<string, Running>();
     private readonly failed = new Map<string, string>(); // folders whose records couldn't be opened, and why
     private changing: Promise<unknown> = Promise.resolve(); // adds and removes, one at a time
+    private adding: string | null = null; // the folder being added, which nothing else may take meanwhile
+    private stopped = false; // signing in or out, until start(): what an add looked up can be another account's by then
+    private stops = 0;
+    private closed = false;
 
     constructor(private readonly deps: BackupFoldersDeps) {
         this.saved = this.read();
@@ -94,7 +106,7 @@ export class BackupFolders {
     }
 
     paths(): string[] {
-        return this.saved.folders.map((folder) => folder.path);
+        return [...this.saved.folders.map((folder) => folder.path), ...(this.adding === null ? [] : [this.adding])];
     }
 
     engines(): ProtonDriveSyncEngine[] {
@@ -103,22 +115,35 @@ export class BackupFolders {
 
     // Never waited for by the daemon's start: each engine looks its cloud folder up
     async start(): Promise<void> {
+        this.stopped = false;
         await Promise.allSettled(this.engines().map((engine) => engine.start({ backgroundInitialReconcile: true })));
     }
 
     async stop(): Promise<void> {
+        this.stopped = true;
+        this.stops += 1;
         await Promise.allSettled(this.engines().map((engine) => engine.stop()));
     }
 
-    // For the shutdown: what is under way gets waitMs to finish. Records something still writes to are left open, for the
-    // process to end with: what was cut short is picked up at the next start
+    // For the shutdown: what is under way gets waitMs to finish, an add or a remove first. Records something still writes to
+    // are left open, for the process to end with: what was cut short is picked up at the next start
     async close(waitMs: number): Promise<void> {
+        this.closed = true;
+        this.stopped = true;
+        this.stops += 1;
+        const deadline = Date.now() + waitMs;
+        const changed = await Promise.race([this.changing.then(() => true), Bun.sleep(waitMs).then(() => false)]);
+        if (!changed) {
+            this.deps.logger.warn('Shutting down while a folder is being added to backup or removed from it');
+            await Promise.allSettled(this.engines().map((engine) => engine.stop()));
+            return;
+        }
         const running = [...this.running.values()];
         this.running.clear();
         await Promise.allSettled(
             running.map(async ({ engine, db, folder }) => {
                 try {
-                    await engine.holdForMove({ timeoutMs: waitMs });
+                    await engine.holdForMove({ timeoutMs: Math.max(0, deadline - Date.now()) });
                     db.close();
                 } catch {
                     this.deps.logger.warn(`Shutting down while ${folder.path} is still syncing; it goes on at the next start`);
@@ -162,17 +187,28 @@ export class BackupFolders {
             const dir = canonicalPath(resolveSyncDirInput(input));
             const mountinfo = (deps.mountinfo ?? readMountInfo)();
             const refusal = refusalToBackUp(dir, {
-                syncDir: deps.stateDb.getSettings().syncDir,
+                syncDirs: deps.syncFolders(),
                 ownDirs: deps.ownDirs,
                 others: this.paths(),
                 mountinfo,
             });
             if (refusal !== null) throw new BackupRefused(refusal);
             if (!deps.auth.isLoggedIn()) throw new BackupRefused('Sign in to Proton Drive first');
-
+            this.adding = dir; // At once: the Proton Drive folder can't start moving there while this looks things up
+            const { stops } = this;
             const accountRoot = (await deps.sdk.getMyFilesRootFolder()).uid;
+            // All of it in one account, the one signed in to now, before anything of it is saved
+            const checkAccount = async () => {
+                const same = stops === this.stops && (await deps.sdk.getMyFilesRootFolder()).uid === accountRoot;
+                if (!same || stops !== this.stops) {
+                    throw new BackupRefused(`Proton Drive was signed in, signed out or stopped meanwhile, so ${shown(dir)} isn't backed up: try again`);
+                }
+            };
             const device = await this.device(accountRoot);
+            await checkAccount();
+            this.save({ ...this.saved, devices: [...this.saved.devices.filter((d) => d.accountRoot !== accountRoot), device] });
             const cloud = await this.cloudFolder(device.rootFolderUid, dir);
+            await checkAccount();
             const folder: BackupFolder = {
                 id: randomUUID(),
                 path: dir,
@@ -187,6 +223,7 @@ export class BackupFolders {
                 folders: [...this.saved.folders, folder],
                 past: this.saved.past.filter((p) => p.rootUid !== cloud.uid),
             });
+            this.adding = null;
             this.open(folder);
             deps.stateDb.logActivity({ action: 'sync', localRelPath: '/', details: `Started backing up ${shown(dir)}` });
             await this.running.get(folder.id)?.engine.start({ backgroundInitialReconcile: true });
@@ -205,7 +242,7 @@ export class BackupFolders {
                 try {
                     await running.engine.holdForMove({ timeoutMs: HOLD_TIMEOUT_MS }); // Nothing of it runs from here on
                 } catch (error: unknown) {
-                    await running.engine.start({ backgroundInitialReconcile: true });
+                    if (!this.stopped) await running.engine.start({ backgroundInitialReconcile: true });
                     throw new BackupRefused(messageOf(error));
                 }
             }
@@ -225,13 +262,20 @@ export class BackupFolders {
     }
 
     private oneAtATime<T>(work: () => Promise<T>): Promise<T> {
-        const run = this.changing.catch(() => {}).then(work);
+        const run = this.changing.then(async () => {
+            if (this.closed || this.stopped) throw new BackupRefused('Proton Drive is signing in or out, or quitting: try again in a moment');
+            try {
+                return await work();
+            } finally {
+                this.adding = null;
+            }
+        });
         this.changing = run.catch(() => {});
         return run;
     }
 
     private read(): Saved {
-        const none: Saved = { device: null, folders: [], past: [] };
+        const none: Saved = { devices: [], folders: [], past: [] };
         const raw = this.deps.stateDb.getMeta(BACKUP_FOLDERS);
         try {
             return raw === null ? none : { ...none, ...(JSON.parse(raw) as Partial<Saved>) };
@@ -303,13 +347,13 @@ export class BackupFolders {
 
     // This computer in Proton Drive's Computers: the one made before, while Proton Drive still has it; else an empty one of
     // its name (an add cut short leaves one), or a new one, numbered when the name is another computer's
-    private async device(accountRoot: string): Promise<{ rootFolderUid: string }> {
+    private async device(accountRoot: string): Promise<SavedDevice> {
         const { sdk, hostname, stateDb } = this.deps;
-        const known = this.saved.device;
+        const known = this.saved.devices.find((d) => d.accountRoot === accountRoot);
         const names = new Set<string>();
         const spare: Array<{ uid: string; rootFolderUid: string }> = [];
         for await (const device of sdk.iterateDevices()) {
-            if (known?.accountRoot === accountRoot && device.uid === known.uid) {
+            if (known && device.uid === known.uid) {
                 return known;
             }
             const name = device.name.ok ? device.name.value : '';
@@ -318,11 +362,7 @@ export class BackupFolders {
                 spare.push(device);
             }
         }
-        const use = (device: { uid: string; rootFolderUid: string }) => {
-            const next = { uid: device.uid, rootFolderUid: device.rootFolderUid, accountRoot };
-            this.save({ ...this.saved, device: next });
-            return next;
-        };
+        const use = ({ uid, rootFolderUid }: { uid: string; rootFolderUid: string }) => ({ uid, rootFolderUid, accountRoot });
         for (const device of spare) {
             if ((await listFolderChildren(sdk, device.rootFolderUid)).length === 0) {
                 return use(device);
@@ -354,7 +394,8 @@ export class BackupFolders {
         const listed = children.get(name);
         if (listed) {
             const node = await freshNode(listed.uid); // The listing can be the SDK's own copy
-            if (node && !node.trashTime && node.parentUid === deviceRoot) return node;
+            // Renamed since it was listed, it is not the folder of that name any more
+            if (node && !node.trashTime && node.parentUid === deviceRoot && (again || getName(node) === name)) return node;
         }
         return sdk.createFolder(deviceRoot, name);
     }

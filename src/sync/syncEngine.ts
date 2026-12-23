@@ -4120,6 +4120,9 @@ export class ProtonDriveSyncEngine {
                 if (this.filesGone() || this.folderReplaced() || this.heldBack(relPath)) {
                     return;
                 }
+                if (this.options.backup && !(await this.backupRootThere())) {
+                    return; // Never trashed in a folder moved elsewhere in Proton Drive
+                }
                 // Local item was deleted: an edit baseline there stands for nothing any more, nor a hold of what was cut
                 // short (#300)
                 this.stateDb.dropEditBaselines(relPath);
@@ -4447,18 +4450,40 @@ export class ProtonDriveSyncEngine {
 
     // Whether a node is one of this engine's: its root, or one it lists or has a record of
     knowsNode(uid: string): boolean {
-        return this.rootNode?.uid === uid || this.index.getByUid(uid) !== null || this.stateDb.getItemByNodeUid(uid) !== null;
+        return (
+            this.rootNode?.uid === uid ||
+            this.stateDb.getMeta(ACCOUNT_ROOT) === uid ||
+            this.index.getByUid(uid) !== null ||
+            this.stateDb.getItemByNodeUid(uid) !== null
+        );
     }
 
-    // Whether a change is only of another synced folder (#514): nothing of it here, and something of it there. One that no
-    // engine knows (new in a folder not listed yet) is looked at by all, and a move between two by both.
+    // Whether a change is only of another synced folder (#514): nothing of it here, and the item is in that folder now (or,
+    // deleted, was). One in a folder that no engine knows (not listed yet) is looked at by all, as it may be moving out of
+    // the other folder into this one, and a move between two by both.
     private isAnothers(event: DriveEvent): boolean {
         const others = this.options.otherEngines?.();
         if (!others || !('nodeUid' in event)) {
             return false;
         }
-        const uids = [event.nodeUid, ...('parentNodeUid' in event && event.parentNodeUid ? [event.parentNodeUid] : [])];
-        return !uids.some((uid) => this.knowsNode(uid)) && [...others].some((other) => uids.some((uid) => other.knowsNode(uid)));
+        const parent = 'parentNodeUid' in event && event.parentNodeUid ? event.parentNodeUid : null;
+        if (this.knowsNode(event.nodeUid) || (parent !== null && this.knowsNode(parent))) {
+            return false;
+        }
+        return [...others].some((other) => other.knowsNode(parent ?? event.nodeUid));
+    }
+
+    // Whether a backed-up folder's cloud folder is where it was, asked of Proton Drive now: what is deleted here goes to
+    // the trash only then, never in a folder moved elsewhere there. False too when it can't be told (offline): the next
+    // pass decides.
+    private async backupRootThere(): Promise<boolean> {
+        return this.getRootFolder({ afresh: true }).then(
+            () => true,
+            (error: unknown) => {
+                this.logger.info(`Not looking at what was deleted here: ${error instanceof Error ? error.message : String(error)}`);
+                return false;
+            },
+        );
     }
 
     private async handleRemoteDriveEvent(event: DriveEvent): Promise<void> {
@@ -4475,6 +4500,13 @@ export class ProtonDriveSyncEngine {
         this.cloudChangesSeen += 1;
         if (this.holding()) {
             return; // The pass after the move, at start(), catches up
+        }
+        if (this.options.backup && 'nodeUid' in event && event.nodeUid === this.stateDb.getMeta(ACCOUNT_ROOT)) {
+            // The backed-up folder's cloud folder itself, deleted, moved or back: known at once, so that nothing more goes
+            // into it, and synced again once it is there (what follows is refused while it isn't: see verifyAccount)
+            await this.backupRootThere();
+            await this.reconcileNow();
+            return;
         }
         if (!(await this.verifyAccount())) {
             return; // The account not checked to be the records' (#35): the pass, which checks it, catches up
@@ -9823,7 +9855,7 @@ export class ProtonDriveSyncEngine {
         walk: { fetchAhead: boolean; fetched?: ListingAhead } = { fetchAhead: false },
     ): Promise<void> {
         const liveSettings = this.stateDb.getSettings();
-        if (liveSettings.paused || this.folderReplaced()) {
+        if (liveSettings.paused || this.cloudRootGone !== null || this.folderReplaced()) {
             return; // Gone since the pass began: nothing is looked for or made in what is there now (#714)
         }
         if (
@@ -9970,7 +10002,7 @@ export class ProtonDriveSyncEngine {
         try {
             for (const name of childNames) {
                 const stepSettings = this.stateDb.getSettings();
-                if (stepSettings.paused || temporaryError || this.folderReplaced()) {
+                if (stepSettings.paused || temporaryError || this.cloudRootGone !== null || this.folderReplaced()) {
                     await newDownloadsDone(); // Those already going finish; a temporary error of one ends the pass
                     return;
                 }

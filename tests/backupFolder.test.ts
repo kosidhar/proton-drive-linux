@@ -23,7 +23,7 @@ describe('a backed-up local folder', () => {
 
     const refusal = (dir: string, opts: { others?: string[]; mountinfo?: string } = {}) =>
         refusalToBackUp(dir, {
-            syncDir: path.join(home, 'ProtonDrive'),
+            syncDirs: [path.join(home, 'ProtonDrive')],
             ownDirs: [path.join(home, 'app')],
             others: opts.others ?? [],
             mountinfo: opts.mountinfo ?? mounts(),

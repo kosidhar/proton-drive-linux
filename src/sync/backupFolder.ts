@@ -61,15 +61,16 @@ function isRemote(type: string): boolean {
 // Why a folder (its canonical path) can't be backed up, or null
 export function refusalToBackUp(
     dir: string,
-    opts: { syncDir: string; ownDirs: readonly string[]; others: readonly string[]; mountinfo?: string },
+    opts: { syncDirs: readonly string[]; ownDirs: readonly string[]; others: readonly string[]; mountinfo?: string },
 ): string | null {
     const mountinfo = opts.mountinfo ?? readMountInfo();
     const st = lstatSync(dir, { throwIfNoEntry: false });
     if (!st) return `${shown(dir)} doesn't exist`;
     if (!st.isDirectory()) return `${shown(dir)} isn't a folder`;
     if (opts.others.some((other) => canonicalPath(other) === dir)) return `${shown(dir)} is already backed up`;
-    if (pathsOverlap(dir, opts.syncDir)) {
-        return `${shown(dir)} and the Proton Drive folder (${shown(opts.syncDir)}) are inside one another: choose a folder apart from it`;
+    const syncDir = opts.syncDirs.find((s) => pathsOverlap(dir, s));
+    if (syncDir !== undefined) {
+        return `${shown(dir)} and the Proton Drive folder (${shown(syncDir)}) are inside one another: choose a folder apart from it`;
     }
     const other = opts.others.find((o) => pathsOverlap(dir, o));
     if (other !== undefined) return `${shown(dir)} and ${shown(other)}, which is backed up, are inside one another`;

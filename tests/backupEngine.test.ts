@@ -7,7 +7,7 @@ import path from 'node:path';
 import { ConnectionError, type DriveEvent, DriveEventType } from '@protontech/drive-sdk';
 
 import { PIN_ROOT_ON_FIRST_SYNC } from '../src/sync/availabilityMigration';
-import { BackupRootGone, ProtonDriveSyncEngine } from '../src/sync/syncEngine';
+import { ACCOUNT_ROOT, BackupRootGone, ProtonDriveSyncEngine } from '../src/sync/syncEngine';
 import { SyncStateDatabase } from '../src/sync/syncStateDb';
 import { uploadAtOnce } from './helpers/engineOptions';
 import { makeMockDrive } from './helpers/mockDrive';
@@ -214,6 +214,83 @@ describe('the sync engine on a backed-up folder', () => {
         expect(engine.getStatus()).toMatchObject({ state: 'idle', lastError: null });
         expect(drive.calls.uploads).toEqual(['a.txt', 'b.txt']);
         expect(drive.calls.trashed).toEqual([]);
+    });
+
+    const changed = (relPath: string) =>
+        (engine as unknown as { handleLocalFileChange(relPath: string): Promise<void> }).handleLocalFileChange(relPath);
+    const updated = (uid: string, more: Record<string, unknown> = {}): DriveEvent =>
+        ({ type: DriveEventType.NodeUpdated, nodeUid: uid, treeEventScopeId: 'scope-main', eventId: 'e', ...more }) as DriveEvent;
+
+    test('told that its cloud folder went to the trash, it uploads nothing into it until it is back', async () => {
+        await writeFile(path.join(docs, 'mine.txt'), 'mine');
+        await engine.start();
+        cloud = gone;
+        await drive.fire(updated(drive.root.uid, { isTrashed: true }));
+        expect(engine.getStatus()).toMatchObject({ state: 'error', lastError: gone.message });
+        await writeFile(path.join(docs, 'new.txt'), 'new');
+        await changed('new.txt');
+        expect(drive.calls.uploads).toEqual(['mine.txt']);
+        cloud = null;
+        await drive.fire(updated(drive.root.uid));
+        expect(drive.calls.uploads).toEqual(['mine.txt', 'new.txt']);
+        expect(engine.getStatus()).toMatchObject({ state: 'idle', lastError: null });
+    });
+
+    test('its cloud folder moved elsewhere, a file deleted here is not trashed there, even before that is told', async () => {
+        await writeFile(path.join(docs, 'mine.txt'), 'mine');
+        await writeFile(path.join(docs, 'stays.txt'), 'stays');
+        await engine.start();
+        for (const problem of [gone, new Error('offline')]) {
+            cloud = problem;
+            await rm(path.join(docs, 'mine.txt'), { force: true });
+            await changed('mine.txt');
+            expect(drive.calls.trashed).toEqual([]);
+            expect(records.getItemByPath('mine.txt')).not.toBeNull();
+        }
+        cloud = null;
+        await engine.reconcileNow();
+        expect(drive.calls.trashed).toHaveLength(1); // Its folder where it was: a delete like any other
+    });
+
+    test('its cloud folder gone while a pass runs, the pass uploads nothing more', async () => {
+        await engine.start();
+        for (const name of ['a.txt', 'b.txt', 'c.txt']) await writeFile(path.join(docs, name), name);
+        const sdk = drive.sdk as unknown as { iterateFolderChildren: (parent: unknown) => AsyncGenerator };
+        const listing = sdk.iterateFolderChildren;
+        sdk.iterateFolderChildren = async function* (parent) {
+            sdk.iterateFolderChildren = listing;
+            cloud = gone;
+            void drive.fire(updated(drive.root.uid, { isTrashed: true }));
+            await Bun.sleep(20);
+            yield* listing(parent);
+        };
+        await engine.reconcileNow();
+        expect(drive.calls.uploads).toEqual([]);
+        expect(engine.getStatus()).toMatchObject({ state: 'error', lastError: gone.message });
+        // Said once, not as a failure of each file
+        expect(records.listActivity().filter((entry) => entry.action === 'error').map((entry) => entry.details)).toEqual([gone.message]);
+    });
+
+    test("leaves to another engine only what is in that one's folder", async () => {
+        records.setMeta(ACCOUNT_ROOT, drive.root.uid); // As when just added: nothing listed yet
+        const mine = new ProtonDriveSyncEngine(drive.sdk, drive.eventsManager, { isLoggedIn: () => true }, records, drive.logger as never, {
+            ...uploadAtOnce,
+            otherEngines: () => [{ knowsNode: (uid) => uid === 'theirs' }],
+            backup: { cloudRoot: async () => drive.root, localProblem: () => null },
+        });
+        let looked = 0;
+        mine.reconcileNow = async () => void (looked += 1);
+        const told = async (event: DriveEvent) => {
+            looked = 0;
+            await (mine as unknown as { handleRemoteDriveEvent(event: DriveEvent): Promise<void> }).handleRemoteDriveEvent(event);
+            return looked;
+        };
+        expect(mine.knowsNode(drive.root.uid)).toBe(true);
+        expect(await told(updated('new', { parentNodeUid: 'theirs' }))).toBe(0);
+        expect(await told(updated('theirs', { parentNodeUid: 'unlisted' }))).toBe(1); // Moved out of it, maybe to here
+        expect(await told(updated('theirs', { parentNodeUid: drive.root.uid }))).toBe(1);
+        expect(await told(updated('new', { parentNodeUid: 'unlisted' }))).toBe(1);
+        await mine.stop();
     });
 
     test('says once what holds it', async () => {

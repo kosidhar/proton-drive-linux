@@ -123,12 +123,13 @@ export async function startSyncDaemon(options: {
         { backingDir: backingDirFor(runtime.config.appDir), otherEngines: () => backups.engines() },
     );
     // The other folders backed up under this computer (#514), each with an engine of its own
-    const backups = new BackupFolders({
+    const backups: BackupFolders = new BackupFolders({
         sdk: runtime.sdk,
         freshNode: runtime.freshNode,
         eventsManager: runtime.eventsManager,
         auth: runtime.auth,
         stateDb,
+        syncFolders: () => drive.syncFolders(),
         dir: path.join(runtime.config.appDir, 'backups'),
         ownDirs: [runtime.config.appDir, runtime.config.cacheDir, runtime.config.logDir],
         hostname: os.hostname(),
@@ -142,7 +143,7 @@ export async function startSyncDaemon(options: {
     const appDir = runtime.config.appDir;
     const backingDir = backingDirFor(appDir);
     const helperPath = findHelper();
-    const drive = new DriveController({
+    const drive: DriveController = new DriveController({
         stateDb,
         engine,
         appDir,
@@ -462,8 +463,9 @@ export async function startSyncDaemon(options: {
                 // it was checked) goes before anything runs under this session, and start() checks it afresh (#35)
                 // Unsent edits of the account before go to Downloads first, before anything else can upload them
                 // under this session (#635)
+                const backupsStopped = backups.stop(); // At once: a folder being added is not added to this account
                 await rescueEdits();
-                await Promise.all([engine.stop(), backups.stop()]);
+                await Promise.all([engine.stop(), backupsStopped]);
                 // What was shared with the account before goes too, listings and files (#630)
                 await sharedDrive.clearCache().catch((e: unknown) => runtime.logger.warn(`Shared with me: emptying the cache failed: ${String(e)}`));
                 await runtime.eventsManager.startSubscriptions();

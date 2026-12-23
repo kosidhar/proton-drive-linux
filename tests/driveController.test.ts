@@ -682,6 +682,26 @@ describe('DriveController: relocating the drive folder', () => {
         expect(s.stateDb.getSettings().syncDir).toBe(s.syncDir);
     });
 
+    test('both ends of a move are the sync folder while it runs, and while it is stopped (#716)', async () => {
+        const s = setup();
+        s.leftVirtual();
+        const target = path.join(s.root, 'Elsewhere');
+        const { controller, engine } = await s.boot();
+        expect(controller.syncFolders()).toEqual([s.syncDir]);
+        const relocate = engine.relocateSyncFolder.bind(engine);
+        let during: string[] = [];
+        engine.relocateSyncFolder = async (from, to) => {
+            during = controller.syncFolders();
+            return relocate(from, to);
+        };
+        await controller.relocate(target);
+        expect(during).toEqual([s.syncDir, target]);
+        expect(controller.syncFolders()).toEqual([target]);
+        s.stateDb.setMeta('syncDirMoving', JSON.stringify({ from: target, to: s.syncDir }));
+        expect(controller.syncFolders()).toEqual([target, target, s.syncDir]);
+        s.stateDb.deleteMeta('syncDirMoving');
+    });
+
     test('a folder overlapping the app dir or the backing store is refused, changing nothing', async () => {
         const s = setup();
         s.leftVirtual();

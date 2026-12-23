@@ -77,6 +77,7 @@ export class DriveMoveRefused extends Error {
 export class DriveController {
     private supervisor: DriveSupervisor | null = null;
     private moving = false;
+    private movingTo: string | null = null; // the sync folder's new place, while it moves (see syncFolders)
     // A move that couldn't finish and is still marked (layoutMoving or syncDirMoving): the engine stays held until it
     // is finished or moved back
     private stuck = false;
@@ -181,6 +182,17 @@ export class DriveController {
         if (this.moveError !== null) throw new Error(this.moveError);
     }
 
+    // Every folder that is the sync folder, or can be once a move ends: where it is moving to now, and both ends of a move
+    // that stopped. No other folder synced (#514) may overlap one.
+    syncFolders(): string[] {
+        const stopped = pendingRelocation(this.opts.stateDb);
+        return [
+            this.opts.stateDb.getSettings().syncDir,
+            ...(this.movingTo === null ? [] : [this.movingTo]),
+            ...(stopped === null ? [] : [stopped.from, stopped.to]),
+        ];
+    }
+
     // A new sync folder: missing or empty. In the virtual layout no file moves: the drive is unmounted, the old mount
     // point becomes a normal folder again, and the drive mounts at the new one (unless files appeared there meanwhile:
     // then it mounts at the old one again, and the move is refused). In the plain layout the engine moves the files. A
@@ -223,6 +235,7 @@ export class DriveController {
             throw new Error(emptyFolderNeeded(newDir));
         }
         this.moving = true;
+        this.movingTo = newDir;
         try {
             if (readDriveLayout(stateDb) !== 'virtual') {
                 try {
@@ -252,6 +265,7 @@ export class DriveController {
             return relocated;
         } finally {
             this.moving = false;
+            this.movingTo = null;
             await this.superviseIfVirtual(); // at whichever folder the setting names now
         }
     }
