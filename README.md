@@ -45,6 +45,7 @@ downloaded, online only, or syncing.</sub>
 - **Shared:** your share links (with passwords and expiry dates) and the people you've invited.
 - **Shared with me:** invitations to accept, and what others share with you.
 - **Activity:** what was synced.
+- **Version history:** a file's earlier versions, to restore or save as a copy.
 - **Settings:** your account, the drive, and apps blocked from downloading.
 - **The tray** shows the same status.
 
@@ -136,7 +137,6 @@ and about 2,500 automated tests run on every change. It was built with a lot of 
 change goes through those tests and a review.
 
 **Not there yet:**
-- version history ([#515](https://github.com/kosidhar/proton-drive-linux/issues/515));
 - streaming large files ([#516](https://github.com/kosidhar/proton-drive-linux/issues/516));
 - an ARM build.
 

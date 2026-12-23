@@ -263,7 +263,7 @@ pub fn settings_body(rel_path: &str, password: Option<Option<&str>>, expires_at:
 }
 
 /// A query parameter's value, percent-encoded (everything but letters, digits and `-._~`).
-fn query_value(text: &str) -> String {
+pub(crate) fn query_value(text: &str) -> String {
     text.bytes()
         .map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
         .collect()
@@ -1148,7 +1148,7 @@ impl ProtonDriveNativeApp {
     }
 }
 
-fn dialog_frame() -> Frame {
+pub(crate) fn dialog_frame() -> Frame {
     Frame::NONE
         .fill(BG_CARD())
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE()))
