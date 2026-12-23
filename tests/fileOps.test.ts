@@ -74,18 +74,23 @@ describe('downloadRevisionToFile', () => {
         const dir = mkdtempSync(path.join(os.tmpdir(), 'pd-fileops-'));
         cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
         const { sdk } = slottedSdk('content');
+        const started: string[] = [];
+        const downloader = sdk.getFileRevisionDownloader.bind(sdk);
+        sdk.getFileRevisionDownloader = (uid, signal) => {
+            started.push(uid.includes('opened') ? 'opened' : 'synced');
+            return downloader(uid, signal);
+        };
         const node = (name: string) =>
             makeMockNode({ uid: `vol~${name}`, parentUid: 'vol~root', nameStr: name, type: NodeType.File, content: 'content' }) as NodeEntity;
         const taken = await Promise.all(Array.from({ length: DOWNLOAD_PLACES }, () => downloadPlaces(sdk).take({ forApp: false, size: 1 })));
-        const done: string[] = [];
         const start = (name: string, forApp?: boolean) =>
-            downloadDriveNodeToLocal({ sdk, logger, remoteNode: node(name), localPath: path.join(dir, name), forApp }).then(() => void done.push(name));
+            downloadDriveNodeToLocal({ sdk, logger, remoteNode: node(name), localPath: path.join(dir, name), forApp });
         const both = [start('synced.txt'), Bun.sleep(20).then(() => start('opened.txt', true))];
         await Bun.sleep(50);
-        expect(done).toEqual([]);
+        expect(started).toEqual([]);
         taken[0]!();
         await Promise.all(both);
-        expect(done).toEqual(['opened.txt', 'synced.txt']);
+        expect(started).toEqual(['opened', 'synced']);
 
         const failing = { getFileRevisionDownloader: async () => Promise.reject(new Error('offline')) } as unknown as ProtonDriveClient;
         for (let i = 0; i <= DOWNLOAD_PLACES; i++) {
