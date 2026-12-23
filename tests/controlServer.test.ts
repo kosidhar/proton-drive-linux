@@ -365,6 +365,43 @@ describe('drive routes', () => {
         expect(engine.driveCalls).toEqual([['hydrate', 'Docs/été/a é.txt']]);
     });
 
+    test('POST /vfs/stream opens a file to read in parts, and /vfs/stream/read answers a part (#516)', async () => {
+        const root = mkdtempSync(path.join(os.tmpdir(), 'pd-control-'));
+        cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+        const socketPath = path.join(root, 's/control.sock');
+        const calls: unknown[][] = [];
+        const streams = {
+            async open(rel: string, opener: string | undefined) {
+                calls.push(['open', rel, opener]);
+                if (rel === 'hidden.mkv') throw new DriveOpError('EACCES', 'Hidden: hidden.mkv');
+                return rel === 'small.txt' ? { whole: true as const } : { stream: 'id-1', size: 100 };
+            },
+            async read(stream: string, offset: number) {
+                calls.push(['read', stream, offset]);
+                if (stream !== 'id-1') throw new DriveOpError('EIO', 'The file is no longer open: open it again');
+                return { path: '/cache/part', start: 0, length: 100 };
+            },
+        };
+        const server = await startControlServer({ socketPath, engine: makeFake() as never, streams });
+        cleanups.push(() => server.stop());
+        const answer = async (route: string, body: unknown) => (await post(socketPath, route, body)).json();
+        expect(await answer('/vfs/stream', { path: 'Films/é.mkv', opener: 'vlc' })).toEqual({ ok: true, stream: 'id-1', size: 100 });
+        expect(await answer('/vfs/stream', { path: 'small.txt', opener: '' })).toEqual({ ok: true, whole: true });
+        expect(await answer('/vfs/stream/read', { stream: 'id-1', offset: 42 })).toEqual({ ok: true, path: '/cache/part', start: 0, length: 100 });
+        expect(calls).toEqual([['open', 'Films/é.mkv', 'vlc'], ['open', 'small.txt', undefined], ['read', 'id-1', 42]]);
+        expect(await answer('/vfs/stream', { path: 'hidden.mkv' })).toEqual({ error: 'Hidden: hidden.mkv', code: 'EACCES' });
+        expect(await answer('/vfs/stream/read', { stream: 'old', offset: 0 })).toEqual({ error: 'The file is no longer open: open it again', code: 'EIO' });
+        for (const body of [{}, { stream: 'id-1' }, { stream: 1, offset: 0 }, { stream: 'id-1', offset: '0' }]) {
+            expect((await post(socketPath, '/vfs/stream/read', body)).status).toBe(400);
+        }
+        expect((await post(socketPath, '/vfs/stream', {})).status).toBe(400);
+        expect((await call(socketPath, '/vfs/stream')).status).toBe(405);
+        // Without the service, everything is opened whole
+        const plain = await start();
+        expect(await (await post(plain.socketPath, '/vfs/stream', { path: 'a.mkv' })).json()).toEqual({ ok: true, whole: true });
+        expect((await post(plain.socketPath, '/vfs/stream/read', { stream: 'x', offset: 0 })).status).toBe(400);
+    });
+
     test('POST /vfs/hydrate passes the opener through, and drops one that is not a short name', async () => {
         const { socketPath, engine } = await start();
         for (const opener of ['rg', '', 42, 'x'.repeat(65)]) {

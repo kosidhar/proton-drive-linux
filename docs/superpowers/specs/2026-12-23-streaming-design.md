@@ -1,7 +1,7 @@
 # Streaming large online-only files
 
-Issue: [#516](https://github.com/kosidhar/proton-drive-linux/issues/516). **Status: waiting for the owner's OK** on the
-three choices below.
+Issue: [#516](https://github.com/kosidhar/proton-drive-linux/issues/516). **Status: approved** (2026-12-23), with the
+three choices below as they are.
 
 ## What changes for the user
 

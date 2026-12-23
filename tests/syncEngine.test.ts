@@ -12874,6 +12874,70 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
             });
         });
 
+        describe('streamable: which files an app may read in parts (#516)', () => {
+            const make = (loggedIn = true) => {
+                const d = setup();
+                const engine = new ProtonDriveSyncEngine(d.sdk, d.eventsManager, { isLoggedIn: () => loggedIn }, stateDb, d.logger, {
+                    ...uploadAtOnce,
+                    ...roomyDisk,
+                    backingDir: path.join(tempDir, 'files'),
+                    moveToDesktopTrash: async () => false,
+                });
+                d.add('Films/a.mkv', 'aaaa');
+                d.add('Films/b.mkv', 'b');
+                return { d, engine };
+            };
+
+            test('an online-only file is, with its entry, and that leaves nothing here', async () => {
+                const { d, engine } = make();
+                await engine.reconcileNow();
+                expect(await engine.streamable('Films/a.mkv', { opener: 'vlc' })).toEqual({ rel: 'Films/a.mkv', uid: 'vol~Films/a.mkv', size: 4 });
+                expect(engine.availability.stateOf('Films/a.mkv')).toBe('online-only');
+                expect(stateDb.getItemByPath('Films/a.mkv')).toBeNull();
+                expect(d.calls.downloads).toEqual([]);
+            });
+
+            test('one here, on its way here, or marked Always keep on this device is opened whole', async () => {
+                const { engine } = make();
+                await engine.reconcileNow();
+                const opening = engine.hydrate('Films/a.mkv');
+                expect(await engine.streamable('Films/a.mkv')).toBeNull();
+                await opening;
+                expect(await engine.streamable('Films/a.mkv')).toBeNull();
+                engine.availability.setPin('vol~Films', 'pinned', false);
+                expect(await engine.streamable('Films/b.mkv')).toBeNull();
+            });
+
+            test('it refuses what opening a file refuses', async () => {
+                const { engine } = make();
+                await engine.reconcileNow();
+                stateDb.updateSettings({ blockedApps: ['rg'] });
+                await expect(engine.streamable('Films/a.mkv', { opener: 'rg' })).rejects.toMatchObject({ code: 'EACCES' });
+                await expect(engine.streamable('Films/none.mkv')).rejects.toMatchObject({ code: 'ENOENT' });
+                await expect(engine.streamable('Films')).rejects.toMatchObject({ code: 'EIO' });
+                await expect(engine.streamable('../x')).rejects.toThrow();
+                await engine.setAvailability('Films/a.mkv', 'hide');
+                await expect(engine.streamable('Films/a.mkv')).rejects.toMatchObject({ code: 'EACCES' });
+                const out = new ProtonDriveSyncEngine(make().d.sdk, make().d.eventsManager, { isLoggedIn: () => false }, stateDb, make().d.logger, {
+                    ...roomyDisk,
+                    backingDir: path.join(tempDir, 'files'),
+                    moveToDesktopTrash: async () => false,
+                });
+                await expect(out.streamable('Films/b.mkv')).rejects.toMatchObject({ code: 'EIO' });
+            });
+
+            test('a failed open is told of as a failed download is', async () => {
+                const { engine } = make();
+                const notify = spyOn(notifications, 'sendDesktopNotification').mockImplementation(() => {});
+                try {
+                    engine.openFailed('Films/a.mkv', new ConnectionError('offline'));
+                    expect(notify).toHaveBeenCalledWith(expect.objectContaining({ title: "Couldn't open a.mkv", body: expect.stringContaining('unreachable') }));
+                } finally {
+                    notify.mockRestore();
+                }
+            });
+        });
+
         describe('hydrate', () => {
             test('one app downloading more than 20 files in a minute is told about once, and Block this app blocks it', async () => {
                 stateDb.updateSettings({ notificationsEnabled: true });
