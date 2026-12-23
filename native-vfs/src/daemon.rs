@@ -194,14 +194,14 @@ impl DaemonClient {
         Ok(answer.get("path").and_then(|p| p.as_str()).map(PathBuf::from))
     }
 
-    /// Opens a large online-only file to read it in parts (#516): its stream and size, or None for one to hydrate (and
+    /// Opens a large online-only file to read it in parts (#516): its stream, size and version, or None for one to hydrate (and
     /// from a daemon that has no streams).
     pub fn stream_open(
         &self,
         rel: &str,
         opener: Option<&str>,
         interrupted: &dyn Fn() -> bool,
-    ) -> Result<Option<(String, u64)>, DaemonError> {
+    ) -> Result<Option<(String, u64, String)>, DaemonError> {
         let mut body = serde_json::json!({ "path": rel });
         if let Some(opener) = opener {
             body["opener"] = serde_json::Value::from(opener);
@@ -210,8 +210,10 @@ impl DaemonClient {
             Err(err) if err.status == Some(404) => return Ok(None),
             answer => answer?,
         };
-        let stream = answer.get("stream").and_then(|s| s.as_str()).map(String::from);
-        Ok(stream.zip(answer.get("size").and_then(|s| s.as_u64())))
+        let text = |key: &str| answer.get(key).and_then(|s| s.as_str()).map(String::from);
+        // One from before versions were named (#752) says none: all its streams of one size pass for one version
+        let (size, version) = (answer.get("size").and_then(|s| s.as_u64()), text("version").unwrap_or_default());
+        Ok(text("stream").zip(size).map(|(stream, size)| (stream, size, version)))
     }
 
     /// The part of a stream that holds the offset, fetched from Proton Drive unless the daemon has it (#516): a file in
@@ -1087,8 +1089,8 @@ mod tests {
         };
         assert_eq!(opened("stream-404", "HTTP/1.1 404 X\r\n\r\n{\"error\":\"Not found\"}").unwrap(), None);
         assert_eq!(opened("stream-whole", "HTTP/1.1 200 OK\r\n\r\n{\"ok\":true,\"whole\":true}").unwrap(), None);
-        let streamed = opened("stream-open", "HTTP/1.1 200 OK\r\n\r\n{\"stream\":\"id\",\"size\":70000000}");
-        assert_eq!(streamed.unwrap(), Some(("id".into(), 70_000_000)));
+        let streamed = opened("stream-open", "HTTP/1.1 200 OK\r\n\r\n{\"stream\":\"id\",\"size\":70000000,\"version\":\"v2\"}");
+        assert_eq!(streamed.unwrap(), Some(("id".into(), 70_000_000, "v2".into())));
         let refused = opened("stream-refused", "HTTP/1.1 400 X\r\n\r\n{\"error\":\"Hidden: a.mkv\",\"code\":\"EACCES\"}");
         assert_eq!(refused.unwrap_err().errno, libc::EACCES);
     }

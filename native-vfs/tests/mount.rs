@@ -350,7 +350,8 @@ fn serve(mut stream: UnixStream, backing: &Path, mountpoint: &Path, fake: &Fake,
                 Some(content) => {
                     let mut opened = fake.opened.lock().unwrap();
                     opened.push(content.clone());
-                    (200, json!({ "ok": true, "stream": (opened.len() - 1).to_string(), "size": content.len() }))
+                    let version = format!("{:p}", Arc::as_ptr(&content));
+                    (200, json!({ "ok": true, "stream": (opened.len() - 1).to_string(), "size": content.len(), "version": version }))
                 }
                 None => (200, json!({ "ok": true, "whole": true })),
             }
@@ -1269,6 +1270,256 @@ fn an_open_reads_one_version_and_a_newer_one_never_mixes_with_it() {
     assert_eq!(std::fs::read(h.backing.join("film.mkv")).unwrap(), whole);
     first.read_exact_at(&mut buf, 2 * PART).unwrap();
     assert!(buf == old[2 * PART as usize..][..3000]);
+}
+
+/// A file mapped into memory, as some programs read and write large files
+struct Mapped {
+    at: *mut libc::c_void,
+    len: usize,
+}
+
+impl Mapped {
+    fn new(file: &std::fs::File, len: usize, writable: bool) -> Mapped {
+        let protection = if writable { libc::PROT_READ | libc::PROT_WRITE } else { libc::PROT_READ };
+        let fd = std::os::fd::AsRawFd::as_raw_fd(file);
+        // SAFETY: a new mapping of an open file, unmapped when this goes
+        let at = unsafe { libc::mmap(std::ptr::null_mut(), len, protection, libc::MAP_SHARED, fd, 0) };
+        assert_ne!(at, libc::MAP_FAILED, "mmap: {}", std::io::Error::last_os_error());
+        Mapped { at, len }
+    }
+
+    fn read(&self, offset: usize, len: usize) -> Vec<u8> {
+        assert!(offset + len <= self.len);
+        // SAFETY: inside the mapping, whose file keeps its length
+        unsafe { std::slice::from_raw_parts((self.at as *const u8).add(offset), len) }.to_vec()
+    }
+
+    fn write(&self, offset: usize, byte: u8) {
+        assert!(offset < self.len);
+        // SAFETY: as for read, and only writable mappings are written to
+        unsafe { (self.at as *mut u8).add(offset).write_volatile(byte) };
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.at, self.len) };
+    }
+}
+
+/// Mapping a file that is read in parts, shared, takes Linux 6.6
+fn maps_streams() -> bool {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
+    let mut numbers = release.split(['.', '-']).map(|n| n.trim().parse::<u32>().unwrap_or(0));
+    (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0)) >= (6, 6)
+}
+
+// #752: the kernel keeps one set of pages for each file it knows, which everything that maps the file shares
+#[test]
+fn a_version_mapped_to_be_changed_never_shares_pages_with_an_old_one_still_mapped() {
+    if !enabled() || !maps_streams() {
+        return;
+    }
+    let old = film(3 * PART as usize, 0);
+    let h = streaming_harness(&old);
+    let path = h.path("film.mkv");
+    let first = std::fs::File::open(&path).unwrap();
+    let old_map = Mapped::new(&first, old.len(), false);
+    assert_eq!(old_map.read(0, 29), old[..29]);
+
+    let whole = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+    let new_map = Mapped::new(&whole, FIXTURE.len(), true);
+    assert_eq!(old_map.read(0, 29), old[..29]);
+    assert_eq!(String::from_utf8_lossy(&new_map.read(0, 29)), String::from_utf8_lossy(FIXTURE), "the version downloaded");
+    new_map.write(0, b'D');
+    assert_eq!(old_map.read(0, 29), old[..29], "what is written to the new one stays out of the old one");
+    assert!(old_map.read(2 * PART as usize, 5000) == old[2 * PART as usize..][..5000], "which reads on to its own end");
+    assert_eq!(first.metadata().unwrap().len(), old.len() as u64);
+    drop(new_map);
+    whole.sync_all().unwrap();
+    let saved = [b"D", &FIXTURE[1..]].concat();
+    assert_eq!(String::from_utf8_lossy(&std::fs::read(h.backing.join("film.mkv")).unwrap()), String::from_utf8_lossy(&saved));
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), saved.len() as u64);
+}
+
+#[test]
+fn two_versions_read_in_parts_and_mapped_at_once_each_keep_their_own_pages() {
+    if !enabled() || !maps_streams() {
+        return;
+    }
+    let (old, new) = (film(3 * PART as usize, 0), film(2 * PART as usize + 77, 0x55));
+    let h = streaming_harness(&old);
+    let path = h.path("film.mkv");
+    let first = std::fs::File::open(&path).unwrap();
+    let old_map = Mapped::new(&first, old.len(), false);
+    let same = std::fs::File::open(&path).unwrap();
+    assert_eq!(same.metadata().unwrap().ino(), first.metadata().unwrap().ino(), "one version, one file");
+    assert!(old_map.read(0, 5000) == old[..5000]);
+
+    h.daemon().fake.streams.lock().unwrap().insert("film.mkv".into(), new.clone());
+    h.daemon().set_children("", vec![file("film.mkv", new.len() as u64)]);
+    let second = std::fs::File::open(&path).unwrap();
+    let new_map = Mapped::new(&second, new.len(), false);
+    for at in [0, PART as usize - 1000, PART as usize + 5000, 2 * PART as usize] {
+        assert!(new_map.read(at, 77) == new[at..][..77], "the new one at {at}");
+        assert!(old_map.read(at, 77) == old[at..][..77], "the old one at {at}");
+    }
+    assert_eq!(second.metadata().unwrap().len(), new.len() as u64);
+    assert_eq!(first.metadata().unwrap().len(), old.len() as u64);
+}
+
+#[test]
+fn a_file_written_over_while_it_is_read_in_parts_is_saved_and_its_close_heard() {
+    if !enabled() {
+        return;
+    }
+    let old = film(2 * PART as usize, 0);
+    let h = streaming_harness(&old);
+    let path = h.path("film.mkv");
+    let first = std::fs::File::open(&path).unwrap();
+    std::fs::OpenOptions::new().write(true).open(&path).unwrap().write_all(b"DOWN").unwrap();
+    until("the close reaching the daemon", || h.daemon().closes().len() == 1);
+    assert_eq!(h.daemon().closes(), [json!({ "path": "film.mkv", "refused": false, "replaced": false })]);
+    std::fs::write(&path, b"new").unwrap();
+    until("the second close reaching the daemon", || h.daemon().closes().len() == 2);
+    assert_eq!(std::fs::read(h.backing.join("film.mkv")).unwrap(), b"new");
+    let mut buf = vec![0u8; 3000];
+    first.read_exact_at(&mut buf, PART).unwrap();
+    assert!(buf == old[PART as usize..][..3000]);
+    // An app that gets to the old number is told to look the path up again, not that the file is gone
+    let again = std::fs::File::open(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&first)));
+    assert_eq!(again.unwrap_err().raw_os_error(), Some(libc::ESTALE));
+}
+
+#[test]
+fn an_open_that_was_downloading_while_the_file_changed_gets_the_new_versions_pages() {
+    if !enabled() || !maps_streams() {
+        return;
+    }
+    let (old, new) = (film(2 * PART as usize, 0), film(2 * PART as usize + 77, 0x55));
+    let mut h = Harness::new();
+    h.streaming = true;
+    let mut fake = Fake::new(HashMap::from([("", vec![file("film.mkv", old.len() as u64)])])).slow(Duration::from_millis(700));
+    fake.streams = Mutex::new(HashMap::from([("film.mkv".to_string(), old.clone())]));
+    h.start_fake(fake);
+    h.mount();
+    let path = h.path("film.mkv");
+    let first = std::fs::File::open(&path).unwrap();
+    let old_map = Mapped::new(&first, old.len(), false);
+    assert_eq!(old_map.read(0, 29), old[..29]);
+
+    let opening = path.clone();
+    let editor = thread::spawn(move || std::fs::OpenOptions::new().read(true).write(true).open(opening));
+    let since = Instant::now();
+    while h.daemon().hydrate_calls() == 0 {
+        assert!(since.elapsed() < Duration::from_secs(5), "never downloaded");
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Meanwhile a newer version is opened to be read in parts, under a number of its own, and the old one is closed
+    h.daemon().fake.streams.lock().unwrap().insert("film.mkv".into(), new.clone());
+    h.daemon().set_children("", vec![file("film.mkv", new.len() as u64)]);
+    let second = std::fs::File::open(&path).unwrap();
+    assert_ne!(second.metadata().unwrap().ino(), first.metadata().unwrap().ino());
+    drop((first, old_map));
+
+    let edited = editor.join().unwrap().expect("opens, whatever else has the file open");
+    let map = Mapped::new(&edited, FIXTURE.len(), true);
+    assert_eq!(String::from_utf8_lossy(&map.read(0, 29)), String::from_utf8_lossy(FIXTURE));
+    assert_eq!(edited.metadata().unwrap().ino(), std::fs::metadata(&path).unwrap().ino(), "the file at the path");
+    edited.set_len(10).expect("and it is written to as any file is");
+    assert_eq!(std::fs::read(&path).unwrap(), FIXTURE[..10]);
+    let mut part = [0u8; 100];
+    second.read_exact_at(&mut part, PART).unwrap();
+    assert!(part == new[PART as usize..][..100], "the one read in parts reads on");
+}
+
+#[test]
+fn an_open_answered_after_the_file_changed_never_joins_the_old_version() {
+    if !enabled() {
+        return;
+    }
+    let (old, new) = (film(PART as usize + 100, 0), film(PART as usize + 77, 0x55));
+    let h = streaming_harness(&old);
+    let path = h.path("film.mkv");
+    let first = std::fs::File::open(&path).unwrap();
+    // Opened while the daemon takes its time; the path leaves the old version's number meanwhile, and all else is closed
+    *h.daemon().fake.stream_takes.lock().unwrap() = Duration::from_millis(500);
+    let opening = path.clone();
+    let reader = thread::spawn(move || std::fs::File::open(opening));
+    thread::sleep(Duration::from_millis(150));
+    drop(std::fs::OpenOptions::new().write(true).open(&path).unwrap());
+    let left = first.metadata().unwrap().ino();
+    drop(first);
+    h.daemon().fake.streams.lock().unwrap().insert("film.mkv".into(), new.clone());
+    h.daemon().set_children("", vec![file("film.mkv", new.len() as u64)]);
+
+    let read = reader.join().unwrap().unwrap();
+    assert_ne!(read.metadata().unwrap().ino(), left);
+    assert_eq!(read.metadata().unwrap().ino(), std::fs::metadata(&path).unwrap().ino());
+    let mut part = [0u8; 100];
+    read.read_exact_at(&mut part, 3000).unwrap();
+    assert!(part == new[3000..][..100]);
+}
+
+#[test]
+fn apps_opening_one_file_at_the_same_moment_never_fail() {
+    if !enabled() {
+        return;
+    }
+    const FILES: usize = 60;
+    let content = film(PART as usize + 100, 0);
+    let names: Vec<String> = (0..FILES).map(|n| format!("film-{n}.mkv")).collect();
+    let mut h = Harness::new();
+    h.streaming = true;
+    let listed = names.iter().map(|name| file(name, content.len() as u64)).collect();
+    let mut fake = Fake::new(HashMap::from([("", listed)])).slow(Duration::ZERO);
+    fake.streams = Mutex::new(names.iter().map(|name| (name.clone(), content.clone())).collect());
+    h.start_fake(fake);
+    h.mount();
+    let mut failed = Vec::new();
+    for name in &names {
+        let path = h.path(name);
+        let _first = std::fs::File::open(&path).unwrap();
+        let written = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let readers: Vec<_> = (0..3)
+                .map(|_| {
+                    scope.spawn(|| {
+                        while !written.load(Ordering::SeqCst) {
+                            drop(std::fs::File::open(&path)?);
+                        }
+                        std::io::Result::Ok(())
+                    })
+                })
+                .collect();
+            let writer = std::fs::OpenOptions::new().write(true).open(&path);
+            written.store(true, Ordering::SeqCst);
+            failed.extend(writer.err().map(|err| format!("{name}, to be written: {err}")));
+            failed.extend(readers.into_iter().filter_map(|r| r.join().unwrap().err()).map(|err| format!("{name}, read: {err}")));
+        });
+    }
+    assert!(failed.is_empty(), "{} failed: {failed:?}", failed.len());
+}
+
+#[test]
+fn a_file_open_to_be_written_is_not_read_in_parts() {
+    if !enabled() {
+        return;
+    }
+    let content = film(2 * PART as usize, 0);
+    let h = streaming_harness(&content);
+    let path = h.path("film.mkv");
+    let mut writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    assert_eq!(h.daemon().hydrate_calls(), 0, "nothing is written yet");
+    let mut first = [0u8; 10];
+    let reader = std::fs::File::open(&path).unwrap();
+    reader.read_exact_at(&mut first, 0).unwrap();
+    assert_eq!(first, FIXTURE[..10]);
+    writer.write_all(b"DOWN").unwrap();
+    reader.read_exact_at(&mut first, 0).unwrap();
+    assert_eq!(&first, b"DOWNloaded");
+    assert_eq!(parts_asked(&h), []);
 }
 
 #[test]

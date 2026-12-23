@@ -72,6 +72,13 @@ impl Inodes {
         }
     }
 
+    /// The number keeps nothing but what is open under it: its path, a file's, gets a new one when it is next asked for.
+    pub fn leave_path(&mut self, ino: u64) {
+        if let Some(path) = self.by_ino.remove(&ino) {
+            self.by_path.remove(&path);
+        }
+    }
+
     /// Removes `rel` and its subtree only if `rel` still maps to `expected_ino` (so a fallback cleanup cannot remove
     /// an inode allocated for a newly created item at the same path).
     pub fn remove_if_ino(&mut self, rel: &Path, expected_ino: u64) {
@@ -120,6 +127,19 @@ mod tests {
         assert_eq!(inodes.ino_of(Path::new("Work/Sub/a.txt")), deep);
         assert_eq!(inodes.path_of(neighbour), Some(PathBuf::from("Docsx")), "only whole path components match");
         assert_ne!(inodes.ino_of(Path::new("Docs")), docs, "the old path is free for a new item");
+    }
+
+    #[test]
+    fn a_number_that_leaves_its_path_goes_stale_and_the_path_gets_a_new_one() {
+        let mut inodes = Inodes::new();
+        let film = inodes.ino_of(Path::new("film.mkv"));
+        inodes.leave_path(film);
+        inodes.leave_path(film);
+        assert_eq!(inodes.path_of(film), None);
+        let newer = inodes.ino_of(Path::new("film.mkv"));
+        assert_ne!(newer, film);
+        inodes.leave_path(film);
+        assert_eq!(inodes.path_of(newer), Some(PathBuf::from("film.mkv")), "one gone already takes nothing with it");
     }
 
     #[test]

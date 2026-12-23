@@ -35,6 +35,7 @@
 - `POST /vfs/stream` before `hydrate` on a read-only open; reads through `/vfs/stream/read`, off the main loop, with the
   last few parts kept open. A part that went from the cache before it was opened is asked for once more.
 - `--stream-cache`, the only other folder it opens parts from.
-- Streamed opens go past the kernel's pages of the file, and so does a whole open while one is there: every open shares
-  those pages, and a program that maps an old version fills them with it.
+- The kernel keeps one set of pages for each file number, which every program that maps the file shares. So a number under
+  which a version is read in parts is that version's alone (#752): an open of anything else at the path gives the path a
+  new number and answers `ESTALE`, and the kernel looks the path up again.
 - README's "Not there yet" line, the user guide and the changelog.

@@ -69,7 +69,7 @@ export interface StreamsDeps {
 
 export interface Streams {
     // Opens a file to read it in parts, all of the version it has now
-    open(relPath: string, opener: string | undefined): Promise<{ stream: string; size: number } | { whole: true }>;
+    open(relPath: string, opener: string | undefined): Promise<{ stream: string; size: number; version: string } | { whole: true }>;
     // The part that holds the offset: a file in the cache, where it starts in the whole file, and its length. The path
     // may go once other parts need the room: asked again, it is fetched again
     read(stream: string, offset: number): Promise<{ path: string; start: number; length: number }>;
@@ -373,7 +373,7 @@ export function createStreams(deps: StreamsDeps): Streams {
                     if (streams.size <= MAX_STREAMS) break;
                     streams.delete(oldest);
                 }
-                return { stream: id, size };
+                return { stream: id, size, version: key };
             } catch (error: unknown) {
                 if (error instanceof DriveOpError) throw error;
                 if (error instanceof ValidationError) throw new DriveOpError('ENOENT', `Not in Proton Drive: ${file.rel}`, { cause: error });

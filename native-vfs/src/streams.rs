@@ -29,18 +29,27 @@ impl Part {
     }
 }
 
+/// A version of a file, by its size and what the daemon calls it
+pub type Version = (u64, String);
+
 /// One open of a file read in parts. All of it is of the version the daemon opened, whose size is `size`.
 pub struct Streamed {
     pub id: String,
     pub size: u64,
+    /// Which version it is, as the daemon calls it
+    version: String,
     /// The part read last comes last
     held: Mutex<VecDeque<Part>>,
     failed: AtomicBool,
 }
 
 impl Streamed {
-    pub fn new(id: String, size: u64) -> Streamed {
-        Streamed { id, size, held: Mutex::new(VecDeque::new()), failed: AtomicBool::new(false) }
+    pub fn new(id: String, size: u64, version: String) -> Streamed {
+        Streamed { id, size, version, held: Mutex::new(VecDeque::new()), failed: AtomicBool::new(false) }
+    }
+
+    pub fn version(&self) -> Version {
+        (self.size, self.version.clone())
     }
 
     fn held_at(&self, offset: u64) -> Option<Part> {
@@ -167,7 +176,7 @@ mod tests {
     #[test]
     fn reads_across_parts_and_to_the_end_of_the_file() {
         let (dir, asked) = (Folder::new("across"), RefCell::new(Vec::new()));
-        let (s, fetch) = (Streamed::new("id".into(), 34), fetcher(&dir, 34, &asked));
+        let (s, fetch) = (Streamed::new("id".into(), 34, "v".into()), fetcher(&dir, 34, &asked));
         let whole = content(34);
         assert_eq!(s.read(0, 4, &fetch).unwrap(), whole[..4]);
         assert_eq!(*asked.borrow(), [0], "the first bytes take one part");
@@ -182,7 +191,7 @@ mod tests {
     #[test]
     fn parts_at_hand_answer_without_the_daemon_also_once_they_left_its_cache() {
         let (dir, asked) = (Folder::new("held"), RefCell::new(Vec::new()));
-        let (s, fetch) = (Streamed::new("id".into(), 100), fetcher(&dir, 100, &asked));
+        let (s, fetch) = (Streamed::new("id".into(), 100, "v".into()), fetcher(&dir, 100, &asked));
         assert!(s.read_held(0, 5).is_none());
         s.read(0, 5, &fetch).unwrap();
         std::fs::remove_file(dir.cache().join("p0")).unwrap();
@@ -202,7 +211,7 @@ mod tests {
     #[test]
     fn a_failed_or_short_or_wrong_part_is_an_error_never_a_short_read() {
         let (dir, asked) = (Folder::new("failed"), RefCell::new(Vec::new()));
-        let (s, fetch) = (Streamed::new("id".into(), 30), fetcher(&dir, 30, &asked));
+        let (s, fetch) = (Streamed::new("id".into(), 30, "v".into()), fetcher(&dir, 30, &asked));
         let failing = |at: u64| if at < PART { fetch(at) } else { Err(Errno::ENOSPC) };
         assert_eq!(s.read(5, 10, &failing).unwrap_err().code(), libc::ENOSPC);
         let wrong = |_: u64| fetch(0);

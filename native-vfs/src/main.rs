@@ -20,6 +20,7 @@ mod inodes;
 mod listing;
 mod notices;
 mod readers;
+mod retries;
 mod streams;
 mod trash;
 mod unlinker;
