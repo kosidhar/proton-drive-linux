@@ -227,6 +227,77 @@ describe('the sync engine on a backed-up folder', () => {
         expect(records.getItemByPath('b.txt')).toBeNull();
     });
 
+    test('while its disk is not connected, that is what it says, and no choice about files missing before is taken', async () => {
+        const missing = await partlyBack();
+        local = 'Its disk is not connected';
+        expect(engine.getStatus()).toMatchObject({ state: 'error', lastError: local, filesMissing: null });
+        await expect(engine.confirmFilesMissingDeleted(missing)).rejects.toThrow('not connected');
+        await expect(engine.downloadFilesMissing(missing)).rejects.toThrow('not connected');
+        local = null;
+        await passed();
+        expect([...engine.getStatus().filesMissing!.names].sort()).toEqual(['Sub', 'b.txt']); // Asked about again
+        expect(drive.calls.trashed).toEqual([]);
+        expect(records.getItemByPath('b.txt')).not.toBeNull();
+    });
+
+    // A folder deleted here stays in Proton Drive, and out of this computer, when it holds what never was here (a Doc)
+    test('a folder kept in Proton Drive for a Doc in it syncs whole again once it is made anew here', async () => {
+        await writeFile(path.join(docs, 'a.txt'), 'a');
+        drive.add('Sub/Notes', '').mediaType = 'application/vnd.proton.doc';
+        drive.add('Sub/x.txt', 'x');
+        await engine.start();
+        await passed();
+        expect(await readFile(path.join(docs, 'Sub/x.txt'), 'utf8')).toBe('x');
+        await rm(path.join(docs, 'Sub'), { recursive: true });
+        await passed();
+        expect(drive.calls.trashed).toEqual([[drive.uid('Sub/x.txt')]]); // Not Sub, nor the Doc in it
+        await mkdir(path.join(docs, 'Sub'));
+        await writeFile(path.join(docs, 'Sub/new.txt'), 'new');
+        await passed();
+        drive.add('Sub/theirs.txt', 'theirs');
+        await passed();
+        expect(await readFile(path.join(docs, 'Sub/theirs.txt'), 'utf8')).toBe('theirs');
+        // Lost again, with everything else: it can be downloaded again
+        await rename(docs, `${docs}-away`);
+        await engine.reconcileNow();
+        await mkdir(docs);
+        await writeFile(path.join(docs, 'a.txt'), 'a');
+        await passed();
+        const { root, names } = engine.getStatus().filesMissing!;
+        await engine.downloadFilesMissing({ root, names });
+        await passed();
+        expect(await readFile(path.join(docs, 'Sub/new.txt'), 'utf8')).toBe('new');
+        expect(await readFile(path.join(docs, 'Sub/theirs.txt'), 'utf8')).toBe('theirs');
+    });
+
+    test('downloading files missing again brings back a folder made anew, not one the user deleted in it', async () => {
+        await writeFile(path.join(docs, 'a.txt'), 'a');
+        drive.add('Sub/c.txt', 'c');
+        drive.add('Sub/Old/Notes', '').mediaType = 'application/vnd.proton.doc';
+        drive.add('Sub/Old/o.txt', 'o');
+        await engine.start();
+        await passed();
+        await rm(path.join(docs, 'Sub/Old'), { recursive: true }); // Stays in Proton Drive, for the Doc in it
+        await passed();
+        expect(drive.calls.trashed).toEqual([[drive.uid('Sub/Old/o.txt')]]);
+        await rename(docs, `${docs}-away`);
+        await engine.reconcileNow();
+        await mkdir(docs);
+        await writeFile(path.join(docs, 'a.txt'), 'a');
+        await passed();
+        // As when Sub itself was deleted once, and made anew while a pass ran: its mark is still there
+        const { policy } = engine as unknown as { policy: { setPin(uid: string, pin: string, below: boolean): void } };
+        policy.setPin(drive.uid('Sub'), 'unpinned', false);
+        const { root, names } = engine.getStatus().filesMissing!;
+        expect(names).toEqual(['Sub']);
+        await engine.downloadFilesMissing({ root, names });
+        await passed();
+        await passed();
+        expect(await readFile(path.join(docs, 'Sub/c.txt'), 'utf8')).toBe('c');
+        expect(existsSync(path.join(docs, 'Sub/Old'))).toBe(false);
+        expect(drive.calls.trashed).toHaveLength(1);
+    });
+
     test('a disk not mounted, told while a pass runs, trashes nothing', async () => {
         await writeFile(path.join(docs, 'a.txt'), 'a');
         await writeFile(path.join(docs, 'b.txt'), 'b');

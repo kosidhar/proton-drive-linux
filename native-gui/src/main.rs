@@ -13028,6 +13028,14 @@ mod tests {
         h.app.backup.rename = Some("Desk".into());
         h.event(WorkerEvent::BackupDone { about: String::new(), result: Ok(()) });
         assert_eq!(h.app.backup.rename, None);
+
+        // Signed in to another account meanwhile: what was typed isn't for its computer
+        h.click(h.text_at("Rename…").unwrap());
+        assert_eq!(h.app.backup.rename.as_deref(), Some("laptop"));
+        h.app.status.computer = Some("work".into());
+        h.frames(2);
+        assert_eq!(h.app.backup.rename, None);
+        assert!(h.text_at("work").is_some() && h.text_at("Save").is_none());
     }
 
     // #35: signed in to another account than the files were synced with, Home's Needs attention says so first, and

@@ -90,6 +90,13 @@ export class AvailabilityPolicy {
     return null;
   }
 
+  // What is explicitly unpinned, by its path in the index
+  unpinnedItems(): Array<{ uid: string; relPath: string }> {
+    return this.db
+      .query("SELECT n.uid, n.relPath FROM remote_nodes n JOIN availability a ON a.nodeUid = n.uid WHERE a.pin = 'unpinned'")
+      .all() as Array<{ uid: string; relPath: string }>;
+  }
+
   // Whether any indexed descendant (not the item itself) carries an explicit pin.
   hasPinnedBelow(relPath: string): boolean {
     const row = this.db

@@ -1723,7 +1723,8 @@ export class ProtonDriveSyncEngine {
     // status says about it (lastError). None while the files move between the sync folder and the backing store: the
     // folder is half moved, and is looked at once they have.
     filesMissing(fresh = false): FilesMissingStatus | null {
-        if (this.holding()) {
+        // With a backed-up folder's disk gone, what was missing from it before can't be told: that is said instead
+        if (this.holding() || this.backupFolderGone()) {
             return null;
         }
         this.resumeSavedHold(this.localRoot());
@@ -1803,6 +1804,7 @@ export class ProtonDriveSyncEngine {
         const { missing } = this.shownMissing(expected, 'nothing was changed');
         this.stateDb.connection.transaction(() => {
             for (const name of missing.names) {
+                this.keepWhole((rel) => isWithin(rel, name) && this.stateDb.getItemByPath(rel) !== null); // Not one deleted here
                 this.stateDb.removeItemByPath(name);
             }
         })();
@@ -1814,12 +1816,25 @@ export class ProtonDriveSyncEngine {
         return missing;
     }
 
+    // A folder deleted from a backed-up one that stays in Proton Drive for what never was here (a Doc, say) is marked as
+    // not kept here (see trashForDeletedLocal). Those `which` tells lose the mark, so that they are synced whole again.
+    private keepWhole(which: (relPath: string) => boolean): void {
+        for (const { uid, relPath } of this.policy.unpinnedItems()) {
+            if (which(relPath)) {
+                this.policy.setPin(uid, null, false);
+            }
+        }
+    }
+
     // What is missing now, checked against what the user was shown (`expected`, filesMissing's root and names) before
     // acting on it: the folder held, and the hold's names, in any order. Throws FilesMissingRefused (409) when nothing is
     // held, for a mismatch (saying `nothingDone`), or while the files move between the sync folder and the backing store.
     private shownMissing(expected: { root: string; names: string[] }, nothingDone: string): { root: string; missing: FilesMissingStatus } {
         if (this.holding()) {
             throw new FilesMissingRefused(BUSY_MOVING);
+        }
+        if (this.backupFolderGone()) {
+            throw new FilesMissingRefused(`${this.localRootProblem}`);
         }
         this.resumeSavedHold(this.localRoot());
         const hold = this.filesGone(true) ? this.filesHold : null;
@@ -2122,6 +2137,10 @@ export class ProtonDriveSyncEngine {
             this.ownScopeId = root.treeEventScopeId;
             await this.eventsManager.subscribeDriveScope(root.treeEventScopeId);
             this.index.setRoot(root.uid);
+            if (this.options.backup) {
+                // Made anew here since: a folder that is here is synced whole
+                this.keepWhole((rel) => isFolderAt(this.localPath(rel)));
+            }
             if (this.stateDb.getMeta(PIN_ROOT_ON_FIRST_SYNC) === '1') {
                 // A fresh install syncs everything, as before
                 this.stateDb.connection.transaction(() => {

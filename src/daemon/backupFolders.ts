@@ -27,6 +27,7 @@ import { SyncStateDatabase } from '../sync/syncStateDb';
 // Meta key of the app's database for the folders and this computer's device
 export const BACKUP_FOLDERS = 'backupFolders';
 const HOLD_TIMEOUT_MS = 60_000;
+const LOOK_AGAIN_MS = 60_000; // before this computer's name is looked up again, when that failed
 
 export interface BackupFolder {
     id: string; // Its records are in <id>.sqlite
@@ -92,6 +93,7 @@ export interface BackupFoldersDeps {
     myFiles: { knowsNode(uid: string): boolean };
     engineOptions?: EngineOptions; // for tests
     mountinfo?: () => string; // for tests
+    lookAgainMs?: number; // for tests (LOOK_AGAIN_MS)
 }
 
 interface Running {
@@ -114,6 +116,8 @@ export class BackupFolders {
     private stops = 0;
     private closed = false;
     private computerUid: string | null = null; // this computer in the account signed in to, once looked up
+    private computerSet = 0; // how often that was set: a lookup that ends after another change says nothing
+    private nextLook: number | null = null; // when to look it up again, after a lookup that failed
 
     constructor(private readonly deps: BackupFoldersDeps) {
         this.saved = this.read();
@@ -147,6 +151,7 @@ export class BackupFolders {
     async stop(): Promise<void> {
         this.stopped = true;
         this.stops += 1;
+        this.setComputer(null); // The next account's isn't known yet
         await Promise.allSettled(this.engines().map((engine) => engine.stop()));
     }
 
@@ -248,7 +253,7 @@ export class BackupFolders {
             const device = await this.device(accountRoot);
             await checkAccount();
             this.save({ ...this.saved, devices: [...this.saved.devices.filter((d) => d.accountRoot !== accountRoot), device] });
-            this.computerUid = device.uid;
+            this.setComputer(device.uid);
             const cloud = await this.cloudFolder(device.rootFolderUid, dir);
             await checkAccount();
             const folder: BackupFolder = {
@@ -324,6 +329,7 @@ export class BackupFolders {
 
     // This computer's name in Proton Drive's Computers, null while there is none in the account signed in to
     computer(): string | null {
+        if (this.nextLook !== null && Date.now() >= this.nextLook) void this.lookUpComputer();
         return this.saved.devices.find((device) => device.uid === this.computerUid)?.name ?? null;
     }
 
@@ -332,11 +338,13 @@ export class BackupFolders {
             const name = input.trim();
             if (name === '' || name.includes('/')) throw new BackupRefused('Choose a name without a /');
             if (this.stopped || this.signIns > 0 || !this.deps.auth.isLoggedIn()) throw new BackupRefused('Sign in to Proton Drive first');
+            const { stops } = this;
             const { mine, names } = await this.myComputer(); // Asked afresh: never another account's
+            if (stops !== this.stops) throw new BackupRefused('Proton Drive was signed in or out meanwhile, so nothing was renamed: try again');
             if (!mine) throw new BackupRefused("This computer isn't in Proton Drive yet: back up a folder first");
             if (names.has(name)) throw new BackupRefused(`Another computer in Proton Drive is named ${name}: choose another name`);
             await this.deps.sdk.renameDevice(mine.uid, name);
-            this.nameComputer(mine, name);
+            if (stops === this.stops) this.nameComputer(mine, name);
             this.deps.stateDb.logActivity({ action: 'sync', localRelPath: '/', details: `Renamed this computer to ${name} in Proton Drive` });
         });
     }
@@ -360,22 +368,30 @@ export class BackupFolders {
     }
 
     private nameComputer(device: SavedDevice, name: string | null): void {
-        this.computerUid = device.uid;
+        this.setComputer(device.uid);
         if (name !== null && name !== this.saved.devices.find((d) => d.uid === device.uid)?.name) {
             this.save({ ...this.saved, devices: this.saved.devices.map((d) => (d.uid === device.uid ? { ...d, name } : d)) });
         }
     }
 
+    private setComputer(uid: string | null): void {
+        this.computerUid = uid;
+        this.computerSet += 1;
+        this.nextLook = null;
+    }
+
     private async lookUpComputer(): Promise<void> {
-        const { stops } = this;
+        const { computerSet } = this;
+        this.nextLook = null;
         if (this.saved.devices.length === 0 || !this.deps.auth.isLoggedIn()) return;
         try {
             const { mine, name } = await this.myComputer();
-            if (stops !== this.stops) return;
+            if (computerSet !== this.computerSet) return; // Signed out, or one was added or renamed, meanwhile
             if (mine) this.nameComputer(mine, name);
-            else this.computerUid = null;
+            else this.setComputer(null);
         } catch (error: unknown) {
             this.deps.logger.debug(`Could not look up this computer's name: ${messageOf(error)}`); // Offline: as last seen
+            if (computerSet === this.computerSet) this.nextLook = Date.now() + (this.deps.lookAgainMs ?? LOOK_AGAIN_MS);
         }
     }
 

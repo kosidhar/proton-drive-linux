@@ -37,6 +37,8 @@ pub struct BackupActions {
     pub error: Option<(String, String)>,
     /// This computer's new name as typed, while Rename… is open
     pub rename: Option<String>,
+    /// The name of the computer that was typed for
+    pub rename_of: String,
 }
 
 /// What needs the user in one folder. While its files are missing, only that: the rest follows from it.
@@ -265,6 +267,9 @@ impl ProtonDriveNativeApp {
         let Some(folders) = self.status.backups.clone() else {
             return; // A daemon before #514
         };
+        if self.status.computer.as_deref() != Some(self.backup.rename_of.as_str()) {
+            self.backup.rename = None; // Typed for another account's computer, or for one that is gone
+        }
         let can = self.daemon_online && self.backup.working.is_none();
         let (mut remove, mut add, mut save) = (None, false, false);
         card_frame().show(ui, |ui| {
@@ -341,6 +346,7 @@ impl ProtonDriveNativeApp {
             });
             if open {
                 self.backup.rename = Some(computer.to_string());
+                self.backup.rename_of = computer.to_string();
             }
             return false;
         };
