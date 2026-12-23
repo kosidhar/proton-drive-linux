@@ -7,6 +7,7 @@ import { runBackupCommand } from '../src/cli/backupCommands';
 import { BackupRefused, type BackupStatus } from '../src/daemon/backupFolders';
 import type { BackupSource } from '../src/daemon/backupRoutes';
 import { startControlServer } from '../src/daemon/controlServer';
+import { FilesMissingRefused } from '../src/sync/syncEngine';
 
 // `protondrive backup` and its control socket routes (#716)
 describe('protondrive backup', () => {
@@ -20,7 +21,7 @@ describe('protondrive backup', () => {
     const spies: Array<{ mockRestore(): void }> = [];
 
     const docs: BackupStatus = {
-        path: '/home/me/Documents', name: 'Documents', state: 'error', lastError: 'It is missing', lastSyncAt: null, activeTransfers: [], items: 3, filesMissing: null,
+        path: '/home/me/Documents', name: 'Documents', state: 'error', lastError: 'It is missing', lastSyncAt: null, activeTransfers: [], items: 3, failedItems: 0, heldNames: 0, filesMissing: null,
     };
 
     beforeEach(async () => {
@@ -32,6 +33,16 @@ describe('protondrive backup', () => {
         out = [];
         const backups: BackupSource = {
             list: () => folders,
+            computer: () => 'laptop',
+            renameComputer: async (name) => {
+                calls.push(`rename ${name}`);
+                if (failure) throw failure;
+            },
+            resolveFilesMissing: async (p, action, { root, names }) => {
+                calls.push(`${action} ${p} ${root} ${names.join(',')}`);
+                if (failure) throw failure;
+                return { root, names, items: names.length, message: '' };
+            },
             add: async (p) => {
                 calls.push(`add ${p}`);
                 if (failure) throw failure;
@@ -96,5 +107,29 @@ describe('protondrive backup', () => {
         expect((await post('/backup/add', { path: '/x' })).status).toBe(409);
         failure = new Error('offline');
         expect((await post('/backup/remove', { path: '/x' })).status).toBe(500);
+    });
+
+    test('the routes name the computer, rename it, and pass on a choice about files missing', async () => {
+        const shown = { path: '/home/me/Documents', root: '/home/me/Documents', names: ['b.txt'] };
+        const got = await fetch('http://localhost/backup', { unix: socketPath } as RequestInit);
+        expect(await got.json()).toEqual({ folders: [], computer: 'laptop' });
+        for (const body of [{}, { name: 3 }, null]) {
+            expect((await post('/backup/rename', body)).status).toBe(400);
+        }
+        for (const wrong of [{ action: 'keep-online-only' }, { action: 'delete-in-cloud', names: [] }, { action: 'delete-in-cloud', root: '' }, { action: 'delete-in-cloud', path: 'x' }]) {
+            expect((await post('/backup/files-missing', { ...shown, ...wrong })).status).toBe(400);
+        }
+        expect(calls).toEqual([]);
+        expect((await post('/backup/rename', { name: 'Desk' })).status).toBe(200);
+        for (const action of ['delete-in-cloud', 'download-again']) {
+            expect(await (await post('/backup/files-missing', { ...shown, action })).json()).toMatchObject({ ok: true, items: 1 });
+        }
+        expect(calls).toEqual([
+            'rename Desk',
+            'delete-in-cloud /home/me/Documents /home/me/Documents b.txt',
+            'download-again /home/me/Documents /home/me/Documents b.txt',
+        ]);
+        failure = new FilesMissingRefused('it changed');
+        expect((await post('/backup/files-missing', { ...shown, action: 'download-again' })).status).toBe(409);
     });
 });

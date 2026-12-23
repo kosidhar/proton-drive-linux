@@ -12,6 +12,7 @@ export type StatusRouteDeps = {
     getVfsStatus: () => unknown;
     // The folders backed up under this computer (#514)
     getBackups?: () => unknown[];
+    getComputer?: () => string | null; // this computer's name among Proton Drive's Computers
     getVirtualDriveWanted: () => boolean;
     getAccount: () => Promise<unknown>;
     getSessionFields: () => Record<string, unknown>;
@@ -32,6 +33,7 @@ export function createStatusRoute(deps: StatusRouteDeps): {
             return Response.json({
                 ...deps.getEngineStatus(),
                 backups: deps.getBackups?.() ?? [],
+                computer: deps.getComputer?.() ?? null,
                 vfs: deps.getVfsStatus(),
                 virtualDriveWanted: deps.getVirtualDriveWanted(),
                 account,

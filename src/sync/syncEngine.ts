@@ -1795,6 +1795,25 @@ export class ProtonDriveSyncEngine {
         return missing;
     }
 
+    // For a backed-up folder, which never has online-only files (#514): what is missing is downloaded again. Its records go
+    // (records before files), the folder stays kept on this device, so the next pass takes it for new in Proton Drive.
+    // `expected` is checked, and what it throws is, as for confirmFilesMissingDeleted.
+    async downloadFilesMissing(expected: { root: string; names: string[] }): Promise<FilesMissingStatus> {
+        await this.refuseUntilAccountChecked();
+        const { missing } = this.shownMissing(expected, 'nothing was changed');
+        this.stateDb.connection.transaction(() => {
+            for (const name of missing.names) {
+                this.stateDb.removeItemByPath(name);
+            }
+        })();
+        this.endFilesHold();
+        const details = `The ${missing.items} item(s) missing from ${this.shownPlace()} (${listNames(missing.names)}) are downloaded again: nothing was deleted`;
+        this.logger.info(details);
+        this.stateDb.logActivity({ action: 'sync', localRelPath: '/', details });
+        void this.reconcileNow();
+        return missing;
+    }
+
     // What is missing now, checked against what the user was shown (`expected`, filesMissing's root and names) before
     // acting on it: the folder held, and the hold's names, in any order. Throws FilesMissingRefused (409) when nothing is
     // held, for a mismatch (saying `nothingDone`), or while the files move between the sync folder and the backing store.

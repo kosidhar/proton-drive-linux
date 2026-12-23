@@ -91,6 +91,11 @@ describe('backed-up folders', () => {
         Object.assign(drive.sdk, {
             iterateDevices: async function* () { yield* devices; },
             createDevice: async (name: string, type: DeviceType) => addDevice(name, type),
+            renameDevice: async (uid: string, name: string) => {
+                const device = devices.find((d) => d.uid === uid)!;
+                device.name = { ok: true, value: name };
+                return device;
+            },
         });
         myFiles = new ProtonDriveSyncEngine(drive.sdk, drive.eventsManager, { isLoggedIn: () => true }, stateDb, drive.logger as never, {
             ...uploadAtOnce,
@@ -301,7 +306,7 @@ describe('backed-up folders', () => {
         await expect(backups.add(await folder('Documents'))).rejects.toThrow(BackupRefused);
         expect(backups.list()).toEqual([]);
         expect(JSON.parse(stateDb.getMeta(BACKUP_FOLDERS)!)).toEqual({
-            devices: [{ uid: 'dev1', rootFolderUid: 'vol~device1', accountRoot: drive.root.uid }], // of the first account
+            devices: [{ uid: 'dev1', rootFolderUid: 'vol~device1', accountRoot: drive.root.uid, name: 'laptop' }], // of the first account
             folders: [],
             past: [],
         });
@@ -435,6 +440,64 @@ describe('backed-up folders', () => {
         await backups.add(await folder('Pictures'));
         expect(devices).toHaveLength(1);
         expect(under('vol~device1')).toEqual(['Documents', 'Pictures']);
+    });
+
+    test('files missing from one folder are asked about for that folder only', async () => {
+        const docs = await folder('Documents', { 'a.txt': 'a', 'b.txt': 'b' });
+        const music = await folder('Music', { 'b.txt': 'song' });
+        await backups.add(docs);
+        await backups.add(music);
+        await settled();
+        await rename(docs, `${docs}-away`);
+        await settled();
+        await folder('Documents', { 'a.txt': 'a' });
+        await settled();
+        await settled();
+        const missing = backups.list().find((f) => f.path === docs)!.filesMissing!;
+        expect(missing.names).toEqual(['b.txt']);
+        expect(backups.list().find((f) => f.path === music)).toMatchObject({ filesMissing: null, state: 'idle' });
+        const shown = { root: missing.root, names: missing.names };
+        await expect(backups.resolveFilesMissing(music, 'delete-in-cloud', shown)).rejects.toThrow('Nothing is missing');
+        await expect(backups.resolveFilesMissing(path.join(home, 'Other'), 'delete-in-cloud', shown)).rejects.toThrow(BackupRefused);
+        await backups.resolveFilesMissing(docs, 'download-again', shown);
+        await settled();
+        await settled();
+        expect(await readFile(path.join(docs, 'b.txt'), 'utf8')).toBe('b');
+        expect(await readFile(path.join(music, 'b.txt'), 'utf8')).toBe('song');
+        expect(drive.calls.trashed).toEqual([]);
+    });
+
+    test("this computer's name is known, looked up again at each start, and can be changed", async () => {
+        expect(backups.computer()).toBeNull();
+        await expect(backups.renameComputer('Desk')).rejects.toThrow(BackupRefused); // None yet
+        await backups.add(await folder('Documents'));
+        expect(backups.computer()).toBe('laptop');
+        addDevice('Old PC', DeviceType.Windows);
+        for (const bad of ['', '  ', 'a/b', 'Old PC']) {
+            await expect(backups.renameComputer(bad)).rejects.toThrow(BackupRefused);
+        }
+        await backups.renameComputer(' Desk ');
+        expect(backups.computer()).toBe('Desk');
+        expect(devices.map((d) => d.name.ok && d.name.value)).toEqual(['Desk', 'Old PC']);
+        await backups.renameComputer('Desk'); // Its own name is no other computer's
+        await backups.close(1000);
+        devices[0]!.name = { ok: true, value: 'Renamed on the web' };
+        open();
+        expect(backups.computer()).toBe('Desk'); // Until it is looked up
+        await backups.start();
+        for (let i = 0; i < 100 && backups.computer() === 'Desk'; i += 1) await Bun.sleep(5);
+        expect(backups.computer()).toBe('Renamed on the web');
+    });
+
+    test("another account's computer is neither shown nor renamed", async () => {
+        await backups.add(await folder('Documents'));
+        const mine = devices[0]!;
+        devices = [];
+        await backups.start(); // Signed in to another account now, which has no such computer
+        for (let i = 0; i < 100 && backups.computer() !== null; i += 1) await Bun.sleep(5);
+        expect(backups.computer()).toBeNull();
+        await expect(backups.renameComputer('Desk')).rejects.toThrow(BackupRefused);
+        expect(mine.name).toEqual({ ok: true, value: 'laptop' });
     });
 
     test('pauses with the app', async () => {

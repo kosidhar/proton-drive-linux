@@ -10,7 +10,14 @@ import { getName } from '../sdk/node';
 import { PIN_ROOT_ON_FIRST_SYNC } from '../sync/availabilityMigration';
 import { localFolderProblem, mountOf, refusalToBackUp } from '../sync/backupFolder';
 import { canonicalPath, readMountInfo } from '../sync/mountPoint';
-import { ACCOUNT_ROOT, BackupRootGone, missingPlace, ProtonDriveSyncEngine, resolveSyncDirInput } from '../sync/syncEngine';
+import {
+    ACCOUNT_ROOT,
+    BackupRootGone,
+    type FilesMissingStatus,
+    missingPlace,
+    ProtonDriveSyncEngine,
+    resolveSyncDirInput,
+} from '../sync/syncEngine';
 import { SyncStateDatabase } from '../sync/syncStateDb';
 
 // The folders backed up under this computer in Proton Drive's Computers (#514): each is synced by an engine of its own,
@@ -35,6 +42,7 @@ interface SavedDevice {
     uid: string;
     rootFolderUid: string;
     accountRoot: string; // the account it is in, by its My files root
+    name?: string; // as last seen; it can be renamed in Proton Drive too
 }
 
 interface Saved {
@@ -52,8 +60,15 @@ export interface BackupStatus {
     lastSyncAt: number | null;
     activeTransfers: unknown[];
     items: number;
-    filesMissing: unknown;
+    failedItems: number;
+    heldNames: number; // copies kept here, not uploaded, after a rename in Proton Drive to a name that can't be one here
+    filesMissing: FilesMissingStatus | null;
 }
+
+// What the user can do about the files missing from a backed-up folder, besides waiting for them. It never has
+// online-only files, so where My files keeps them online-only, this downloads them again.
+export const BACKUP_MISSING_ACTIONS = ['delete-in-cloud', 'download-again'] as const;
+export type BackupMissingAction = (typeof BACKUP_MISSING_ACTIONS)[number];
 
 // A request that can't be done as asked; the message is for the user
 export class BackupRefused extends Error {}
@@ -98,9 +113,12 @@ export class BackupFolders {
     private signIns = 0; // under way (see signingIn)
     private stops = 0;
     private closed = false;
+    private computerUid: string | null = null; // this computer in the account signed in to, once looked up
 
     constructor(private readonly deps: BackupFoldersDeps) {
         this.saved = this.read();
+        // Until it is looked up: with one computer saved, it is this account's unless another was signed in to meanwhile
+        this.computerUid = this.saved.devices.length === 1 ? this.saved.devices[0]!.uid : null;
         for (const folder of this.saved.folders) {
             this.open(folder);
         }
@@ -117,6 +135,7 @@ export class BackupFolders {
     // Never waited for by the daemon's start: each engine looks its cloud folder up
     async start(): Promise<void> {
         this.stopped = false;
+        void this.lookUpComputer();
         await Promise.allSettled(this.engines().map((engine) => engine.start({ backgroundInitialReconcile: true })));
     }
 
@@ -179,7 +198,7 @@ export class BackupFolders {
             const running = this.running.get(folder.id);
             if (!running) {
                 const lastError = this.failed.get(folder.id) ?? 'Not running';
-                return { ...base, state: 'error', lastError, lastSyncAt: null, activeTransfers: [], items: 0, filesMissing: null };
+                return { ...base, state: 'error', lastError, lastSyncAt: null, activeTransfers: [], items: 0, failedItems: 0, heldNames: 0, filesMissing: null };
             }
             const status = running.engine.getStatus();
             return {
@@ -189,6 +208,8 @@ export class BackupFolders {
                 lastSyncAt: status.lastSyncAt,
                 activeTransfers: status.activeTransfers,
                 items: status.stats.totalFiles,
+                failedItems: status.stats.errorItems,
+                heldNames: status.stats.nameHolds,
                 filesMissing: status.filesMissing,
             };
         });
@@ -227,6 +248,7 @@ export class BackupFolders {
             const device = await this.device(accountRoot);
             await checkAccount();
             this.save({ ...this.saved, devices: [...this.saved.devices.filter((d) => d.accountRoot !== accountRoot), device] });
+            this.computerUid = device.uid;
             const cloud = await this.cloudFolder(device.rootFolderUid, dir);
             await checkAccount();
             const folder: BackupFolder = {
@@ -279,6 +301,82 @@ export class BackupFolders {
             }
             this.deps.stateDb.logActivity({ action: 'sync', localRelPath: '/', details: `Stopped backing up ${shown(folder.path)}` });
         });
+    }
+
+    // What to do about the files missing from one folder, as the user was shown them (its filesMissing): see
+    // confirmFilesMissingDeleted and downloadFilesMissing
+    async resolveFilesMissing(input: string, action: BackupMissingAction, expected: { root: string; names: string[] }): Promise<FilesMissingStatus> {
+        const asked = resolveSyncDirInput(input);
+        const folder = this.saved.folders.find((f) => f.path === asked);
+        const running = folder && this.running.get(folder.id);
+        if (!running) throw new BackupRefused(`${shown(asked)} isn't backed up`);
+        switch (action) {
+            case 'delete-in-cloud':
+                return running.engine.confirmFilesMissingDeleted(expected);
+            case 'download-again':
+                return running.engine.downloadFilesMissing(expected);
+            default: {
+                const unknown: never = action;
+                throw new Error(`Unknown action: ${String(unknown)}`);
+            }
+        }
+    }
+
+    // This computer's name in Proton Drive's Computers, null while there is none in the account signed in to
+    computer(): string | null {
+        return this.saved.devices.find((device) => device.uid === this.computerUid)?.name ?? null;
+    }
+
+    renameComputer(input: string): Promise<void> {
+        return this.oneAtATime(async () => {
+            const name = input.trim();
+            if (name === '' || name.includes('/')) throw new BackupRefused('Choose a name without a /');
+            if (this.stopped || this.signIns > 0 || !this.deps.auth.isLoggedIn()) throw new BackupRefused('Sign in to Proton Drive first');
+            const { mine, names } = await this.myComputer(); // Asked afresh: never another account's
+            if (!mine) throw new BackupRefused("This computer isn't in Proton Drive yet: back up a folder first");
+            if (names.has(name)) throw new BackupRefused(`Another computer in Proton Drive is named ${name}: choose another name`);
+            await this.deps.sdk.renameDevice(mine.uid, name);
+            this.nameComputer(mine, name);
+            this.deps.stateDb.logActivity({ action: 'sync', localRelPath: '/', details: `Renamed this computer to ${name} in Proton Drive` });
+        });
+    }
+
+    // This computer among those of the account signed in to, and the names of the others
+    private async myComputer(): Promise<{ mine: SavedDevice | null; name: string | null; names: Set<string> }> {
+        let mine: SavedDevice | null = null;
+        let name: string | null = null;
+        const names = new Set<string>();
+        for await (const device of this.deps.sdk.iterateDevices()) {
+            const saved = this.saved.devices.find((d) => d.uid === device.uid);
+            const its = device.name.ok ? device.name.value : null;
+            if (saved) {
+                mine = saved;
+                name = its;
+            } else if (its !== null) {
+                names.add(its);
+            }
+        }
+        return { mine, name, names };
+    }
+
+    private nameComputer(device: SavedDevice, name: string | null): void {
+        this.computerUid = device.uid;
+        if (name !== null && name !== this.saved.devices.find((d) => d.uid === device.uid)?.name) {
+            this.save({ ...this.saved, devices: this.saved.devices.map((d) => (d.uid === device.uid ? { ...d, name } : d)) });
+        }
+    }
+
+    private async lookUpComputer(): Promise<void> {
+        const { stops } = this;
+        if (this.saved.devices.length === 0 || !this.deps.auth.isLoggedIn()) return;
+        try {
+            const { mine, name } = await this.myComputer();
+            if (stops !== this.stops) return;
+            if (mine) this.nameComputer(mine, name);
+            else this.computerUid = null;
+        } catch (error: unknown) {
+            this.deps.logger.debug(`Could not look up this computer's name: ${messageOf(error)}`); // Offline: as last seen
+        }
     }
 
     private oneAtATime<T>(work: () => Promise<T>): Promise<T> {
@@ -373,25 +471,25 @@ export class BackupFolders {
         const names = new Set<string>();
         const spare: Array<{ uid: string; rootFolderUid: string }> = [];
         for await (const device of sdk.iterateDevices()) {
-            if (known && device.uid === known.uid) {
-                return known;
-            }
             const name = device.name.ok ? device.name.value : '';
+            if (known && device.uid === known.uid) {
+                return { ...known, name: name || known.name };
+            }
             names.add(name);
             if (name === hostname && device.type === DeviceType.Linux) {
                 spare.push(device);
             }
         }
-        const use = ({ uid, rootFolderUid }: { uid: string; rootFolderUid: string }) => ({ uid, rootFolderUid, accountRoot });
+        const use = ({ uid, rootFolderUid }: { uid: string; rootFolderUid: string }, name: string) => ({ uid, rootFolderUid, accountRoot, name });
         for (const device of spare) {
             if ((await listFolderChildren(sdk, device.rootFolderUid)).length === 0) {
-                return use(device);
+                return use(device, hostname);
             }
         }
         const name = numbered(hostname, (candidate) => !names.has(candidate));
         const made = await sdk.createDevice(name, DeviceType.Linux);
         stateDb.logActivity({ action: 'sync', localRelPath: '/', details: `Added this computer to Proton Drive as ${name}` });
-        return use(made);
+        return use(made, name);
     }
 
     // The folder under this computer that a local folder syncs with: the one of its name, merging with what is in it,

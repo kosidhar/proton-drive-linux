@@ -50,8 +50,21 @@ describe('the sync engine on a backed-up folder', () => {
         });
     });
 
+    // Until no pass runs, nor one queued behind it: the status can say more than 'syncing' while one ends
+    const quiet = async () => {
+        const passes = engine as unknown as { reconcileRunning: boolean };
+        for (let i = 0; i < 1000 && passes.reconcileRunning; i += 1) await Bun.sleep(5);
+    };
+    // The pass a choice starts by itself is over, and one more after it
+    const passed = async () => {
+        await quiet();
+        await engine.reconcileNow();
+        await quiet();
+    };
+
     afterEach(async () => {
         await engine.stop();
+        await quiet();
         records.close();
         app.close();
         await rm(tempDir, { recursive: true, force: true });
@@ -140,6 +153,73 @@ describe('the sync engine on a backed-up folder', () => {
         await engine.reconcileNow();
         expect(drive.calls.trashed).toEqual([]);
         expect(engine.getStatus().filesMissing?.names).toEqual(['b.txt']);
+    });
+
+    // Synced, then back with only a.txt: b.txt and Sub are held as missing
+    const partlyBack = async () => {
+        await mkdir(path.join(docs, 'Sub'));
+        for (const name of ['a.txt', 'b.txt', 'Sub/c.txt']) await writeFile(path.join(docs, name), name);
+        await engine.start();
+        await rename(docs, `${docs}-away`);
+        await engine.reconcileNow();
+        await mkdir(docs);
+        await writeFile(path.join(docs, 'a.txt'), 'a.txt');
+        await engine.reconcileNow();
+        await engine.reconcileNow();
+        const missing = engine.getStatus().filesMissing!;
+        expect([...missing.names].sort()).toEqual(['Sub', 'b.txt']);
+        return { root: missing.root, names: missing.names };
+    };
+
+    test('what is missing once back can be downloaded again, with nothing trashed', async () => {
+        const missing = await partlyBack();
+        await expect(engine.downloadFilesMissing({ ...missing, names: ['b.txt'] })).rejects.toThrow('nothing was changed');
+        await engine.downloadFilesMissing(missing);
+        await passed();
+        expect(engine.getStatus()).toMatchObject({ state: 'idle', filesMissing: null });
+        expect(await readFile(path.join(docs, 'b.txt'), 'utf8')).toBe('b.txt');
+        expect(await readFile(path.join(docs, 'Sub/c.txt'), 'utf8')).toBe('Sub/c.txt');
+        expect(drive.calls.trashed).toEqual([]);
+    });
+
+    test('what is missing once back goes to the cloud trash when it was deleted on purpose', async () => {
+        const missing = await partlyBack();
+        const uids = missing.names.map((name) => records.getItemByPath(name)!.nodeUid);
+        await engine.confirmFilesMissingDeleted(missing);
+        await passed();
+        expect(drive.calls.trashed.flat().sort()).toEqual(uids.sort());
+        expect(engine.getStatus()).toMatchObject({ state: 'idle', filesMissing: null });
+    });
+
+    test('deletes confirmed are not trashed once the cloud folder was moved elsewhere', async () => {
+        const missing = await partlyBack();
+        // As the pass that takes them looks up the first one, not told yet
+        const sdk = drive.sdk as unknown as { iterateFolderChildren: (parent: { uid: string }) => AsyncGenerator };
+        const listing = sdk.iterateFolderChildren;
+        sdk.iterateFolderChildren = async function* (parent) {
+            cloud = gone;
+            yield* listing(parent);
+        };
+        await engine.confirmFilesMissingDeleted(missing);
+        await passed();
+        expect(drive.calls.trashed).toEqual([]);
+        expect(records.getItemByPath('b.txt')).not.toBeNull();
+        expect(engine.getStatus()).toMatchObject({ state: 'error', lastError: gone.message });
+    });
+
+    test('nor those of them a pass did not get to by walking, which it takes by their records', async () => {
+        const missing = await partlyBack();
+        const walk = engine as unknown as { reconcileDirectoryIncremental?: () => Promise<void> };
+        walk.reconcileDirectoryIncremental = async () => void (cloud = gone); // Reaches none of them; not told yet
+        await engine.confirmFilesMissingDeleted(missing);
+        await passed();
+        expect(drive.calls.trashed).toEqual([]);
+        expect(records.getItemByPath('b.txt')).not.toBeNull();
+        delete walk.reconcileDirectoryIncremental;
+        cloud = null; // Moved back: what was confirmed goes now
+        await passed();
+        expect(drive.calls.trashed.flat()).toHaveLength(2);
+        expect(records.getItemByPath('b.txt')).toBeNull();
     });
 
     test('a disk not mounted, told while a pass runs, trashes nothing', async () => {
