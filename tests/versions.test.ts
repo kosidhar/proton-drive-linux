@@ -13,6 +13,7 @@ import { ProtonDriveSyncEngine } from '../src/sync/syncEngine';
 import { SyncStateDatabase } from '../src/sync/syncStateDb';
 import { roomyDisk, uploadAtOnce } from './helpers/engineOptions';
 import { makeMockDrive } from './helpers/mockDrive';
+import { clockDate } from './helpers/clockDate';
 
 // A file's earlier versions: listed, restored and saved as a copy (#733)
 describe.each(['plain', 'virtual'] as const)('version history, %s layout', (layout) => {
@@ -410,7 +411,7 @@ describe.each(['plain', 'virtual'] as const)('version history, %s layout', (layo
     });
 
     test('names a copy after its version, within what a file name may be', () => {
-        const when = new Date(2026, 10, 2, 9, 5);
+        const when = clockDate(2026, 10, 2, 9, 5);
         expect(formatVersionCopyName('report.pdf', when)).toBe('report (version of 2 Nov 2026 09-05).pdf');
         expect(formatVersionCopyName('Makefile', when, 2)).toBe('Makefile (version of 2 Nov 2026 09-05)-2');
         expect(Buffer.byteLength(formatVersionCopyName(`${'é'.repeat(125)}.pdf`, when, 1))).toBeLessThanOrEqual(255);

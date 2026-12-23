@@ -47,6 +47,7 @@ import { localFiles } from './helpers/localFiles';
 import { makeMockDrive } from './helpers/mockDrive';
 import { makeMockNode } from './helpers/mockNodes';
 import { roomyDisk, uploadAtOnce } from './helpers/engineOptions';
+import { clockDate } from './helpers/clockDate';
 
 // What an engine can be given beyond its SDK, events, auth, database and logger
 type EngineOptions = NonNullable<ConstructorParameters<typeof ProtonDriveSyncEngine>[5]>;
@@ -103,7 +104,7 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
 
     // #300: what Put back keeps a cut-short file under, beside Proton Drive's version
     test('formats the name of a file not fully written as a conflict copy is named, within 255 bytes', () => {
-        const when = new Date(2026, 10, 16, 9, 5, 7);
+        const when = clockDate(2026, 10, 16, 9, 5, 7);
         expect(formatNotFullyWrittenName('report.pdf', when, 'my laptop!')).toBe('report (not fully written 2026-11-16 09-05-07 mylaptop).pdf');
         expect(formatNotFullyWrittenName('report.pdf', when, 'host', 2)).toBe('report (not fully written 2026-11-16 09-05-07 host)-2.pdf');
         expect(formatNotFullyWrittenName('.bashrc', when, 'host')).toBe('.bashrc (not fully written 2026-11-16 09-05-07 host)');
@@ -123,7 +124,7 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
 
     // #330: conflict copy names must also stay within Linux's 255-byte NAME_MAX
     test('trims long conflict copy names within 255 bytes while keeping the mark, extension, and clash suffix', async () => {
-        const when = new Date(2026, 10, 16, 9, 5, 7);
+        const when = clockDate(2026, 10, 16, 9, 5, 7);
         for (const long of [`${'a'.repeat(246)}.txt`, `${'é'.repeat(123)}.txt`, `${'😀'.repeat(61)}.txt`]) {
             const name = formatConflictFileName(long, when, 'host', 12);
             expect(Buffer.byteLength(name)).toBeLessThanOrEqual(255);

@@ -26,6 +26,7 @@ pre-release.
 - **Copy Link**'s refusal for an older link now points to **Share…** instead of `drive.proton.me`, and the user guide explains expired and older-link refusals (#223).
 - A file or folder whose name Proton Drive can't decrypt is no longer renamed on this computer to its internal ID: it's kept as it is, waiting on Home like a copy after a rename to a name this computer can't use, and syncs again once its name decrypts (#697).
 - Log masking now hides every email address in a line or URL (including UTF-8 URL-encoded ones) and masks addresses in Share error messages, stops masking `@2x` image file names, and Share's invite check matches the same address rules (#219).
+- Times in the names of saved versions and conflict copies, in `protondrive versions` and in the desktop trash follow the system's time zone rules. They could be an hour off where the rules changed recently.
 
 ## [0.2.0] - 2026-12-07
 
