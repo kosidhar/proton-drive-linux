@@ -259,7 +259,8 @@ describe('the upload queue of edits of shared items (#635)', () => {
         const e = editing();
         e.nodes.set('uid-q1', null);
         await save(e, Q1, 'rescued');
-        await until(() => e.inDownloads().length === 1);
+        await until(() => e.notices.length === 1 && e.edits.pending().length === 0); // Both come after the file
+        expect(e.inDownloads()).toHaveLength(1);
         expect(readFileSync(join(e.downloads, 'q1.txt'), 'utf8')).toBe('rescued');
         expect(e.notices[0]).toContain('Downloads');
         expect(e.edits.pending()).toEqual([]);
