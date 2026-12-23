@@ -21,6 +21,7 @@ class OverlayModel : public QObject {
 public:
     static constexpr int kCacheFolders = 256;   // folders whose states are kept, least recently used first out
     static constexpr int kTrackLimit = 20000;   // items kept current, least recently asked first out
+    static constexpr int kElsewhereLimit = 2000;  // items outside every folder shown, first asked first out
     static constexpr int kRootRetryMaxMs = 60000;  // the longest wait between root asks while the daemon is away
     static constexpr int kMaxRequests = 8;      // states requests out at once (each is a socket in Dolphin's process)
 
@@ -60,7 +61,19 @@ private:
         QStringList overlays;
     };
 
-    bool rootVisible() const { return m_rootKnown && !m_hidden; }
+    struct Top {
+        QString dir;
+        QString prefix;  // dir with a trailing '/'
+        bool operator==(const Top &other) const { return dir == other.dir; }
+    };
+
+    bool inDrive(const QString &folder) const;
+    bool inBackup(const QString &folder) const;
+    // Whether the daemon has states for the folder: in the drive while it can be seen, or in a backed-up folder
+    bool shows(const QString &folder) const { return m_rootKnown && ((!m_hidden && inDrive(folder)) || inBackup(folder)); }
+    bool anyAsked() const { return !m_tracked.isEmpty() || !m_elsewhere.isEmpty(); }
+    void rememberElsewhere(const QString &path);
+    void trackShownNow();
     void askRoot();
     void onRoot(quint64 generation, const std::optional<QJsonDocument> &body, int status);
     void refreshTracked();
@@ -85,6 +98,7 @@ private:
     bool m_hidden = false;  // a virtual drive that isn't mounted: what is at its path isn't the drive
     QString m_syncDir;
     QString m_drivePrefix;  // m_syncDir with a trailing '/'
+    QList<Top> m_backups;   // the backed-up folders (#514), shown whether the drive is mounted or not
     bool m_rootAsking = false;
     QTimer m_rootRetry;
     int m_rootDelay = 0;  // the wait before the next ask after a failure: rootRetryMs, doubling to kRootRetryMaxMs
@@ -100,4 +114,8 @@ private:
 
     QHash<QString, QHash<QString, Item>> m_tracked;  // folder -> item name -> item
     Age m_ages;
+
+    // Items asked about outside every folder shown: one may be backed up next, with its window open
+    std::deque<QString> m_elsewhereAge;
+    QSet<QString> m_elsewhere;
 };

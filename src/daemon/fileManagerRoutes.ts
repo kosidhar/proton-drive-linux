@@ -6,17 +6,30 @@ import type { FolderStates } from '../sync/syncEngine';
 // The file manager extension's routes, on the user-only control socket. All of them only read: changing what is on
 // this computer stays with POST /availability.
 //
-// GET /fm/root: { syncDir, mode, mounted }, where Files shows the drive.
+// GET /fm/root: { syncDir, mode, mounted, backups }, where Files shows the drive, and the paths of the backed-up folders
+//   (#514), which are shown as the drive's are.
 // GET /fm/states?path=<absolute folder path>: { path, self, children } (see ProtonDriveSyncEngine.itemStates); 404
-//   { error, code: 'ENOENT' } for a path outside the drive, or one that isn't a folder of it.
-// GET /fm/events: newline-delimited JSON, one object a line: first { type: 'hello', syncDir, mode }, then
-//   { type: 'changed', paths, subtrees } (absolute paths), { type: 'reset', syncDir, mode } when everything may have
-//   changed, and { type: 'ping' } every 30 s. A reader that falls behind is sent a reset and dropped; it reconnects.
+//   { error, code: 'ENOENT' } for a path outside all of them, or one that isn't a folder of theirs.
+// GET /fm/events: newline-delimited JSON, one object a line: first { type: 'hello', syncDir, mode, backups }, then
+//   { type: 'changed', paths, subtrees } (absolute paths), { type: 'reset', syncDir, mode, backups } when everything may
+//   have changed, a backed-up folder added or removed included, and { type: 'ping' } every 30 s. A reader that falls behind
+//   is sent a reset and dropped; it reconnects.
 
 export interface FileManagerSource {
     root(): { syncDir: string; mode: 'virtual' | 'plain'; mounted: boolean };
     states(relPath: string): FolderStates | null;
     events: Pick<StateEvents, 'subscribe'>;
+    backups?: FileManagerBackups;
+}
+
+// The backed-up folders (see BackupFolders): those that run, and when they change
+export interface FileManagerBackups {
+    folders(): Array<{ path: string; engine: { itemStates(relPath: string): FolderStates | null; stateEvents: Pick<StateEvents, 'subscribe'> } }>;
+    onChange(listener: () => void): () => void;
+}
+
+function shownRoots(source: FileManagerSource) {
+    return { ...source.root(), backups: (source.backups?.folders() ?? []).map(({ path }) => path) };
 }
 
 export const FM_ROUTES: readonly string[] = ['/fm/root', '/fm/states', '/fm/events'];
@@ -63,7 +76,8 @@ export interface LineSink {
 
 export class EventFeed {
     private closed = false;
-    private unsubscribe: (() => void) | null = null;
+    private unsubscribe: Array<() => void> = [];
+    private unsubscribeBackups: Array<() => void> = [];
     private ping: ReturnType<typeof setInterval> | null = null;
 
     constructor(
@@ -71,12 +85,20 @@ export class EventFeed {
         private readonly source: FileManagerSource,
         opts: { pingMs?: number } = {},
     ) {
-        const { syncDir, mode } = source.root();
-        this.send({ type: 'hello', syncDir, mode });
+        this.send(this.rootLine('hello'));
         if (this.closed) {
             return; // the hello couldn't be sent: nothing to subscribe for, and nothing left for stop() to undo
         }
-        this.unsubscribe = source.events.subscribe((change) => this.onChange(change));
+        this.unsubscribe.push(source.events.subscribe((change) => this.onChange(change, () => source.root().syncDir)));
+        if (source.backups) {
+            this.unsubscribe.push(
+                source.backups.onChange(() => {
+                    this.followBackups();
+                    this.onChange('reset', () => '');
+                }),
+            );
+            this.followBackups();
+        }
         const pingMs = opts.pingMs ?? PING_MS;
         if (pingMs > 0) {
             this.ping = setInterval(() => this.send({ type: 'ping' }), pingMs);
@@ -87,31 +109,44 @@ export class EventFeed {
         return this.closed;
     }
 
+    private rootLine(type: 'hello' | 'reset'): Record<string, unknown> {
+        const { syncDir, mode, backups } = shownRoots(this.source);
+        return { type, syncDir, mode, backups };
+    }
+
+    private followBackups(): void {
+        this.unsubscribeBackups.splice(0).forEach((stop) => stop());
+        for (const { path, engine } of this.source.backups?.folders() ?? []) {
+            this.unsubscribeBackups.push(engine.stateEvents.subscribe((change) => this.onChange(change, () => path)));
+        }
+    }
+
     stop(): void {
         if (this.closed) {
             return;
         }
         this.closed = true;
-        this.unsubscribe?.();
-        this.unsubscribe = null;
+        [...this.unsubscribe.splice(0), ...this.unsubscribeBackups.splice(0)].forEach((stop) => stop());
         if (this.ping) {
             clearInterval(this.ping);
             this.ping = null;
         }
     }
 
-    private onChange(change: StateChange | 'reset'): void {
+    // rootOf: the folder the change's paths are in
+    private onChange(change: StateChange | 'reset', rootOf: () => string): void {
         let event: Record<string, unknown>;
         try {
-            const { syncDir, mode } = this.source.root();
-            event =
-                change === 'reset'
-                    ? { type: 'reset', syncDir, mode }
-                    : {
-                          type: 'changed',
-                          paths: change.paths.map((p) => absolute(syncDir, p)),
-                          subtrees: change.subtrees.map((p) => absolute(syncDir, p)),
-                      };
+            if (change === 'reset') {
+                event = this.rootLine('reset');
+            } else {
+                const root = rootOf();
+                event = {
+                    type: 'changed',
+                    paths: change.paths.map((p) => absolute(root, p)),
+                    subtrees: change.subtrees.map((p) => absolute(root, p)),
+                };
+            }
         } catch {
             // This feed can't say what changed: it ends (the reader reconnects and starts over), and the failure stays
             // here, never reaching whoever made the change or the other feeds (#128)
@@ -137,8 +172,7 @@ export class EventFeed {
         }
         try {
             if ((this.sink.desiredSize ?? 0) <= 0) {
-                const { syncDir, mode } = this.source.root();
-                this.sink.enqueue(`${JSON.stringify({ type: 'reset', syncDir, mode })}\n`);
+                this.sink.enqueue(`${JSON.stringify(this.rootLine('reset'))}\n`);
                 this.end();
                 return;
             }
@@ -154,12 +188,11 @@ export class EventFeed {
 // the same name. The daemon resets the file managers' states as the drive mounts or unmounts (onMountedChange).
 export function statesOnlyWhileMounted(source: FileManagerSource): FileManagerSource {
     return {
-        root: () => source.root(),
+        ...source,
         states: (relPath) => {
             const { mode, mounted } = source.root();
             return mode === 'virtual' && !mounted ? null : source.states(relPath);
         },
-        events: source.events,
     };
 }
 
@@ -171,18 +204,19 @@ export function fileManagerRoute(req: Request, url: URL, source: FileManagerSour
         return Response.json({ error: 'Not found' }, { status: 404 });
     }
     if (url.pathname === '/fm/root') {
-        return Response.json(source.root());
+        return Response.json(shownRoots(source));
     }
     if (url.pathname === '/fm/states') {
         const fullPath = url.searchParams.get('path');
         if (!fullPath || !path.isAbsolute(fullPath)) {
             return Response.json({ error: 'path must be an absolute folder path', code: 'EINVAL' }, { status: 400 });
         }
-        const rel = driveRelPath(source.root().syncDir, fullPath);
+        const backup = source.backups?.folders().find((folder) => driveRelPath(folder.path, fullPath) !== null);
+        const rel = driveRelPath(backup?.path ?? source.root().syncDir, fullPath);
         if (rel === null) {
             return notFound(`Not in Proton Drive: ${fullPath}`);
         }
-        const states = source.states(rel);
+        const states = backup ? backup.engine.itemStates(rel) : source.states(rel);
         if (!states) {
             return notFound(`Not a folder in Proton Drive: ${fullPath}`);
         }

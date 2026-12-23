@@ -37,6 +37,8 @@ downloaded, online only, or syncing.</sub>
 - **It never deletes or overwrites anything in your Proton Drive** unless you deleted or changed it yourself. When it's
   unsure, it keeps both copies.
 - **Conflicts** are kept as copies, side by side.
+- **Other folders** too: back up `~/Documents`, say, under this computer in Proton Drive's **Computers**, synced both
+  ways.
 
 **An app and a tray menu**
 - **Home:** whether you're in sync, and what needs you.
@@ -136,9 +138,7 @@ change goes through those tests and a review.
 **Not there yet:**
 - version history ([#515](https://github.com/kosidhar/proton-drive-linux/issues/515));
 - streaming large files ([#516](https://github.com/kosidhar/proton-drive-linux/issues/516));
-- backing up other folders as a computer ([#514](https://github.com/kosidhar/proton-drive-linux/issues/514));
-- an ARM build;
-- shared items in the drive itself.
+- an ARM build.
 
 The [open issues](https://github.com/kosidhar/proton-drive-linux/issues) list the rest.
 

@@ -734,5 +734,66 @@ class AppImageTest(unittest.TestCase):
         self.assertEqual(provider.get_file_items(None, [FakeFile(f"{ROOT}/Docs/a.txt")]), [])
 
 
+class BackedUpFolders(unittest.TestCase):
+    """#718: items in backed-up folders (#514) get the drive's emblems, and none of its actions: they always stay here."""
+
+    DOCS = "/home/u/Documents"
+
+    def setUp(self):
+        HELD.clear()
+        query = states_query(self.DOCS)
+        self.h = Harness({query: {"self": None, "children": {"a.txt": {"availability": "pinned", "transfer": "syncing"}}}})
+
+    def shown(self, path):
+        file = FakeFile(path)
+        self.h.files.file_info(file)
+        self.h.release()
+        return file.emblems
+
+    def test_items_get_emblems_once_the_folder_is_known(self):
+        self.assertEqual(self.shown(f"{self.DOCS}/a.txt"), [])
+        self.assertEqual(self.h.requests, [])
+        self.h.files.on_event({"type": "hello", "syncDir": ROOT, "mode": "virtual", "backups": [self.DOCS]})
+        self.assertEqual(self.shown(f"{self.DOCS}/a.txt"), [ext.SYNCING_EMBLEM])
+        self.assertEqual(self.shown(self.DOCS), [])  # as for the drive itself
+        self.assertEqual(self.shown("/home/u/Documents-old/a.txt"), [])
+
+    def test_the_answer_about_the_root_names_them_too(self):
+        h = self.h = Harness({**self.h.answers, "/fm/root": {"syncDir": ROOT, "mode": "plain", "mounted": False, "backups": [self.DOCS]}}, root=None)
+        h.files.ask_root()
+        h.release()
+        self.assertEqual(self.shown(f"{self.DOCS}/a.txt"), [ext.SYNCING_EMBLEM])
+
+    def test_a_folder_no_longer_backed_up_loses_its_emblems(self):
+        self.h.files.on_event({"type": "hello", "syncDir": ROOT, "mode": "virtual", "backups": [self.DOCS]})
+        file = FakeFile(f"{self.DOCS}/a.txt")
+        self.h.files.file_info(file)
+        self.h.release()
+        self.assertEqual(file.emblems, [ext.SYNCING_EMBLEM])
+        self.h.files.on_event({"type": "reset", "syncDir": ROOT, "mode": "virtual", "backups": []})
+        self.assertEqual(file.invalidated, 1)
+        self.assertEqual(self.shown(f"{self.DOCS}/a.txt"), [])
+
+    def test_a_folder_open_as_it_is_added_gets_its_emblems(self):
+        file, other = FakeFile(f"{self.DOCS}/a.txt"), FakeFile("/home/u/Music/a.ogg")
+        for each in (file, other):
+            self.h.files.file_info(each)
+        self.h.files.on_event({"type": "reset", "syncDir": ROOT, "mode": "virtual", "backups": [self.DOCS]})
+        self.assertEqual((file.invalidated, other.invalidated), (1, 0))  # Asked about again, now that it is known
+        for i in range(ext.ELSEWHERE_LIMIT + 5):
+            self.h.files.file_info(FakeFile(f"/home/u/Pictures/{i}.jpg"))
+        self.assertEqual(len(self.h.files.elsewhere.paths), ext.ELSEWHERE_LIMIT)
+
+    def test_a_daemon_that_says_nothing_of_them_or_nonsense(self):
+        for backups in (None, "x", [1, None]):
+            self.h.files.on_event({"type": "hello", "syncDir": ROOT, "mode": "virtual", "backups": backups})
+            self.assertEqual(self.shown(f"{self.DOCS}/a.txt"), [])
+
+    def test_the_menu_offers_nothing_there(self):
+        self.h.files.on_event({"type": "hello", "syncDir": ROOT, "mode": "virtual", "backups": [self.DOCS]})
+        self.assertEqual(self.h.files.selection([f"{self.DOCS}/a.txt"]), "outside")
+        self.assertEqual(self.h.files.selection([f"{ROOT}/b.txt", f"{self.DOCS}/a.txt"]), "outside")
+
+
 if __name__ == "__main__":
     unittest.main()

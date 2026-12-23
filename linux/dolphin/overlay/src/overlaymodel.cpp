@@ -5,6 +5,7 @@
 #include "paths.h"
 
 #include <QDir>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QPointer>
 #include <algorithm>
@@ -38,7 +39,8 @@ OverlayModel::OverlayModel(DaemonClient *client, Timings timings, QObject *paren
     : QObject(parent), m_client(client), m_t(std::move(timings)), m_rootDelay(m_t.rootRetryMs) {
     m_rootRetry.setSingleShot(true);
     connect(&m_rootRetry, &QTimer::timeout, this, [this] {
-        if (!m_tracked.isEmpty() && (!rootVisible() || m_virtual)) askRoot();
+        // Items elsewhere only wait to hear which folders are shown, not for the drive to be mounted
+        if (m_rootKnown ? !m_tracked.isEmpty() && (m_hidden || m_virtual) : anyAsked()) askRoot();
     });
     connect(m_client, &DaemonClient::changed, this, &OverlayModel::onChanged);
     connect(m_client, &DaemonClient::reset, this, &OverlayModel::onReset);
@@ -52,16 +54,21 @@ QStringList OverlayModel::overlaysFor(const QString &localPath) {
         askRoot();
         return {};
     }
-    const auto split = splitInDrive(m_syncDir, localPath);
-    if (!split) return {};
+    auto split = splitInDrive(m_syncDir, localPath);
+    const bool ofDrive = split.has_value();
+    for (auto backup = m_backups.cbegin(); !split && backup != m_backups.cend(); ++backup) split = splitInDrive(backup->dir, localPath);
+    if (!split) {
+        rememberElsewhere(localPath);
+        return {};
+    }
     const QString &folder = split->parent;
     const QString &name = split->name;
-    if (m_hidden) {
+    if (ofDrive && m_hidden) {
         track(folder, name, QString());
         askRoot();  // mounting sends no event: the root is checked again
         return {};
     }
-    if (m_virtual) askRoot();  // ejecting sends no event either: the root is checked again every rootRetryMs
+    if (ofDrive && m_virtual) askRoot();  // ejecting sends no event either: the root is checked again every rootRetryMs
     QString emblem;
     bool fresh = false;
     const auto entry = m_cache.find(folder);
@@ -92,7 +99,7 @@ void OverlayModel::askRoot() {
 void OverlayModel::onRoot(quint64 generation, const std::optional<QJsonDocument> &body, int status) {
     m_rootAsking = false;
     if (generation != m_generation) {  // a reset came meanwhile: this answer may be older than it
-        if (!m_tracked.isEmpty()) askRoot();
+        if (anyAsked()) askRoot();
         return;
     }
     const QJsonObject root = body && status == 200 ? body->object() : QJsonObject();
@@ -109,35 +116,76 @@ void OverlayModel::onRoot(quint64 generation, const std::optional<QJsonDocument>
     const bool hidden = isVirtual && !root.value(QStringLiteral("mounted")).toBool();
     if (isVirtual) m_rootRetry.start(m_t.rootRetryMs);
     m_virtual = isVirtual;
-    if (m_rootKnown && clean == m_syncDir && hidden == m_hidden) return;
+    QList<Top> backups;
+    const QJsonArray named = root.value(QStringLiteral("backups")).toArray();
+    for (const QJsonValue &value : named) {
+        const QString dir = value.toString();
+        if (QDir::isAbsolutePath(dir)) backups << Top{QDir::cleanPath(dir), prefixOf(QDir::cleanPath(dir))};
+    }
+    if (m_rootKnown && clean == m_syncDir && hidden == m_hidden && backups == m_backups) return;
     qCDebug(overlayLog) << "The drive is at" << clean << (hidden ? "(not mounted)" : "");
     m_rootKnown = true;
     m_syncDir = clean;
     m_drivePrefix = prefixOf(clean);
     m_hidden = hidden;
+    m_backups = backups;
     m_cache.clear();
     if (hidden) {  // answers still on their way are from when it was mounted
         ++m_generation;
         for (const QString &queued : m_queue) m_pending.remove(queued);
         m_queue.clear();
     }
+    trackShownNow();
     refreshTracked();
 }
 
-// Brings the items Dolphin asked about in line with a new root: those outside it lose their emblem and stop being
-// followed, those inside it are fetched again (or lose their emblem while the drive isn't mounted)
+bool OverlayModel::inDrive(const QString &folder) const { return within(folder, m_syncDir, m_drivePrefix); }
+
+bool OverlayModel::inBackup(const QString &folder) const {
+    return std::any_of(m_backups.cbegin(), m_backups.cend(), [&](const Top &backup) { return within(folder, backup.dir, backup.prefix); });
+}
+
+void OverlayModel::rememberElsewhere(const QString &path) {
+    if (!QDir::isAbsolutePath(path) || m_elsewhere.contains(path)) return;
+    m_elsewhere.insert(path);
+    m_elsewhereAge.push_back(path);
+    if (m_elsewhereAge.size() <= static_cast<size_t>(kElsewhereLimit)) return;
+    m_elsewhere.remove(m_elsewhereAge.front());
+    m_elsewhereAge.pop_front();
+}
+
+// Follows the items asked about before the folder they are in was one shown
+void OverlayModel::trackShownNow() {
+    std::deque<QString> left;
+    for (const QString &path : m_elsewhereAge) {
+        const auto split = splitInDrive(QStringLiteral("/"), path);
+        if (split && (inDrive(split->parent) || inBackup(split->parent))) {
+            m_elsewhere.remove(path);
+            track(split->parent, split->name, QString());
+        } else {
+            left.push_back(path);
+        }
+    }
+    m_elsewhereAge.swap(left);
+}
+
+// Brings the items Dolphin asked about in line with a new root: those outside it and the backed-up folders lose their
+// emblem and stop being followed, the others are fetched again (or lose their emblem while the drive isn't mounted)
 void OverlayModel::refreshTracked() {
     QList<Emit> emits;
     QStringList toFetch;
     for (auto folder = m_tracked.begin(); folder != m_tracked.end();) {
-        const bool inDrive = within(folder.key(), m_syncDir, m_drivePrefix);
-        if (!inDrive || m_hidden) takeAway(folder.key(), *folder, emits);
-        if (!inDrive) {
-            for (const Item &item : std::as_const(*folder)) m_ages.erase(item.age);
+        const bool shown = shows(folder.key());
+        if (!shown) takeAway(folder.key(), *folder, emits);
+        if (!shown && !inDrive(folder.key())) {
+            for (auto item = folder->begin(); item != folder->end(); ++item) {
+                m_ages.erase(item->age);
+                rememberElsewhere(pathOf(folder.key(), item.key()));
+            }
             folder = m_tracked.erase(folder);
             continue;
         }
-        if (!m_hidden) toFetch << folder.key();
+        if (shown) toFetch << folder.key();
         ++folder;
     }
     for (const QString &folder : std::as_const(toFetch)) fetch(folder);
@@ -185,7 +233,7 @@ void OverlayModel::takeAway(const QString &folder, QHash<QString, Item> &items, 
 // --- folder states ---
 
 void OverlayModel::fetch(const QString &folder) {
-    if (!rootVisible() || !within(folder, m_syncDir, m_drivePrefix) || m_pending.contains(folder)) return;
+    if (!shows(folder) || m_pending.contains(folder)) return;
     m_pending.insert(folder, Pending{});
     m_queue.push_back(folder);
     startQueued();
@@ -301,11 +349,12 @@ void OverlayModel::onReset() {
     m_rootDelay = m_t.rootRetryMs;
     m_syncDir.clear();
     m_drivePrefix.clear();
+    m_backups.clear();
     m_rootRetry.stop();
     m_cache.clear();
     for (const QString &folder : m_queue) m_pending.remove(folder);
     m_queue.clear();
-    if (!m_tracked.isEmpty()) askRoot();  // then the items are fetched again
+    if (anyAsked()) askRoot();  // then the items are fetched again
 }
 
 // A stream that was up and is lost means the daemon is down (or can't be heard): items show no emblem, later asks fetch

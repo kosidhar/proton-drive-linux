@@ -602,6 +602,20 @@ describe('backed-up folders', () => {
         await until(() => backups.computer() === 'laptop'); // Asked for by the status, as it is polled
     });
 
+    test('tells the file managers which folders run, and when one is added or removed', async () => {
+        let told = 0;
+        const unfollow = backups.onChange(() => (told += 1));
+        const docs = await folder('Documents');
+        await backups.add(docs);
+        expect([told, backups.folders().map((r) => r.path)]).toEqual([1, [docs]]);
+        expect(backups.folders()[0]!.engine).toBe(backups.engines()[0]!);
+        await backups.remove(docs);
+        expect([told, backups.folders()]).toEqual([2, []]);
+        unfollow();
+        await backups.add(docs);
+        expect(told).toBe(2);
+    });
+
     test('pauses with the app', async () => {
         const docs = await folder('Documents', { 'a.txt': 'a' });
         await backups.add(docs);
