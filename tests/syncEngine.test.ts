@@ -4207,12 +4207,15 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
                     const real = sdk.getFileUploader.bind(sdk);
                     let release!: () => void;
                     const held = new Promise<void>((resolve) => (release = resolve));
+                    let asked!: () => void;
+                    const uploading = new Promise<void>((resolve) => (asked = resolve));
                     sdk.getFileUploader = async (...args: unknown[]) => {
+                        asked();
                         await held;
                         return real(...args);
                     };
                     const looking = d.advance(2000);
-                    await Bun.sleep(20);
+                    await uploading; // However busy the computer is
                     await d.engine.stop(); // never waits for it (holdForMove does, within its timeout)
                     expect(await d.engine.waitForRunningLooks(20)).toBe(false);
                     let done = false;
@@ -4233,12 +4236,15 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
                     const real = sdk.getFileUploader.bind(sdk);
                     let release!: () => void;
                     const held = new Promise<void>((resolve) => (release = resolve));
+                    let asked!: () => void;
+                    const uploading = new Promise<void>((resolve) => (asked = resolve));
                     sdk.getFileUploader = async (...args: unknown[]) => {
+                        asked();
                         await held;
                         return real(...args);
                     };
                     const looking = d.advance(2000);
-                    await Bun.sleep(20);
+                    await uploading; // However busy the computer is
 
                     const outcome = await Promise.race([
                         d.engine.holdForMove({ timeoutMs: 200 }).then(
