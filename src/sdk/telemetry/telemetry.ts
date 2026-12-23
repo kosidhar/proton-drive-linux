@@ -23,7 +23,14 @@ import { SentryLogHandler } from './sentryHandler';
 const APP_LOGGERS = new Set(['cli', 'sync']);
 const RANK: Record<string, number> = { DEBUG: 0, INFO: 1, WARNING: 2, ERROR: 3 };
 
+// What the SDK says of every block of a file read in parts (#516), which it reads without checking its hash: a line for each
+// 4 MB of a film. The first one of a file says it all (#755)
+const UNCHECKED_BLOCK = /^(revision \S+) block \d+: Skipping hash check$/;
+const REMEMBERED_FILES = 100;
+
 class AppLogFilter extends LogFilter {
+    private readonly saidUnchecked = new Set<string>();
+
     constructor(
         private readonly appLevel: LogLevel,
         private readonly sdkLevel: LogLevel,
@@ -33,7 +40,22 @@ class AppLogFilter extends LogFilter {
 
     override filter(log: LogRecord): boolean {
         const level = APP_LOGGERS.has(log.loggerName) ? this.appLevel : this.sdkLevel;
-        return (RANK[log.level] ?? 0) >= (RANK[level] ?? 0);
+        return (RANK[log.level] ?? 0) >= (RANK[level] ?? 0) && !this.repeats(log);
+    }
+
+    private repeats(log: LogRecord): boolean {
+        const file = UNCHECKED_BLOCK.exec(log.message)?.[1];
+        if (file === undefined) {
+            return false;
+        }
+        if (this.saidUnchecked.has(file)) {
+            return true;
+        }
+        if (this.saidUnchecked.size >= REMEMBERED_FILES) {
+            this.saidUnchecked.clear();
+        }
+        this.saidUnchecked.add(file);
+        return false;
     }
 }
 
