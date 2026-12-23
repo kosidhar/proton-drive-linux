@@ -249,9 +249,9 @@ describe('install.sh --user and Dolphin\'s status icons (#593)', () => {
         }
     });
 
-    test("a package's plugin blocks the copy and takes ours back", () => {
-        const dirs = ['usr/lib/x86_64-linux-gnu/qt6/plugins', 'usr/lib64/qt6/plugins', 'usr/lib/qt6/plugins'];
-        for (const d of dirs) {
+    // A test for each folder: every one installs three times, which on a busy computer takes seconds (#754)
+    for (const d of ['usr/lib/x86_64-linux-gnu/qt6/plugins', 'usr/lib64/qt6/plugins', 'usr/lib/qt6/plugins']) {
+        test(`a package's plugin in ${d} blocks the copy and takes ours back`, () => {
             try {
                 const f = build(true);
                 expect(f.run().code).toBe(0);
@@ -271,8 +271,8 @@ describe('install.sh --user and Dolphin\'s status icons (#593)', () => {
             } finally {
                 cleanup();
             }
-        }
-    });
+        });
+    }
 
     test('with Qt older than 6.8 it skips, and takes back an earlier copy (#615)', () => {
         // Qt tags its symbols with the minor version that added them: the plugin needs the Qt_6.8 tag
