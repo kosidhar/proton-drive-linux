@@ -169,7 +169,12 @@ export class SyncStateDatabase {
         return this.db;
     }
 
-    constructor(dbFilePath: string) {
+    // settingsOf: for the records of a backed-up folder (#514): its settings are the app's, read from that database, except
+    // its folder, which is its own, and conflicts, which always keep both versions
+    constructor(
+        dbFilePath: string,
+        private readonly opts: { settingsOf?: Pick<SyncStateDatabase, 'getSettings'> } = {},
+    ) {
         this.db = new Database(dbFilePath, { create: true });
         this.db.run('PRAGMA journal_mode = WAL');
         this.db.run('PRAGMA synchronous = NORMAL');
@@ -372,6 +377,13 @@ export class SyncStateDatabase {
     }
 
     getSettings(): SyncSettings {
+        if (this.opts.settingsOf) {
+            const syncDir = this.getMeta('syncDir');
+            if (!syncDir) {
+                throw new Error('The records of a backed-up folder name no folder'); // Never the Proton Drive folder's
+            }
+            return { ...this.opts.settingsOf.getSettings(), syncDir, conflictStrategy: 'keep-both' };
+        }
         const defaultSyncDir = process.env.PROTON_DRIVE_SYNC_DIR || path.join(homedir(), 'ProtonDrive');
         const rows = this.db.query('SELECT key, value FROM settings').all() as Array<{ key: string; value: string }>;
         const map = new Map(rows.map((r) => [r.key, r.value]));
@@ -405,6 +417,9 @@ export class SyncStateDatabase {
     // Writes only the settings given, so a value stored as it is (see getSettings) is never rewritten by a save of another;
     // answers all of them
     updateSettings(partial: Partial<SyncSettings>): SyncSettings {
+        if (this.opts.settingsOf) {
+            throw new Error("A backed-up folder's settings are the app's: they are changed there");
+        }
         const current = this.getSettings();
         const next: SyncSettings = { ...current, ...partial };
         const upsert = this.db.query('INSERT OR REPLACE INTO settings (key, value) VALUES ($key, $value)');
