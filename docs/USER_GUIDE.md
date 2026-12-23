@@ -65,6 +65,9 @@ The icons update by themselves within a couple of seconds. They appear in GNOME 
 Dolphin, which also has the right-click menu below: see the
 [README](../README.md#works-best-with).
 
+[Folders you back up](#backing-up-other-folders) show the same icons: a solid green check, as everything in them is always
+here, sync arrows, or a warning.
+
 **After installing or upgrading,** restart Files once (`nautilus -q`) so it loads the new extension.
 
 ## The right-click menu
@@ -91,6 +94,10 @@ In Files and Nemo these are in the menu itself, and only for items in Proton Dri
 only, so it is in every right-click menu, and outside Proton Drive the actions say **Not in Proton Drive**. Dolphin has
 no window for results, so what happened (done, refused, kept, or that Proton Drive isn't running) is shown as a desktop
 notification, the same words as in Files.
+
+In a [backed-up folder](#backing-up-other-folders) Files and Nemo add nothing to the menu: everything in it is always on
+this computer, and sharing its items from here isn't possible yet
+([#731](https://github.com/kosidhar/proton-drive-linux/issues/731)).
 
 The icons and the right-click actions also work when Proton Drive is a plain folder, for what is on this computer.
 

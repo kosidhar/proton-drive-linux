@@ -33,7 +33,7 @@ export function controlServerOptions(deps: {
     sharedWithMe?: ControlServerOptions['sharedWithMe'];
     shareSignedIn?: ControlServerOptions['shareSignedIn'];
     shareLog?: ControlServerOptions['shareLog'];
-    backups?: BackupSource & Pick<BackupFolders, 'sync'>;
+    backups?: BackupSource & Pick<BackupFolders, 'sync' | 'folders' | 'onChange'>;
     sharedDrive?: ControlServerOptions['sharedDrive'];
     localTopNames?: ControlServerOptions['localTopNames'];
     sharedEdits?: ControlServerOptions['sharedEdits'];
@@ -105,6 +105,7 @@ export function controlServerOptions(deps: {
             },
             states: (relPath) => engine.itemStates(relPath),
             events: engine.stateEvents,
+            backups: deps.backups,
         }),
     };
 }

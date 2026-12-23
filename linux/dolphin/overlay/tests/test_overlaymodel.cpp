@@ -5,6 +5,7 @@
 #include "overlaymodel.h"
 
 #include <QElapsedTimer>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
@@ -16,6 +17,7 @@
 
 namespace {
 const QString kDrive = QStringLiteral("/home/u/ProtonDrive");
+const QString kDocs = QStringLiteral("/home/u/Documents");
 const QString kLocal = QStringLiteral("emblem-protondrive-local");
 const QString kCloud = QStringLiteral("emblem-protondrive-cloud");
 const QString kSyncing = QStringLiteral("emblem-synchronizing");
@@ -42,8 +44,12 @@ QString in(const QString &rel) { return kDrive + QLatin1Char('/') + rel; }
 
 QByteArray statesTarget(const QString &folder) { return "/fm/states?path=" + QUrl::toPercentEncoding(folder, "/"); }
 
-QByteArray rootJson(const QString &syncDir = kDrive, const char *mode = "plain", bool mounted = true) {
-    return QJsonDocument(QJsonObject{{"syncDir", syncDir}, {"mode", QString::fromLatin1(mode)}, {"mounted", mounted}}).toJson(QJsonDocument::Compact);
+QByteArray rootJson(const QString &syncDir = kDrive, const char *mode = "plain", bool mounted = true, const QStringList &backups = {}) {
+    return QJsonDocument(QJsonObject{{"syncDir", syncDir},
+                                     {"mode", QString::fromLatin1(mode)},
+                                     {"mounted", mounted},
+                                     {"backups", QJsonArray::fromStringList(backups)}})
+        .toJson(QJsonDocument::Compact);
 }
 
 QJsonValue state(const char *availability, const char *transfer = nullptr) {
@@ -213,6 +219,81 @@ private Q_SLOTS:
     }
 
     // --- states ---
+// --- backed-up folders (#718) ---
+    void itemsInABackedUpFolderGetTheirEmblemWithTheDriveMountedOrNot_data() {
+        QTest::addColumn<bool>("mounted");
+        QTest::newRow("mounted") << true;
+        QTest::newRow("not mounted") << false;
+    }
+    void itemsInABackedUpFolderGetTheirEmblemWithTheDriveMountedOrNot() {
+        QFETCH(bool, mounted);
+        Rig r;
+        r.d.setReply("/fm/root", rootJson(kDrive, "virtual", mounted, {kDocs}));
+        r.d.setReply(statesTarget(kDocs), statesJson(kDocs, {{"a.txt", state("pinned", "syncing")}}));
+        QCOMPARE(r.model.overlaysFor(kDocs + QStringLiteral("/a.txt")), QStringList());
+        QVERIFY(r.spy.wait(2000));
+        QCOMPARE(r.emittedPath(0), kDocs + QStringLiteral("/a.txt"));
+        QCOMPARE(r.emittedOverlays(0), QStringList{kSyncing});
+        QCOMPARE(r.model.overlaysFor(kDocs + QStringLiteral("/a.txt")), QStringList{kSyncing});
+        // Neither the folder itself, as for the drive, nor one whose name only starts like it
+        QCOMPARE(r.model.overlaysFor(kDocs), QStringList());
+        QCOMPARE(r.model.overlaysFor(kDocs + QStringLiteral("-old/a.txt")), QStringList());
+        QTest::qWait(100);
+        QCOMPARE(statesAsked(r.d), 1);
+    }
+
+    void aFolderOpenAsItIsAddedOrRemovedGetsOrLosesItsEmblems() {
+        Rig r;
+        r.d.setReply("/fm/root", rootJson());
+        r.d.setReply(statesTarget(kDocs), statesJson(kDocs, {{"a.txt", state("downloaded")}}));
+        QVERIFY(streamUp(r));
+        QVERIFY(learnRoot(r));
+        QCOMPARE(r.model.overlaysFor(kDocs + QStringLiteral("/a.txt")), QStringList());
+        QTest::qWait(100);
+        QCOMPARE(asked(r.d, statesTarget(kDocs)), 0);
+
+        r.d.setReply("/fm/root", rootJson(kDrive, "plain", true, {kDocs}));
+        r.d.pushEvent(R"({"type":"reset","syncDir":"/home/u/ProtonDrive","mode":"plain","backups":["/home/u/Documents"]})");
+        QVERIFY(r.spy.wait(2000));
+        QCOMPARE(r.emittedPath(0), kDocs + QStringLiteral("/a.txt"));
+        QCOMPARE(r.emittedOverlays(0), QStringList{kLocal});
+
+        for (const bool again : {false, true}) {  // Removed, then added and removed once more: still followed
+            r.spy.clear();
+            r.d.setReply("/fm/root", again ? rootJson(kDrive, "plain", true, {kDocs}) : rootJson());
+            r.d.pushEvent(R"({"type":"reset","syncDir":"/home/u/ProtonDrive","mode":"plain","backups":[]})");
+            QVERIFY(r.spy.wait(2000));
+            QCOMPARE(r.emittedPath(0), kDocs + QStringLiteral("/a.txt"));
+            QCOMPARE(r.emittedOverlays(0), again ? QStringList{kLocal} : QStringList());
+        }
+    }
+
+    void onlyTheLatestItemsOutsideAreRemembered() {
+        Rig r;
+        r.d.setReply("/fm/root", rootJson());
+        r.d.setReply(statesTarget(kDocs), statesJson(kDocs, {{"first", state("downloaded")}, {"last", state("downloaded")}}));
+        QVERIFY(streamUp(r));
+        QVERIFY(learnRoot(r));
+        r.model.overlaysFor(kDocs + QStringLiteral("/first"));
+        for (int i = 0; i < OverlayModel::kElsewhereLimit - 1; ++i) r.model.overlaysFor(QStringLiteral("/home/u/Pictures/%1.jpg").arg(i));
+        r.model.overlaysFor(kDocs + QStringLiteral("/last"));
+        r.d.setReply("/fm/root", rootJson(kDrive, "plain", true, {kDocs}));
+        r.d.pushEvent(R"({"type":"reset","syncDir":"/home/u/ProtonDrive","mode":"plain","backups":["/home/u/Documents"]})");
+        QVERIFY(r.spy.wait(2000));
+        QTest::qWait(50);
+        QCOMPARE(r.spy.size(), 1);
+        QCOMPARE(r.emittedPath(0), kDocs + QStringLiteral("/last"));
+    }
+
+    void aDaemonThatNamesNoBackedUpFoldersOrNonsense() {
+        Rig r;
+        r.d.setReply("/fm/root", R"({"syncDir":"/home/u/ProtonDrive","mode":"plain","mounted":true,"backups":[1,"relative",null]})");
+        QVERIFY(learnRoot(r));
+        QCOMPARE(r.model.overlaysFor(kDocs + QStringLiteral("/a.txt")), QStringList());
+        QTest::qWait(100);
+        QCOMPARE(statesAsked(r.d), 1);
+    }
+
     void theFirstAskShowsNothingThenTheAnswerIsEmittedAndCached() {
         Rig r;
         r.d.setReply("/fm/root", rootJson());

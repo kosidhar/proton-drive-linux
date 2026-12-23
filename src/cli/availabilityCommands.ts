@@ -1,6 +1,7 @@
 import path from 'node:path';
 
 import { defaultControlSocketPath } from '../daemon/controlServer';
+import { driveRelPath } from '../daemon/fileManagerRoutes';
 import type { AvailabilityAction } from '../sync/syncEngine';
 import { sendDesktopNotification } from '../linux/notifications';
 import { forTerminal } from '../sdk/node';
@@ -97,6 +98,17 @@ async function requestAvailability(action: AvailabilityAction | 'status', relPat
     return { kind: 'ok', body };
 }
 
+/** The folders backed up beside the drive (GET /fm/root); none when the daemon can't say. */
+async function backedUpFolders(socketPath: string): Promise<string[]> {
+    try {
+        const init: RequestInit & { unix: string } = { unix: socketPath };
+        const { backups } = (await (await fetch('http://localhost/fm/root', init)).json()) as { backups?: string[] };
+        return backups ?? [];
+    } catch {
+        return [];
+    }
+}
+
 /** Runs one availability command against the daemon's control socket and returns the exit code. */
 export async function runAvailabilityCommand(
     action: AvailabilityAction | 'status',
@@ -147,6 +159,7 @@ export type Notify = (title: string, body: string) => void;
 export const NOT_RUNNING_TITLE = "Proton Drive isn't running";
 export const NOT_RUNNING_BODY = 'Start Proton Drive, then try again.';
 export const NOT_IN_DRIVE_TITLE = 'Not in Proton Drive';
+export const BACKED_UP_TITLE = 'Always on this computer';
 export const DRIVE_ITSELF_TITLE = "Can't change the drive itself";
 export const DRIVE_ITSELF_BODY = 'Choose files or folders inside Proton Drive, not the drive itself';
 export const DRIVES_OWN_FILES_TITLE = "Can't change Proton Drive's own files";
@@ -191,6 +204,8 @@ export async function runAvailabilityNotify(
     }
     let code = 0;
     const outside: string[] = [];
+    const backedUp: string[] = [];
+    let backups: string[] | null = null;
     const driveItself: string[] = [];
     const ownFiles: string[] = [];
     const failed: Array<{ name: string; message: string }> = [];
@@ -202,7 +217,9 @@ export async function runAvailabilityNotify(
         try {
             relPath = toMyFilesRelPath(input, syncDir);
         } catch {
-            outside.push(name);
+            backups ??= await backedUpFolders(socketPath);
+            const inBackup = path.isAbsolute(input) && backups.some((folder) => driveRelPath(folder, input) !== null);
+            (inBackup ? backedUp : outside).push(name);
             continue;
         }
         // Dolphin offers the menu on the drive folder itself too; never act on the whole drive from a click
@@ -233,6 +250,10 @@ export async function runAvailabilityNotify(
     }
     if (outside.length > 0) {
         notify(NOT_IN_DRIVE_TITLE, `${summarize(outside)} ${outside.length === 1 ? "isn't" : "aren't"} in your Proton Drive folder`);
+        code = 1;
+    }
+    if (backedUp.length > 0) {
+        notify(BACKED_UP_TITLE, `Backed-up folders have no online-only files: nothing was changed for ${summarize(backedUp)}`);
         code = 1;
     }
     if (driveItself.length > 0) {

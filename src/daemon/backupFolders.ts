@@ -114,6 +114,7 @@ export class BackupFolders {
     private stopped = false; // signed out, or signing in, until start(): what an add looked up can be another account's by then
     private signIns = 0; // under way (see signingIn)
     private stops = 0;
+    private readonly listeners = new Set<() => void>();
     private closed = false;
     private computerUid: string | null = null; // this computer in the account signed in to, once looked up
     private computerSet = 0; // how often that was set: a lookup that ends after another change says nothing
@@ -134,6 +135,20 @@ export class BackupFolders {
 
     engines(): ProtonDriveSyncEngine[] {
         return [...this.running.values()].map(({ engine }) => engine);
+    }
+
+    // For the file managers' emblems: the folders that run, and when one is added or removed (see fileManagerRoutes.ts)
+    folders(): Array<{ path: string; engine: ProtonDriveSyncEngine }> {
+        return [...this.running.values()].map(({ folder, engine }) => ({ path: folder.path, engine }));
+    }
+
+    onChange(listener: () => void): () => void {
+        this.listeners.add(listener);
+        return () => this.listeners.delete(listener);
+    }
+
+    private changed(): void {
+        for (const listener of [...this.listeners]) listener();
     }
 
     // Never waited for by the daemon's start: each engine looks its cloud folder up
@@ -272,6 +287,7 @@ export class BackupFolders {
             });
             this.adding = null;
             this.open(folder);
+            this.changed();
             deps.stateDb.logActivity({ action: 'sync', localRelPath: '/', details: `Started backing up ${shown(dir)}` });
             await this.running.get(folder.id)?.engine.start({ backgroundInitialReconcile: true });
             return this.list().find((status) => status.path === dir)!;
@@ -300,6 +316,7 @@ export class BackupFolders {
             });
             this.running.delete(folder.id);
             this.failed.delete(folder.id);
+            this.changed();
             running?.db.close();
             for (const suffix of ['', '-wal', '-shm']) {
                 rmSync(`${this.recordsFile(folder)}${suffix}`, { force: true });

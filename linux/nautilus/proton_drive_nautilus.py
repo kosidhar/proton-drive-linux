@@ -34,6 +34,7 @@ CACHE_FOLDERS = 256
 STALE_WITHOUT_EVENTS = 10.0  # with no change stream, a folder's states are fetched again after this
 ROOT_RETRY = 5.0
 TRACK_LIMIT = 20000
+ELSEWHERE_LIMIT = 2000
 
 EMBLEMS = {
     "pinned": "emblem-protondrive-pinned",
@@ -519,6 +520,9 @@ class FileTracker:
     def all(self):
         return [f for f in (self.get(p) for p in list(self.paths)) if f is not None]
 
+    def forget(self, path):
+        self.paths.pop(path, None)
+
     def clear(self):
         self.paths.clear()
 
@@ -549,12 +553,14 @@ class ProtonDriveFiles:
         self.clock = clock
         self.later = later or (lambda fn, seconds: None)  # later(fn, seconds): fn on the main loop that much later
         self.root = None
+        self.backups = ()  # the backed-up folders (#514): the drive's emblems there, and none of its actions
         self.root_asked_at = None
         self.root_retry_due = False
         self.fetch_failures = {}  # folder -> how many fetches of its states failed in a row
         self.stream_up = False
         self.cache = FolderCache()
         self.tracker = FileTracker(lookup or _lookup_file)  # lookup(path): the item Files has at path now, or None
+        self.elsewhere = FileTracker(lookup or _lookup_file, ELSEWHERE_LIMIT)  # seen outside them all: one may be backed up next
         self.waiting = {}  # folder -> {id(file): file} answered without an emblem, waiting for its states
         self.generation = 0  # bumped by every change, so a fetch that started before it isn't cached
         self.outdated = set()  # folders waiting for states asked for before a change to them (#580)
@@ -570,7 +576,7 @@ class ProtonDriveFiles:
 
         def done(result, error):
             if error is None and isinstance(result, dict) and isinstance(result.get("syncDir"), str):
-                self.set_root(result["syncDir"])
+                self.set_root(result["syncDir"], result.get("backups"))
                 return
             # Not known yet (the daemon starting, say): asked again a little later
             if not self.root_retry_due:
@@ -585,14 +591,24 @@ class ProtonDriveFiles:
             self.root_asked_at = None
             self.ask_root()
 
-    def set_root(self, sync_dir):
-        if sync_dir != self.root:
+    def set_root(self, sync_dir, backups=None):
+        backups = tuple(b for b in backups if isinstance(b, str)) if isinstance(backups, list) else ()
+        if sync_dir != self.root or backups != self.backups:
             self.root = sync_dir
+            self.backups = backups
             # Files asks again about everything it was told about, the files seen before the root was known among them
             # (#86): they got no emblem then
             self.forget_everything()
 
     # Emblems
+
+    def rel_to_shown(self, path):
+        """The path of a file inside the drive or a backed-up folder, or None for one outside them all."""
+        for top in (self.root, *self.backups):
+            rel = rel_to_root(top, path)
+            if rel is not None:
+                return rel
+        return None
 
     def file_info(self, file):
         """Answers Files at once: the emblem now if the folder's states are known, else later through add_emblem."""
@@ -605,7 +621,9 @@ class ProtonDriveFiles:
                 self.tracker.track(path)
             self.ask_root()
             return
-        rel = rel_to_root(self.root, path)
+        rel = self.rel_to_shown(path)
+        if rel is None and is_utf8_path(path):
+            self.elsewhere.track(path)
         if not rel or skipped(rel) or not is_utf8_path(path):
             return
         self.tracker.track(path)
@@ -853,15 +871,20 @@ class ProtonDriveFiles:
         for file in self.tracker.all():
             self.invalidate(file)
         self.tracker.clear()
+        for folder in self.backups:
+            for file in self.elsewhere.within(folder):
+                self.invalidate(file)
+                self.elsewhere.forget(file.get_location().get_path())
 
     def on_event(self, event):
         kind = event.get("type")
         if kind in ("hello", "reset"):
             self.stream_up = True
             sync_dir = event.get("syncDir")
-            if isinstance(sync_dir, str) and sync_dir != self.root:
-                self.set_root(sync_dir)
-            else:
+            before = (self.root, self.backups)
+            if isinstance(sync_dir, str):
+                self.set_root(sync_dir, event.get("backups"))
+            if before == (self.root, self.backups):
                 self.forget_everything()
             return
         if kind != "changed":

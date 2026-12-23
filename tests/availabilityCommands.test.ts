@@ -75,7 +75,7 @@ describe('toMyFilesRelPath', () => {
     });
 });
 
-async function fakeDaemon(result: AvailabilityResult | Error) {
+async function fakeDaemon(result: AvailabilityResult | Error, backups: string[] = []) {
     const root = mkdtempSync(path.join(os.tmpdir(), 'pd-cli-'));
     cleanups.push(() => rmSync(root, { recursive: true, force: true }));
     const calls: Array<[string, AvailabilityAction]> = [];
@@ -92,7 +92,7 @@ async function fakeDaemon(result: AvailabilityResult | Error) {
         },
     };
     const socketPath = path.join(root, 'd', 'control.sock');
-    const server = await startControlServer({ socketPath, engine: engine as never });
+    const server = await startControlServer({ socketPath, engine: engine as never, fileManager: { root: () => ({ syncDir: SYNC, mode: 'virtual', mounted: true }), states: () => null, events: { subscribe: () => () => {} }, backups: { folders: () => backups.map((path) => ({ path, engine: null as never })), onChange: () => () => {} } } });
     cleanups.push(() => server.stop());
     return { socketPath, calls };
 }
@@ -216,6 +216,18 @@ describe('runAvailabilityNotify (--notify, for the file managers with no termina
         expect(await runAvailabilityNotify('pin', ['/home/u/Documents/a.txt'], SYNC, notify, socketPath)).toBe(1);
         expect(calls).toEqual([]);
         expect(list).toEqual([['Not in Proton Drive', "a.txt isn't in your Proton Drive folder"]]);
+    });
+
+    test('an item in a backed-up folder, or the folder itself, always stays here (#718)', async () => {
+        const { socketPath, calls } = await fakeDaemon({ state: 'pinned', kept: [], refused: null }, ['/home/u/Documents']);
+        const { list, notify } = notes();
+        const paths = ['/home/u/Documents/Taxes/a.txt', '/home/u/Documents/', '/home/u/Documents-old/b.txt'];
+        expect(await runAvailabilityNotify('free', paths, SYNC, notify, socketPath)).toBe(1);
+        expect(calls).toEqual([]);
+        expect(list).toEqual([
+            ['Not in Proton Drive', "b.txt isn't in your Proton Drive folder"],
+            ['Always on this computer', "Backed-up folders have no online-only files: nothing was changed for a.txt, Documents"],
+        ]);
     });
 
     test('the drive folder itself and what the drive keeps for itself are never acted on', async () => {

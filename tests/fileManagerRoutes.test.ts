@@ -160,13 +160,13 @@ describe('EventFeed', () => {
         events.reset();
         flush();
         expect(out.lines).toEqual([
-            { type: 'hello', syncDir: SYNC_DIR, mode: 'virtual' },
+            { type: 'hello', syncDir: SYNC_DIR, mode: 'virtual', backups: [] },
             {
                 type: 'changed',
                 paths: [SYNC_DIR, `${SYNC_DIR}/Docs`, `${SYNC_DIR}/Docs/a.txt`, `${SYNC_DIR}/Music`],
                 subtrees: [`${SYNC_DIR}/Music`],
             },
-            { type: 'reset', syncDir: SYNC_DIR, mode: 'virtual' },
+            { type: 'reset', syncDir: SYNC_DIR, mode: 'virtual', backups: [] },
         ]);
         feed.stop();
         expect(events.listenerCount).toBe(0);
@@ -179,7 +179,7 @@ describe('EventFeed', () => {
         out.setRoom(0);
         events.touch('a');
         flush();
-        expect(out.lines.at(-1)).toEqual({ type: 'reset', syncDir: SYNC_DIR, mode: 'virtual' });
+        expect(out.lines.at(-1)).toEqual({ type: 'reset', syncDir: SYNC_DIR, mode: 'virtual', backups: [] });
         expect(out.closed).toBe(true);
         expect(events.listenerCount).toBe(0);
         events.touch('b');
@@ -225,7 +225,7 @@ describe('file manager routes on the control socket', () => {
 
     test('GET /fm/root', async () => {
         const { call } = await start();
-        expect(await (await call('/fm/root')).json()).toEqual({ syncDir: SYNC_DIR, mode: 'virtual', mounted: true });
+        expect(await (await call('/fm/root')).json()).toEqual({ syncDir: SYNC_DIR, mode: 'virtual', mounted: true, backups: [] });
     });
 
     test('GET /fm/states maps the folder into the drive, and refuses what is outside it', async () => {
@@ -272,7 +272,7 @@ describe('file manager routes on the control socket', () => {
             buffered = buffered.slice(at + 1);
             return JSON.parse(line);
         };
-        expect(await nextLine()).toEqual({ type: 'hello', syncDir: SYNC_DIR, mode: 'virtual' });
+        expect(await nextLine()).toEqual({ type: 'hello', syncDir: SYNC_DIR, mode: 'virtual', backups: [] });
         expect(events.listenerCount).toBe(1);
         events.touch('Docs');
         flush();
@@ -363,6 +363,7 @@ describe('controlServerOptions wires the file manager to the engine and the driv
         const { controlServerOptions } = await import('../src/daemon/controlWiring');
         const { events } = manualEvents();
         const asked: string[] = [];
+        const backups = { folders: () => [], onChange: () => () => {} };
         const opts = controlServerOptions({
             socketPath: '/nowhere',
             engine: { itemStates: (rel: string) => (asked.push(rel), null), stateEvents: events } as never,
@@ -371,7 +372,9 @@ describe('controlServerOptions wires the file manager to the engine and the driv
             signIn: (async () => ({ signInUrl: '' })) as never,
             signOut: async () => {},
             makeRemoteFolder: (async () => ({ uid: 'x', name: 'x' })) as never,
+            backups: backups as never,
         });
+        expect(opts.fileManager!.backups as unknown).toBe(backups);
         expect(opts.fileManager!.root()).toEqual({ syncDir: '/home/u/Drive', mode: 'plain', mounted: false });
         expect(opts.fileManager!.states('Docs')).toBeNull();
         expect(asked).toEqual(['Docs']);
@@ -407,5 +410,84 @@ describe('states while the virtual drive is not mounted (#582)', () => {
             expect([mode, mounted, res.status]).toEqual([mode, mounted, 200]);
             expect(((await res.json()) as FolderStates).children['a.txt']).toEqual({ availability: 'pinned', transfer: null });
         }
+    });
+});
+
+// #718: backed-up folders are shown with the drive, each from its own engine
+describe('backed-up folders', () => {
+    const DOCS = '/home/u/Documents';
+    const setup = () => {
+        const drive = manualEvents();
+        const docs = manualEvents();
+        const music = manualEvents();
+        const asked: string[] = [];
+        const folder = (path: string, events: StateEvents) => ({
+            path,
+            engine: {
+                itemStates: (relPath: string): FolderStates | null => {
+                    asked.push(`${path}:${relPath}`);
+                    return relPath === 'gone' ? null : { self: null, children: { 'x.txt': { availability: 'pinned', transfer: 'syncing' } } };
+                },
+                stateEvents: events,
+            },
+        });
+        const all = { docs: folder(DOCS, docs.events), music: folder('/data/Music', music.events) };
+        let folders = [all.docs];
+        const listeners = new Set<() => void>();
+        const source: FileManagerSource = {
+            ...makeSource(drive.events, asked),
+            backups: {
+                folders: () => folders,
+                onChange: (listener) => {
+                    listeners.add(listener);
+                    return () => listeners.delete(listener);
+                },
+            },
+        };
+        return { drive, docs, music, asked, source, all, listeners, set: (now: typeof folders) => { folders = now; listeners.forEach((l) => l()); } };
+    };
+    const ask = (source: FileManagerSource, route: string) => fileManagerRoute(new Request('http://x/'), new URL(`http://x${route}`), source);
+
+    test('are named with the drive, and their items have the states of their own engine', async () => {
+        const { source, asked } = setup();
+        expect(await ask(source, '/fm/root').json()).toEqual({ syncDir: SYNC_DIR, mode: 'virtual', mounted: true, backups: [DOCS] });
+        const res = ask(source, `/fm/states?path=${DOCS}/Taxes`);
+        expect(res.status).toBe(200);
+        expect(await res.json()).toEqual({ path: `${DOCS}/Taxes`, self: null, children: { 'x.txt': { availability: 'pinned', transfer: 'syncing' } } });
+        expect(ask(source, `/fm/states?path=${DOCS}`).status).toBe(200);
+        expect(asked).toEqual([`${DOCS}:Taxes`, `${DOCS}:`]);
+        expect(ask(source, `/fm/states?path=${DOCS}/gone`).status).toBe(404);
+        expect(ask(source, `/fm/states?path=${DOCS}-old`).status).toBe(404);
+    });
+
+    test('have states while the drive is not mounted too', () => {
+        const { source } = setup();
+        const unmounted = statesOnlyWhileMounted({ ...source, root: () => ({ syncDir: SYNC_DIR, mode: 'virtual', mounted: false }) });
+        expect(ask(unmounted, `/fm/states?path=${SYNC_DIR}/Docs`).status).toBe(404);
+        expect(ask(unmounted, `/fm/states?path=${DOCS}`).status).toBe(200);
+    });
+
+    test('tell their changes by their own paths, and one added or removed tells the readers to start over', () => {
+        const { source, docs, music, all, set, listeners } = setup();
+        const { sink, lines } = fakeSink();
+        const feed = new EventFeed(sink, source, { pingMs: 0 });
+        const root = { syncDir: SYNC_DIR, mode: 'virtual' };
+        expect(lines).toEqual([{ type: 'hello', ...root, backups: [DOCS] }]);
+        docs.events.touch('Taxes/a.pdf');
+        docs.flush();
+        expect(lines.pop()).toEqual({ type: 'changed', paths: [DOCS, `${DOCS}/Taxes`, `${DOCS}/Taxes/a.pdf`], subtrees: [] });
+
+        set([all.docs, all.music]);
+        expect(lines.pop()).toEqual({ type: 'reset', ...root, backups: [DOCS, '/data/Music'] });
+        music.events.touch('song.ogg');
+        music.flush();
+        expect(lines.pop()).toEqual({ type: 'changed', paths: ['/data/Music', '/data/Music/song.ogg'], subtrees: [] });
+        expect(docs.events.listenerCount).toBe(1); // Not followed twice
+
+        set([all.music]);
+        expect(lines.pop()).toEqual({ type: 'reset', ...root, backups: ['/data/Music'] });
+        expect(docs.events.listenerCount).toBe(0);
+        feed.stop();
+        expect([music.events.listenerCount, listeners.size]).toEqual([0, 0]);
     });
 });
