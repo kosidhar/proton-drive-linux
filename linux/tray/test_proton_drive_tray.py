@@ -371,6 +371,24 @@ class StatusLineTest(unittest.TestCase):
         self.assertEqual(tray.problems_label(1), "⚠ 1 problem needs you")
         self.assertEqual(tray.problems_label(3), "⚠ 3 problems need you")
 
+    def test_the_backed_up_folders_count_as_in_the_app(self):
+        # As the app's Home counts them (#717)
+        up = {"path": "/d/Docs", "state": "syncing", "activeTransfers": [{"direction": "upload", "relPath": "sub/a.txt"}]}
+        self.assertEqual(tray.status_line(status(backups=[up])), ("Uploading a.txt", "protondrive-tray-syncing"))
+        mine = [{"direction": "upload", "relPath": "b.txt"}]
+        self.assertEqual(tray.status_line(status(state="syncing", activeTransfers=mine, backups=[up]))[0], "Uploading 2 files")
+        self.assertEqual(tray.status_line(status(backups=[{"path": "/d/Docs", "state": "idle"}]))[0], "Up to date")
+        problems = [
+            {"path": "/d/A", "state": "error", "lastError": "7 items…", "filesMissing": {"items": 7}, "failedItems": 3},  # one
+            {"path": "/d/B", "state": "error", "lastError": "Its disk isn't connected.", "failedItems": 2, "heldNames": 1},  # three
+            {"path": "/d/C", "state": "idle", "lastError": None, "filesMissing": None, "failedItems": 0, "heldNames": 0},
+        ]
+        self.assertEqual(tray.problem_count(status(backups=problems)), 4)
+        self.assertEqual(tray.status_line(status(backups=problems))[0], "Needs attention")
+        # Another account's records explain them all
+        self.assertEqual(tray.problem_count(status(backups=problems, accountMismatch={"message": "x"})), 1)
+        self.assertEqual(tray.problem_count(status(backups=None)), 0)
+
     def test_an_error_with_no_message_is_not_up_to_date(self):
         self.assertEqual(tray.status_line(status(state="error"))[0], "Sync stopped")
 

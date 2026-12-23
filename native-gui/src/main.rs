@@ -1,5 +1,6 @@
 mod about;
 mod activity;
+mod backups;
 mod chrome;
 mod home;
 mod icons;
@@ -341,7 +342,7 @@ fn on() -> bool {
     true
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ActiveTransfer {
     #[allow(dead_code)]
@@ -379,6 +380,12 @@ struct DaemonStatus {
     /// While the daemon holds because the records are of another account than the one signed in to (#35)
     #[serde(default)]
     account_mismatch: Option<AccountMismatch>,
+    /// The other folders backed up under this computer (#514); daemons before it send none
+    #[serde(default)]
+    backups: Option<Vec<backups::BackupFolder>>,
+    /// This computer's name in Proton Drive's Computers, once it is there
+    #[serde(default)]
+    computer: Option<String>,
     logged_in: bool,
     sync_dir: String,
     active_transfers: Vec<ActiveTransfer>,
@@ -430,7 +437,7 @@ struct DiskFull {
 /// /api/status): the sync folder (which a confirmation names), the recorded items still missing (top-level items, or
 /// after the files came back, whatever is still missing at any depth), how many items that is, and what the daemon says
 /// about it, in the user's terms (empty from a daemon before #46's fixes).
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 struct FilesMissing {
     root: String,
@@ -1092,6 +1099,12 @@ enum PendingConfirm {
     /// The files missing from the folder were deleted on purpose: they go to the Proton Drive trash too. What the dialog
     /// was opened for (the status's `filesMissing`) is what it confirms.
     DeleteMissing { root: String, names: Vec<String>, items: u64 },
+    /// The same for a backed-up folder, at `path`
+    BackupDeleteMissing { path: String, root: String, names: Vec<String>, items: u64 },
+    /// Back up the folder at `path` under this computer (#514): its files only sync after this is answered
+    BackupAdd { path: String },
+    /// Stop backing up the folder at `path`
+    BackupRemove { path: String },
     /// Start fresh with the account signed in to: the files on this computer sync to it as new files (#35)
     StartFresh,
     /// Stop all sharing of an item of the Shared page: `question` is what it asks, naming what is lost (#253)
@@ -1205,7 +1218,30 @@ fn confirm_copy(confirm: &PendingConfirm, virtual_drive: bool) -> ConfirmCopy {
             // Not an availability action: render_confirm_modal sends the switch instead
             action: "virtual-drive-off",
         },
-        PendingConfirm::DeleteMissing { names, items, .. } => ConfirmCopy {
+        PendingConfirm::BackupAdd { path } => ConfirmCopy {
+            title: format!("Back up {}?", backups::folder_name(path)),
+            body: format!(
+                "Everything in {} will sync with a folder under this computer in Proton Drive, both ways: what you change or delete in one place changes in the other.",
+                shown_folder(path)
+            ),
+            detail: "The folder stays where it is, and all its files stay on this computer.",
+            button: "Back up",
+            cancel: "Cancel",
+            rel_path: String::new(),
+            // Not an availability action: render_confirm_modal sends the add instead
+            action: "backup-add",
+        },
+        PendingConfirm::BackupRemove { path } => ConfirmCopy {
+            title: format!("Stop backing up {}?", backups::folder_name(path)),
+            body: format!("{} and its copy in Proton Drive no longer sync with each other.", shown_folder(path)),
+            detail: "Nothing is deleted: the folder stays on this computer, and its copy stays in Proton Drive.",
+            button: "Stop backing up",
+            cancel: "Cancel",
+            rel_path: String::new(),
+            // Not an availability action: render_confirm_modal sends the removal instead
+            action: "backup-remove",
+        },
+        PendingConfirm::DeleteMissing { names, items, .. } | PendingConfirm::BackupDeleteMissing { names, items, .. } => ConfirmCopy {
             title: "Delete them from Proton Drive too?".to_string(),
             // The banner above says where they were missing from; this says what goes
             body: {
@@ -1346,6 +1382,10 @@ enum WorkerCommand {
     LoadHidden,
     /// What to do about the files missing from the folder, as shown (POST /sync/files-missing)
     ResolveFilesMissing { choice: MissingChoice, root: String, names: Vec<String> },
+    /// The folder picker, for a folder to back up (#514)
+    BackupPick,
+    /// A change to the backed-up folders, `about` the folder at that path ("" for the computer's name)
+    Backup { route: &'static str, about: String, body: serde_json::Value },
     /// Start fresh with the account signed in to (POST /account/start-fresh, #35)
     StartFresh,
     /// What is shared, for the Shared section (a read, over the control socket)
@@ -1516,6 +1556,10 @@ enum WorkerEvent {
     DriveDone(Result<(), String>),
     /// What was asked about the missing files (deleted on purpose, or kept online-only) went through, or why not
     FilesMissingDone(Result<(), String>),
+    /// The folder chosen to back up, None for none
+    BackupPicked(Option<String>),
+    /// A change to the backed-up folders went through, or why not, and the folder it was about
+    BackupDone { about: String, result: Result<(), String> },
     StartFreshDone(Result<(), String>),
     /// What the Shared section lists, or why that couldn't be read (#253)
     SharedLoaded(u64, Result<Vec<shared::SharedItem>, String>),
@@ -1758,6 +1802,10 @@ struct ProtonDriveNativeApp {
     /// The confirmation that the missing files were deleted on purpose is still running, and why the last one failed
     files_missing_working: bool,
     files_missing_error: Option<String>,
+    /// The backed-up folders' changes (#514)
+    backup: backups::BackupActions,
+    /// Screenshot-only: `--fake-backups`
+    fake_backups: bool,
     start_fresh_working: bool,
     start_fresh_error: Option<String>,
 
@@ -1943,6 +1991,8 @@ impl ProtonDriveNativeApp {
             blocklist_error: None,
             files_missing_working: false,
             files_missing_error: None,
+            backup: Default::default(),
+            fake_backups: false,
             start_fresh_working: false,
             start_fresh_error: None,
             conflicts: Vec::new(),
@@ -1993,6 +2043,32 @@ impl ProtonDriveNativeApp {
         if let Some(n) = self.fake_transfers {
             status.active_transfers = fake_transfers(n);
         }
+    }
+
+    /// Screenshot-only: lays `--fake-backups` over a status from the daemon: one folder up to date, one uploading, one
+    /// back without some of its files, and one whose disk isn't connected (#514).
+    fn apply_fake_backups(&self, status: &mut DaemonStatus) {
+        if !self.fake_backups {
+            return;
+        }
+        let home = std::env::var("HOME").unwrap_or_default();
+        let folder = |path: String, state: &str| backups::BackupFolder { path, state: state.into(), ..Default::default() };
+        let missing = FilesMissing {
+            root: format!("{home}/Pictures"),
+            names: vec!["2024".into(), "Scans/letter.pdf".into()],
+            items: 312,
+            message: "312 items are missing from ~/Pictures. Nothing was deleted in Proton Drive.".into(),
+        };
+        status.computer = Some("studio-laptop".into());
+        status.backups = Some(vec![
+            folder(format!("{home}/Documents"), "idle"),
+            backups::BackupFolder { active_transfers: fake_transfers(1), ..folder(format!("{home}/Music"), "syncing") },
+            backups::BackupFolder { files_missing: Some(missing), ..folder(format!("{home}/Pictures"), "error") },
+            backups::BackupFolder {
+                last_error: Some("The disk /media/backup is on isn't connected, so nothing of it syncs. Nothing was deleted.".into()),
+                ..folder("/media/backup/Projects".into(), "error")
+            },
+        ]);
     }
 
     /// Screenshot-only: lays `--signed-out` over a status from the daemon, as the daemon reports no account.
@@ -2245,6 +2321,7 @@ impl ProtonDriveNativeApp {
                         self.apply_fake_drive(&mut s);
                         self.apply_fake_files_missing(&mut s);
                         self.apply_fake_transfers(&mut s);
+                        self.apply_fake_backups(&mut s);
                         self.apply_fake_signed_out(&mut s);
                         self.apply_fake_account_mismatch(&mut s);
                         self.apply_fake_disk_full(&mut s);
@@ -2358,6 +2435,13 @@ impl ProtonDriveNativeApp {
                     self.files_missing_error = result.err();
                     let _ = self.tx.send(WorkerCommand::RefreshAll);
                 }
+                WorkerEvent::BackupPicked(chosen) => {
+                    self.backup.working = None;
+                    if let Some(path) = chosen {
+                        self.pending_confirm = Some(PendingConfirm::BackupAdd { path });
+                    }
+                }
+                WorkerEvent::BackupDone { about, result } => self.backup_done(about, result),
                 WorkerEvent::HiddenLoaded(result) => {
                     self.hidden_loading = false;
                     self.hidden = Some(result);
@@ -3061,7 +3145,7 @@ impl ProtonDriveNativeApp {
                             }
                             ui.add_space(8.0);
                             // Deleting from Proton Drive, ending a share or leaving one is red; switching the drive off loses nothing, so it stays purple
-                            let kind = if matches!(confirm, PendingConfirm::DeleteMissing { .. } | PendingConfirm::StopSharing { .. } | PendingConfirm::LeaveShared { .. }) {
+                            let kind = if matches!(confirm, PendingConfirm::DeleteMissing { .. } | PendingConfirm::BackupDeleteMissing { .. } | PendingConfirm::StopSharing { .. } | PendingConfirm::LeaveShared { .. }) {
                                 ButtonKind::Danger
                             } else {
                                 ButtonKind::Primary
@@ -3074,6 +3158,17 @@ impl ProtonDriveNativeApp {
                                     }
                                     PendingConfirm::DeleteMissing { root, names, .. } => {
                                         self.resolve_files_missing(MissingChoice::DeleteInCloud, root.clone(), names.clone());
+                                    }
+                                    PendingConfirm::BackupDeleteMissing { path, root, names, .. } => {
+                                        self.resolve_backup_missing(path, backups::DELETE_IN_CLOUD, root, names);
+                                    }
+                                    PendingConfirm::BackupAdd { path } => {
+                                        let working = format!("Adding {}…", backups::folder_name(path));
+                                        self.send_backup("/backup/add", path, working, serde_json::json!({ "path": path }));
+                                    }
+                                    PendingConfirm::BackupRemove { path } => {
+                                        let working = format!("Removing {} from backup…", backups::folder_name(path));
+                                        self.send_backup("/backup/remove", path, working, serde_json::json!({ "path": path }));
                                     }
                                     PendingConfirm::StopSharing { rel_path, uid, .. } => {
                                         self.shared.stopping = Some(rel_path.clone());
@@ -3389,6 +3484,10 @@ impl ProtonDriveNativeApp {
                     let vfs = self.status.vfs.clone();
                     self.render_drive_card(ui, vfs.as_ref());
                     ui.add_space(14.0);
+                    if self.status.backups.is_some() {
+                        self.render_backup_card(ui);
+                        ui.add_space(14.0);
+                    }
                     if vfs.is_some() {
                         self.render_blocked_apps_card(ui);
                         ui.add_space(14.0);
@@ -5077,6 +5176,11 @@ fn worker_loop(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::
             WorkerCommand::ResolveFilesMissing { choice, root, names } => off_thread(&tx, &ctx, move || {
                 WorkerEvent::FilesMissingDone(files_missing_resolve_at(&control_socket_path(), choice, &root, &names))
             }),
+            WorkerCommand::BackupPick => off_thread(&tx, &ctx, || WorkerEvent::BackupPicked(backups::pick_folder())),
+            WorkerCommand::Backup { route, about, body } => off_thread(&tx, &ctx, move || {
+                let result = backups::request_at(&control_socket_path(), route, &body);
+                WorkerEvent::BackupDone { about, result }
+            }),
             WorkerCommand::StartFresh => {
                 off_thread(&tx, &ctx, move || WorkerEvent::StartFreshDone(start_fresh_at(&control_socket_path())))
             }
@@ -5283,6 +5387,7 @@ fn main() -> eframe::Result {
     let mut cli_show_unofficial_notice = false;
     let mut cli_fake_attention: Option<usize> = None;
     let mut cli_fake_transfers: Option<usize> = None;
+    let mut cli_fake_backups = false;
     let mut cli_signed_out = false;
     let mut cli_account_mismatch = false;
     let mut cli_paused_until_min: Option<i64> = None;
@@ -5346,6 +5451,9 @@ fn main() -> eframe::Result {
             }
             "--fake-transfers" => {
                 cli_fake_transfers = text(args.next()).and_then(|v| v.parse().ok());
+            }
+            "--fake-backups" => {
+                cli_fake_backups = true;
             }
             "--signed-out" => {
                 cli_signed_out = true;
@@ -5434,6 +5542,7 @@ fn main() -> eframe::Result {
     if screenshot_target.is_none()
         && (cli_fake_attention.is_some()
             || cli_fake_transfers.is_some()
+            || cli_fake_backups
             || cli_signed_out
             || cli_account_mismatch
             || cli_paused_until_min.is_some()
@@ -5661,6 +5770,7 @@ fn main() -> eframe::Result {
                 app.fake_attention = cli_fake_attention;
                 app.fake_cut_short = fake_cut_short;
                 app.fake_transfers = cli_fake_transfers;
+                app.fake_backups = cli_fake_backups;
                 app.fake_signed_out = cli_signed_out;
                 app.fake_account_mismatch = cli_account_mismatch;
                 app.fake_disk_full = cli_fake_disk_full;
@@ -5672,6 +5782,7 @@ fn main() -> eframe::Result {
                 app.apply_fake_drive(&mut status);
                 app.apply_fake_files_missing(&mut status);
                 app.apply_fake_transfers(&mut status);
+                app.apply_fake_backups(&mut status);
                 app.apply_fake_signed_out(&mut status);
                 app.apply_fake_account_mismatch(&mut status);
                 app.apply_fake_disk_full(&mut status);
@@ -6283,6 +6394,8 @@ mod tests {
                 blocklist_error: None,
                 files_missing_working: false,
                 files_missing_error: None,
+                backup: Default::default(),
+                fake_backups: false,
                 start_fresh_working: false,
                 start_fresh_error: None,
                 conflicts: Vec::new(),
@@ -6599,6 +6712,8 @@ mod tests {
                     WorkerCommand::ResolveFilesMissing { choice, root, names } => {
                         Some(format!("files missing: {} {root} {}", choice.action(), names.join(", ")))
                     }
+                    WorkerCommand::BackupPick => Some("pick a folder".to_string()),
+                    WorkerCommand::Backup { route, about, body } => Some(format!("{route} [{about}] {body}")),
                     WorkerCommand::TriggerSync => Some("sync now".to_string()),
                     WorkerCommand::SetPaused { paused, until: None } => Some(format!("paused {paused}")),
                     WorkerCommand::SetPaused { paused, until: Some(until) } => Some(format!("paused {paused} until {until}")),
@@ -12778,6 +12893,159 @@ mod tests {
         h.click(h.widget_at("Refresh").unwrap());
         h.frames(2);
         assert_eq!(h.app.shared.copied, None, "until the next load");
+    }
+
+    /// A daemon with these folders backed up, as `backups` in its status.
+    fn with_backups(h: &mut Harness, folders: serde_json::Value) {
+        h.app.status.backups = Some(serde_json::from_value(folders).unwrap());
+        h.app.status.computer = Some("laptop".into());
+        h.app.refresh_attention();
+        h.frames(3);
+    }
+
+    // #717: Home says what is true of every backed-up folder too, not of My files alone
+    #[test]
+    fn home_counts_the_backed_up_folders_transfers_and_problems() {
+        let mut h = Harness::new();
+        assert!(h.text_at("Backed-up folders").is_none(), "nothing of it without a folder");
+        with_backups(
+            &mut h,
+            serde_json::json!([
+                { "path": "/data/Documents", "state": "syncing", "lastError": null, "filesMissing": null,
+                  "activeTransfers": [{ "id": "1", "direction": "upload", "relPath": "sub/a.txt", "bytesTransferred": 1, "totalBytes": 2 }] },
+                { "path": "/data/Music", "state": "idle" },
+                { "path": "/data/Photos", "state": "error", "lastError": "Its disk isn't connected." },
+                { "path": "/data/Work", "state": "idle", "failedItems": 2, "heldNames": 1 },
+            ]),
+        );
+        assert!(h.text_at("Uploading a.txt").is_some(), "the headline names what moves");
+        assert!(h.text_at("In progress").is_some());
+        assert!(h.text_at("Documents/sub/a.txt").is_some(), "under its folder's name");
+        assert!(h.text_at("Backed-up folders").is_some());
+        assert!(h.text_at("Up to date").is_some(), "Music's own state");
+        assert!(h.text_at("/data/Photos isn't syncing").is_some());
+        assert!(h.text_at("Its disk isn't connected.").is_some());
+        assert!(h.text_at("2 files in /data/Work couldn't sync").is_some());
+        assert_eq!(h.app.attention.len(), 3);
+        // Nothing moves: the problems are what the headline says
+        h.app.status.backups.as_mut().unwrap()[0] = backups::BackupFolder { path: "/data/Documents".into(), state: "idle".into(), ..Default::default() };
+        h.frames(2);
+        assert!(h.text_at("3 problems need you").is_some());
+        // Another account's records explain them all
+        h.app.status.account_mismatch = Some(AccountMismatch { message: "Another account".into() });
+        h.app.refresh_attention();
+        assert_eq!(h.app.attention, vec![home::Attention::AccountMismatch]);
+    }
+
+    #[test]
+    fn a_backed_up_folders_missing_files_are_downloaded_again_or_deleted_only_after_asking() {
+        let mut h = Harness::new();
+        let missing = serde_json::json!({ "root": "/data/Docs", "names": ["a", "b"], "items": 7, "message": "7 items are missing from /data/Docs." });
+        with_backups(&mut h, serde_json::json!([{ "path": "/data/Docs", "state": "error", "lastError": "7 items…", "filesMissing": missing }]));
+        assert_eq!(h.app.attention.len(), 1, "said once, not as an error too");
+        assert!(h.text_at("7 items are missing from /data/Docs.").is_some());
+        assert!(h.text_at("Keep them online-only").is_none(), "a backed-up folder has no online-only files");
+        h.click(h.text_at(DELETE_TOO).unwrap());
+        assert_eq!(h.sent(), Vec::<String>::new());
+        assert!(h
+            .text_at("The 7 missing items (a and b) will move to the Proton Drive trash. You can restore them from the trash on the Proton Drive website.")
+            .is_some());
+        h.click(h.text_at("Keep waiting").unwrap());
+        assert_eq!(h.sent(), Vec::<String>::new());
+        h.click(h.text_at(DELETE_TOO).unwrap());
+        // What was shown is what is confirmed, whatever the status says by now
+        h.app.status.backups.as_mut().unwrap()[0].files_missing.as_mut().unwrap().names = vec!["b".into()];
+        h.click(h.text_at("Delete from Proton Drive").unwrap());
+        assert_eq!(
+            h.sent(),
+            vec![r#"/backup/files-missing [/data/Docs] {"action":"delete-in-cloud","names":["a","b"],"path":"/data/Docs","root":"/data/Docs"}"#]
+        );
+        // Nothing more while that runs
+        h.click(h.text_at("Download them again").unwrap());
+        assert_eq!(h.sent(), Vec::<String>::new());
+        h.event(WorkerEvent::BackupDone { about: "/data/Docs".into(), result: Err("What is missing has changed".into()) });
+        h.frames(2);
+        assert!(h.text_at("What is missing has changed").is_some());
+        h.click(h.text_at("Download them again").unwrap());
+        assert_eq!(
+            h.sent(),
+            vec![r#"/backup/files-missing [/data/Docs] {"action":"download-again","names":["b"],"path":"/data/Docs","root":"/data/Docs"}"#]
+        );
+    }
+
+    #[test]
+    fn settings_adds_and_removes_a_backed_up_folder_only_after_asking() {
+        let mut h = Harness::settings(None, None);
+        assert!(h.text_at("Backed-up folders").is_none(), "a daemon before #514 has none");
+        with_backups(&mut h, serde_json::json!([{ "path": "/data/Docs", "state": "idle" }]));
+        assert!(h.text_at("/data/Docs").is_some());
+        h.click(h.text_at("Add a folder…").unwrap());
+        assert_eq!(h.sent(), vec!["pick a folder"]);
+        h.event(WorkerEvent::BackupPicked(None));
+        assert_eq!(h.app.pending_confirm, None);
+        h.click(h.text_at("Add a folder…").unwrap());
+        h.sent();
+        h.event(WorkerEvent::BackupPicked(Some("/data/New Music".into())));
+        h.frames(2);
+        assert!(h.text_at("Back up New Music?").is_some());
+        assert_eq!(h.sent(), Vec::<String>::new());
+        h.click(h.text_at("Back up").unwrap());
+        assert_eq!(h.sent(), vec![r#"/backup/add [/data/New Music] {"path":"/data/New Music"}"#]);
+        h.frames(2);
+        assert!(h.text_at("Adding New Music…").is_some());
+        h.event(WorkerEvent::BackupDone { about: "/data/New Music".into(), result: Err("It is on a network drive".into()) });
+        h.frames(2);
+        assert!(h.text_at("Adding New Music…").is_none());
+        assert!(h.text_at("It is on a network drive").is_some());
+
+        h.click(h.text_at("Remove…").unwrap());
+        assert!(h.text_at("Stop backing up Docs?").is_some());
+        assert_eq!(h.sent(), Vec::<String>::new());
+        h.click(h.text_at("Stop backing up").unwrap());
+        assert_eq!(h.sent(), vec![r#"/backup/remove [/data/Docs] {"path":"/data/Docs"}"#]);
+        assert!(h.app.backup.error.is_none(), "the last refusal is over");
+    }
+
+    #[test]
+    fn settings_renames_this_computer() {
+        let mut h = Harness::settings(None, None);
+        with_backups(&mut h, serde_json::json!([{ "path": "/data/Docs", "state": "idle" }]));
+        assert!(h.text_at("laptop").is_some());
+        h.click(h.text_at("Rename…").unwrap());
+        assert_eq!(h.app.backup.rename.as_deref(), Some("laptop"));
+        h.click(h.text_at("Save").unwrap());
+        assert_eq!(h.sent(), Vec::<String>::new(), "its own name is nothing to save");
+        h.app.backup.rename = Some(" Desk ".into());
+        h.frames(2);
+        h.click(h.text_at("Save").unwrap());
+        assert_eq!(h.sent(), vec![r#"/backup/rename [] {"name":"Desk"}"#]);
+        h.event(WorkerEvent::BackupDone { about: String::new(), result: Err("Another computer is named Desk".into()) });
+        h.frames(2);
+        assert!(h.text_at("Another computer is named Desk").is_some());
+        assert_eq!(h.app.backup.rename.as_deref(), Some(" Desk "), "kept, to try again");
+        h.click(h.text_at("Cancel").unwrap());
+        assert_eq!(h.app.backup.rename, None);
+        h.app.backup.rename = Some("Desk".into());
+        h.event(WorkerEvent::BackupDone { about: String::new(), result: Ok(()) });
+        assert_eq!(h.app.backup.rename, None);
+
+        // Signed in to another account meanwhile: what was typed isn't for its computer
+        h.click(h.text_at("Rename…").unwrap());
+        assert_eq!(h.app.backup.rename.as_deref(), Some("laptop"));
+        h.app.status.computer = Some("work".into());
+        h.frames(2);
+        assert_eq!(h.app.backup.rename, None);
+        assert!(h.text_at("work").is_some() && h.text_at("Save").is_none());
+
+        // Even one of the same name
+        h.app.status.account = Some(AccountInfo { email: "one@example.com".into(), ..Default::default() });
+        h.frames(2);
+        h.click(h.text_at("Rename…").unwrap());
+        h.frames(2);
+        assert_eq!(h.app.backup.rename.as_deref(), Some("work"), "kept while nothing changes");
+        h.app.status.account = Some(AccountInfo { email: "two@example.com".into(), ..Default::default() });
+        h.frames(2);
+        assert_eq!(h.app.backup.rename, None);
     }
 
     // #35: signed in to another account than the files were synced with, Home's Needs attention says so first, and

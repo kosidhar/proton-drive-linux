@@ -34,7 +34,11 @@ describe('backed-up folders', () => {
         devices.push(device);
         return device;
     };
-    const open = () => {
+    const until = async (done: () => boolean) => {
+        for (let i = 0; i < 200 && !done(); i += 1) await Bun.sleep(5);
+        expect(done()).toBe(true);
+    };
+    const open = (opts: { lookAgainMs?: number } = {}) => {
         backups = new BackupFolders({
             sdk: drive.sdk,
             freshNode: async (uid) => {
@@ -51,6 +55,7 @@ describe('backed-up folders', () => {
             logger: drive.logger as never,
             myFiles: { knowsNode: (uid) => myFiles.knowsNode(uid) },
             engineOptions: uploadAtOnce,
+            ...opts,
         });
         return backups;
     };
@@ -91,6 +96,11 @@ describe('backed-up folders', () => {
         Object.assign(drive.sdk, {
             iterateDevices: async function* () { yield* devices; },
             createDevice: async (name: string, type: DeviceType) => addDevice(name, type),
+            renameDevice: async (uid: string, name: string) => {
+                const device = devices.find((d) => d.uid === uid)!;
+                device.name = { ok: true, value: name };
+                return device;
+            },
         });
         myFiles = new ProtonDriveSyncEngine(drive.sdk, drive.eventsManager, { isLoggedIn: () => true }, stateDb, drive.logger as never, {
             ...uploadAtOnce,
@@ -301,7 +311,7 @@ describe('backed-up folders', () => {
         await expect(backups.add(await folder('Documents'))).rejects.toThrow(BackupRefused);
         expect(backups.list()).toEqual([]);
         expect(JSON.parse(stateDb.getMeta(BACKUP_FOLDERS)!)).toEqual({
-            devices: [{ uid: 'dev1', rootFolderUid: 'vol~device1', accountRoot: drive.root.uid }], // of the first account
+            devices: [{ uid: 'dev1', rootFolderUid: 'vol~device1', accountRoot: drive.root.uid, name: 'laptop' }], // of the first account
             folders: [],
             past: [],
         });
@@ -435,6 +445,161 @@ describe('backed-up folders', () => {
         await backups.add(await folder('Pictures'));
         expect(devices).toHaveLength(1);
         expect(under('vol~device1')).toEqual(['Documents', 'Pictures']);
+    });
+
+    test('files missing from one folder are asked about for that folder only', async () => {
+        const docs = await folder('Documents', { 'a.txt': 'a', 'b.txt': 'b' });
+        const music = await folder('Music', { 'b.txt': 'song' });
+        await backups.add(docs);
+        await backups.add(music);
+        await settled();
+        await rename(docs, `${docs}-away`);
+        await settled();
+        await folder('Documents', { 'a.txt': 'a' });
+        await settled();
+        await settled();
+        const missing = backups.list().find((f) => f.path === docs)!.filesMissing!;
+        expect(missing.names).toEqual(['b.txt']);
+        expect(backups.list().find((f) => f.path === music)).toMatchObject({ filesMissing: null, state: 'idle' });
+        const shown = { root: missing.root, names: missing.names };
+        await expect(backups.resolveFilesMissing(music, 'delete-in-cloud', shown)).rejects.toThrow('Nothing is missing');
+        await expect(backups.resolveFilesMissing(path.join(home, 'Other'), 'delete-in-cloud', shown)).rejects.toThrow(BackupRefused);
+        await backups.resolveFilesMissing(docs, 'download-again', shown);
+        await settled();
+        await settled();
+        expect(await readFile(path.join(docs, 'b.txt'), 'utf8')).toBe('b');
+        expect(await readFile(path.join(music, 'b.txt'), 'utf8')).toBe('song');
+        expect(drive.calls.trashed).toEqual([]);
+    });
+
+    test("this computer's name is known, looked up again at each start, and can be changed", async () => {
+        expect(backups.computer()).toBeNull();
+        await expect(backups.renameComputer('Desk')).rejects.toThrow(BackupRefused); // None yet
+        await backups.add(await folder('Documents'));
+        expect(backups.computer()).toBe('laptop');
+        addDevice('Old PC', DeviceType.Windows);
+        for (const bad of ['', '  ', 'a/b', 'Old PC']) {
+            await expect(backups.renameComputer(bad)).rejects.toThrow(BackupRefused);
+        }
+        await backups.renameComputer(' Desk ');
+        expect(backups.computer()).toBe('Desk');
+        expect(devices.map((d) => d.name.ok && d.name.value)).toEqual(['Desk', 'Old PC']);
+        await backups.renameComputer('Desk'); // Its own name is no other computer's
+        await backups.close(1000);
+        devices[0]!.name = { ok: true, value: 'Renamed on the web' };
+        open();
+        expect(backups.computer()).toBe('Desk'); // Until it is looked up
+        await backups.start();
+        for (let i = 0; i < 100 && backups.computer() === 'Desk'; i += 1) await Bun.sleep(5);
+        expect(backups.computer()).toBe('Renamed on the web');
+    });
+
+    test("another account's computer is neither shown nor renamed", async () => {
+        await backups.add(await folder('Documents'));
+        const mine = devices[0]!;
+        devices = [];
+        await backups.start(); // Signed in to another account now, which has no such computer
+        for (let i = 0; i < 100 && backups.computer() !== null; i += 1) await Bun.sleep(5);
+        expect(backups.computer()).toBeNull();
+        await expect(backups.renameComputer('Desk')).rejects.toThrow(BackupRefused);
+        expect(mine.name).toEqual({ ok: true, value: 'laptop' });
+    });
+
+    // As the next listing of the computers begins
+    const asComputersAreListed = (once: () => unknown) => {
+        const sdk = drive.sdk as unknown as { iterateDevices: () => AsyncGenerator };
+        const listing = sdk.iterateDevices;
+        sdk.iterateDevices = async function* () {
+            sdk.iterateDevices = listing;
+            await once();
+            yield* listing();
+        };
+    };
+
+    test('signing in to another account while this computer is renamed renames neither', async () => {
+        await backups.add(await folder('Documents'));
+        const first = devices[0]!;
+        const second = addDevice('work');
+        const saved = JSON.parse(stateDb.getMeta(BACKUP_FOLDERS)!);
+        await backups.close(1000);
+        stateDb.setMeta(BACKUP_FOLDERS, JSON.stringify({ ...saved, devices: [...saved.devices, { uid: second.uid, rootFolderUid: second.rootFolderUid, accountRoot: 'vol~other', name: 'work' }] }));
+        open();
+        devices = [first];
+        await backups.start();
+        await until(() => backups.computer() === 'laptop');
+        let signedIn!: () => void;
+        asComputersAreListed(() => {
+            backups.signingIn(new Promise<void>((resolve) => (signedIn = resolve)));
+            devices = [second]; // The session is the other account's already
+        });
+        await expect(backups.renameComputer('Desk')).rejects.toThrow(BackupRefused);
+        expect([first, second].map((d) => d.name.ok && d.name.value)).toEqual(['laptop', 'work']);
+        await backups.stop();
+        expect(backups.computer()).toBeNull(); // Never the first one's name while it isn't known whose session it is
+        signedIn();
+        await backups.start();
+        await until(() => backups.computer() === 'work');
+    });
+
+    test('a rename that ends once another account is signed in to leaves its computer shown', async () => {
+        await backups.add(await folder('Documents'));
+        const first = devices[0]!;
+        const second = addDevice('work');
+        const saved = JSON.parse(stateDb.getMeta(BACKUP_FOLDERS)!);
+        await backups.close(1000);
+        stateDb.setMeta(BACKUP_FOLDERS, JSON.stringify({ ...saved, devices: [...saved.devices, { uid: second.uid, rootFolderUid: second.rootFolderUid, accountRoot: 'vol~other', name: 'work' }] }));
+        open();
+        devices = [first];
+        await backups.start();
+        await until(() => backups.computer() === 'laptop');
+        const sdk = drive.sdk as unknown as { renameDevice: (...args: unknown[]) => Promise<unknown> };
+        const renaming = sdk.renameDevice;
+        sdk.renameDevice = async (...args) => {
+            const renamed = await renaming(...args);
+            await backups.stop();
+            devices = [second];
+            await backups.start();
+            await until(() => backups.computer() === 'work');
+            return renamed;
+        };
+        await backups.renameComputer('Desk');
+        expect(backups.computer()).toBe('work');
+    });
+
+    test("a computer added while its name is looked up stays this computer, and a lookup that failed is tried again", async () => {
+        await backups.add(await folder('Documents'));
+        const saved = JSON.parse(stateDb.getMeta(BACKUP_FOLDERS)!);
+        await backups.close(1000);
+        // Another account now, which has no computer of ours yet
+        devices = [];
+        stateDb.setMeta(BACKUP_FOLDERS, JSON.stringify({ devices: [{ ...saved.devices[0], accountRoot: 'vol~other' }], folders: [], past: [] }));
+        open();
+        let go!: () => void;
+        const listed = new Promise<void>((resolve) => (go = resolve));
+        const sdk = drive.sdk as unknown as { iterateDevices: () => AsyncGenerator };
+        const listing = sdk.iterateDevices;
+        sdk.iterateDevices = async function* () {
+            sdk.iterateDevices = listing;
+            await listed; // The lookup's answer comes last
+        };
+        await backups.start();
+        await backups.add(await folder('Music'));
+        go();
+        await Bun.sleep(10);
+        expect(backups.computer()).toBe('laptop');
+
+        await backups.close(1000);
+        const both = JSON.parse(stateDb.getMeta(BACKUP_FOLDERS)!);
+        expect(both.devices).toHaveLength(2);
+        open({ lookAgainMs: 20 });
+        sdk.iterateDevices = async function* () {
+            sdk.iterateDevices = listing;
+            throw new Error('offline');
+        };
+        await backups.start();
+        await Bun.sleep(5);
+        expect(backups.computer()).toBeNull();
+        await until(() => backups.computer() === 'laptop'); // Asked for by the status, as it is polled
     });
 
     test('pauses with the app', async () => {

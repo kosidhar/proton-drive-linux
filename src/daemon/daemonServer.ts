@@ -573,6 +573,7 @@ export async function startSyncDaemon(options: {
         disclosure: THIRD_PARTY_DISCLOSURE,
         getEngineStatus: () => engine.getStatus() as unknown as Record<string, unknown>,
         getBackups: () => backups.list(),
+        getComputer: () => backups.computer(),
         getVfsStatus: () => drive.status(),
         getVirtualDriveWanted: () => virtualDriveWanted(stateDb),
         getAccount: async () => {

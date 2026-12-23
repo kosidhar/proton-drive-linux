@@ -90,6 +90,11 @@ export class AvailabilityPolicy {
     return null;
   }
 
+  // Whether the item itself (not a folder above it) is explicitly unpinned
+  isMarkedUnpinned(uid: string): boolean {
+    return this.flags(uid)?.pin === "unpinned";
+  }
+
   // Whether any indexed descendant (not the item itself) carries an explicit pin.
   hasPinnedBelow(relPath: string): boolean {
     const row = this.db

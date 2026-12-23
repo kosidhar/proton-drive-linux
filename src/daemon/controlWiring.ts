@@ -2,6 +2,7 @@ import { autostartEntryPath, syncLoginEntry } from '../linux/autostart';
 import type { ProtonDriveSyncEngine } from '../sync/syncEngine';
 import type { SyncStateDatabase } from '../sync/syncStateDb';
 import type { BackupFolders } from './backupFolders';
+import type { BackupSource } from './backupRoutes';
 import type { ControlServerOptions } from './controlServer';
 import type { DriveController } from './driveController';
 import { driveSettings } from './settingsRoute';
@@ -32,7 +33,7 @@ export function controlServerOptions(deps: {
     sharedWithMe?: ControlServerOptions['sharedWithMe'];
     shareSignedIn?: ControlServerOptions['shareSignedIn'];
     shareLog?: ControlServerOptions['shareLog'];
-    backups?: Pick<BackupFolders, 'list' | 'add' | 'remove' | 'sync'>;
+    backups?: BackupSource & Pick<BackupFolders, 'sync'>;
     sharedDrive?: ControlServerOptions['sharedDrive'];
     localTopNames?: ControlServerOptions['localTopNames'];
     sharedEdits?: ControlServerOptions['sharedEdits'];

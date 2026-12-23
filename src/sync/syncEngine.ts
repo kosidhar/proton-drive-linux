@@ -1723,7 +1723,8 @@ export class ProtonDriveSyncEngine {
     // status says about it (lastError). None while the files move between the sync folder and the backing store: the
     // folder is half moved, and is looked at once they have.
     filesMissing(fresh = false): FilesMissingStatus | null {
-        if (this.holding()) {
+        // With a backed-up folder's disk gone, what was missing from it before can't be told: that is said instead
+        if (this.holding() || this.backupFolderGone()) {
             return null;
         }
         this.resumeSavedHold(this.localRoot());
@@ -1795,12 +1796,43 @@ export class ProtonDriveSyncEngine {
         return missing;
     }
 
+    // For a backed-up folder, which never has online-only files (#514): what is missing is downloaded again. Its records go
+    // (records before files), the folder stays kept on this device, so the next pass takes it for new in Proton Drive.
+    // `expected` is checked, and what it throws is, as for confirmFilesMissingDeleted.
+    async downloadFilesMissing(expected: { root: string; names: string[] }): Promise<FilesMissingStatus> {
+        await this.refuseUntilAccountChecked();
+        const { missing } = this.shownMissing(expected, 'nothing was changed');
+        this.stateDb.connection.transaction(() => {
+            for (const name of missing.names) {
+                this.stateDb.getItemsUnder(name).forEach((item) => this.keepWhole(item.nodeUid)); // Not one deleted here: it has no record
+                this.stateDb.removeItemByPath(name);
+            }
+        })();
+        this.endFilesHold();
+        const details = `The ${missing.items} item(s) missing from ${this.shownPlace()} (${listNames(missing.names)}) are downloaded again: nothing was deleted`;
+        this.logger.info(details);
+        this.stateDb.logActivity({ action: 'sync', localRelPath: '/', details });
+        void this.reconcileNow();
+        return missing;
+    }
+
+    // A folder deleted from a backed-up one that stays in Proton Drive for what never was here (a Doc, say) is marked as
+    // not kept here (see trashForDeletedLocal). One that is here again loses the mark, so that it is synced whole.
+    private keepWhole(uid: string): void {
+        if (this.options.backup && this.policy.isMarkedUnpinned(uid)) {
+            this.policy.setPin(uid, null, false);
+        }
+    }
+
     // What is missing now, checked against what the user was shown (`expected`, filesMissing's root and names) before
     // acting on it: the folder held, and the hold's names, in any order. Throws FilesMissingRefused (409) when nothing is
     // held, for a mismatch (saying `nothingDone`), or while the files move between the sync folder and the backing store.
     private shownMissing(expected: { root: string; names: string[] }, nothingDone: string): { root: string; missing: FilesMissingStatus } {
         if (this.holding()) {
             throw new FilesMissingRefused(BUSY_MOVING);
+        }
+        if (this.backupFolderGone()) {
+            throw new FilesMissingRefused(`${this.localRootProblem}`);
         }
         this.resumeSavedHold(this.localRoot());
         const hold = this.filesGone(true) ? this.filesHold : null;
@@ -2448,6 +2480,9 @@ export class ProtonDriveSyncEngine {
         if (localInfo && remoteNode) {
             if (localInfo.isDirectory && remoteNode.type === NodeType.Folder) {
                 this.clearPendingUpload(relPath);
+                if (isFolderAt(localFullPath)) {
+                    this.keepWhole(remoteNode.uid); // Made anew here since it was deleted, and not deleted again meanwhile
+                }
                 if (!dbRecord) {
                     this.recordSynced({
                         localRelPath: relPath,

@@ -62,6 +62,6 @@ protondrive help                           # This list
 **Backing up other folders:** `protondrive backup add ~/Documents` adds this computer to Proton Drive's **Computers**, under its hostname, and syncs the folder both ways with a folder of its name there.
 - If that folder is there already, from an earlier backup of the same folder, the two are merged: nothing is deleted, and a file that differs is kept in both versions.
 - A backed-up folder waits, with nothing deleted on either side, while it is missing or its disk isn't mounted, or once its copy in Proton Drive was deleted or moved. `protondrive backup list` says why.
-- If some of its files are still missing once it is back, it waits for those too: put them back, or remove the folder from backup and add it again, which downloads them from Proton Drive.
+- If some of its files are still missing once it is back, it waits for those too: put them back, or choose on the app's Home to download them again or delete them from Proton Drive too. Without the app, remove the folder from backup and add it again, which downloads them.
 - The Proton Drive folder, a folder that holds it (such as your whole home folder), a folder on a network drive and a folder with another disk mounted inside it can't be backed up.
 - It needs the running daemon, as `pin` does.

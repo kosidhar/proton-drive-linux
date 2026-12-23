@@ -7,9 +7,10 @@ use std::time::Duration;
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Stroke, Vec2};
 
 use crate::icons;
+use crate::backups::{self, FolderProblem};
 use crate::{
     action_button, action_button_if_named, action_button_named, card_frame, decoration, drive_status_line, files_safe_hint,
-    format_bytes, offers_mount_again, render_transfer_line, shown_folder, spawn_reaped, AccountInfo, ButtonKind,
+    format_bytes, offers_mount_again, render_transfer_line, shown_folder, spawn_reaped, AccountInfo, ActiveTransfer, ButtonKind,
     ConflictRecord, CutShortItem, DaemonStatus, NameHoldItem, ProtonDriveNativeApp, VfsStatus, WorkerCommand, BG_CARD_ALT,
     BORDER_SUBTLE, DANGER_TEXT, PROTON_PURPLE, PROTON_PURPLE_TEXT, SCREENSHOT_MODE, SUCCESS_TEXT, TEXT_MUTED, TEXT_PRIMARY,
     WARNING_LINE, WARNING_SOFT, WARNING_TEXT,
@@ -60,8 +61,8 @@ pub fn status_summary(status: &DaemonStatus, daemon_online: bool, connecting: bo
     if status.vfs.as_ref().is_some_and(|v| v.reason.as_deref() == Some("moving")) {
         return summary("Moving files…", None, Tone::Busy);
     }
-    if status.state == "syncing" {
-        return summary(syncing_headline(status), None, Tone::Busy);
+    if backups::syncing(status) {
+        return summary(transfers_headline(&backups::all_transfers(status)), None, Tone::Busy);
     }
     if attention > 0 {
         let headline = if attention == 1 {
@@ -79,8 +80,8 @@ pub fn status_summary(status: &DaemonStatus, daemon_online: bool, connecting: bo
     summary("Up to date", detail, Tone::Ok)
 }
 
-fn syncing_headline(status: &DaemonStatus) -> String {
-    let transfers = &status.active_transfers;
+/// What moves, or that nothing does yet.
+pub fn transfers_headline(transfers: &[ActiveTransfer]) -> String {
     if transfers.is_empty() {
         return "Checking for changes…".to_string();
     }
@@ -141,11 +142,14 @@ pub enum Attention {
     StoppedMove,
     FailedItems(u64),
     LastError(String),
+    /// Something about a backed-up folder, by its path (#514)
+    BackupFolder { path: String, problem: FolderProblem },
 }
 
 /// Every problem the user can act on, each once: another account's records (first, as nothing syncs until it is
 /// settled), files missing, stopped move, drive not mounted, unresolved conflicts by id, failed items, last error (only
-/// when neither another account nor missing files explains it: the daemon sets it to say so).
+/// when neither another account nor missing files explains it: the daemon sets it to say so), then each backed-up
+/// folder's (#514).
 ///
 /// A stopped move is listed whenever the daemon reports one with something to do or say about it, whatever the drive
 /// is doing now: it attaches the move to a drive mounted (or ejected) again since the move failed. An unmounted virtual
@@ -199,6 +203,7 @@ pub fn attention_items(
             items.push(Attention::LastError(e.to_string()));
         }
     }
+    items.extend(backups::problems(status).into_iter().map(|(path, problem)| Attention::BackupFolder { path, problem }));
     items
 }
 
@@ -552,7 +557,7 @@ pub(crate) fn usage_bar(ui: &mut egui::Ui, fraction: f32, fill: Color32, track: 
 
 /// A state's colour, for its glyph and its headline alike (R22): the spec's colour for the glyph (green, purple, amber,
 /// red, grey), in the shade words take, so that the headline reads on the card (R21).
-fn tone_color(tone: Tone) -> Color32 {
+pub(crate) fn tone_color(tone: Tone) -> Color32 {
     match tone {
         Tone::Ok => SUCCESS_TEXT(),
         Tone::Busy => PROTON_PURPLE_TEXT(),
@@ -882,12 +887,16 @@ impl ProtonDriveNativeApp {
                         ui.add_space(14.0);
                         self.render_attention(ui);
                     }
-                    if !self.status.active_transfers.is_empty() {
+                    if !backups::all_transfers(&self.status).is_empty() {
                         ui.add_space(14.0);
                         self.render_in_progress(ui);
                     }
                     ui.add_space(14.0);
                     self.render_your_drive(ui);
+                    if !backups::folders(&self.status).is_empty() {
+                        ui.add_space(14.0);
+                        self.render_backup_folders(ui);
+                    }
                 });
             });
     }
@@ -1131,6 +1140,7 @@ impl ProtonDriveNativeApp {
         match item {
             Attention::AccountMismatch => self.render_account_mismatch(ui),
             Attention::FilesMissing => self.render_files_missing(ui),
+            Attention::BackupFolder { path, problem } => self.render_folder_problem(ui, path, problem),
             Attention::Conflict { id, rel_path } => {
                 attention_row(ui, |ui| {
                     let name = attention_display_name(rel_path, colliding);
@@ -1370,7 +1380,7 @@ impl ProtonDriveNativeApp {
 
     /// In progress: the first transfers with their progress, then how many more.
     fn render_in_progress(&self, ui: &mut egui::Ui) {
-        let transfers = &self.status.active_transfers;
+        let transfers = &backups::all_transfers(&self.status);
         card_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             card_title(ui, "In progress");
@@ -1529,7 +1539,7 @@ fn cut_short_line(bold_part: &str, rest: &str) -> egui::text::LayoutJob {
 }
 
 /// One problem in Needs attention, in its own box.
-fn attention_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+pub(crate) fn attention_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     Frame::NONE
         .fill(BG_CARD_ALT())
         .corner_radius(CornerRadius::same(8))

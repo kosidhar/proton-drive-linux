@@ -36,7 +36,9 @@ Each of these holds that folder only: nothing is deleted or uploaded, on either 
 | Its cloud folder is deleted, trashed or moved away, or the computer is removed | delete the local files | the cloud folder asked of Proton Drive itself (not the SDK's cached copy) at every pass, and before anything here is removed for being gone from the cloud |
 | Another account is signed in to | either | the account's My files root, saved when the folder was added |
 
-After the folder was missing, what is still missing once it is back is held for the user, as for My files.
+After the folder was missing, what is still missing once it is back is held for the user, as for My files. The user can
+delete it from Proton Drive too, or download it again: My files' other choice, keeping it online-only, would leave
+online-only files in a folder that never has them.
 
 ## Refused when adding
 
