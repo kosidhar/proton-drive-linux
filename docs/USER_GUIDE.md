@@ -127,6 +127,17 @@ Sheets icon. A double-click opens it at docs.proton.me in your browser.
 The **Trash** button on the app's Home and in Settings › Account, and **Open Proton Drive Trash** in the tray menu,
 open the Proton Drive trash in your browser, where you can restore items.
 
+## Files that never sync
+
+These stay on this computer, whatever your settings, and any already in Proton Drive are left there and not shown:
+
+- half-downloaded files: `*.part`, `*.crdownload`;
+- the lock files office apps keep beside an open document: `.~lock.report.odt#`, `~$report.docx`;
+- trash folders and macOS's `.DS_Store`.
+
+`.git`, `node_modules` and backup files ending in `~` don't sync either, unless you take them off the list in
+**Settings › Files to ignore**.
+
 ## When this computer's disk is nearly full
 
 Proton Drive always leaves 5 GB free on the disk its files are on:
