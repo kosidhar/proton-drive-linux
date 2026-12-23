@@ -68,6 +68,7 @@ describe('the versions the daemon reports (#96, #625)', () => {
             sdkVersion: '1.0.0',
             disclosure: 'unofficial',
             getEngineStatus: () => ({ state: 'idle' }),
+            getBackups: () => [{ path: '/home/me/Documents', state: 'idle' }],
             getVfsStatus: () => ({ mode: 'plain', mounted: false }),
             getVirtualDriveWanted: () => false,
             getAccount: async () => null,
@@ -88,6 +89,7 @@ describe('the versions the daemon reports (#96, #625)', () => {
                 expect(body.version).toBe(APP_PACKAGE_VERSION);
                 expect(body.helperVersion).toBe('1.2.3');
                 expect(body.logDir).toBe('/tmp/proton-logs');
+                expect(body.backups).toEqual([{ path: '/home/me/Documents', state: 'idle' }]);
             }
             expect(probeCalls).toBe(1);
         } finally {

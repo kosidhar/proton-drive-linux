@@ -14,6 +14,7 @@ import {
     type ProtonDriveSyncEngine,
 } from '../sync/syncEngine';
 import type { ConflictRecord } from '../sync/syncStateDb';
+import { BACKUP_ROUTES, backupRoute, type BackupSource } from './backupRoutes';
 import { type FileManagerSource, FM_ROUTES, fileManagerRoute } from './fileManagerRoutes';
 import { parseSettingsRequest, type SettingsChange } from './settingsValidation';
 import { shareRoute } from './shareRoutes';
@@ -65,6 +66,8 @@ export interface ControlServerOptions {
         | 'uploadNameHeld'
         | 'keepNameHeld'
     >;
+    // The folders backed up under this computer (#514, see backupRoutes.ts)
+    backups?: BackupSource;
     // What the file manager extension reads: where the drive is, the states of a folder's items, and what changes (see
     // fileManagerRoutes.ts)
     fileManager?: FileManagerSource;
@@ -644,6 +647,9 @@ export async function startControlServer(opts: ControlServerOptions): Promise<{ 
             }
             if (FM_ROUTES.includes(url.pathname)) {
                 return fileManagerRoute(req, url, opts.fileManager && withSharedStates(opts.fileManager, opts));
+            }
+            if (BACKUP_ROUTES.includes(url.pathname)) {
+                return backupRoute(req, url.pathname, opts.backups);
             }
             if (CUT_SHORT_ROUTES.includes(url.pathname)) {
                 return cutShortRoute(req, url.pathname, engine);

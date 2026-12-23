@@ -671,6 +671,16 @@ describe('DriveController: relocating the drive folder', () => {
         expect(s.supervisors.map((x) => x.events)).toEqual([['start']]);
     });
 
+    test('a folder that overlaps one backed up is refused, changing nothing (#716)', async () => {
+        const s = setup();
+        s.leftVirtual();
+        const docs = path.join(s.root, 'Documents');
+        const { controller } = await s.boot({ otherFolders: () => [docs] });
+        await expect(controller.relocate(docs)).rejects.toThrow('which is backed up');
+        await expect(controller.relocate(path.join(docs, 'Drive'))).rejects.toThrow('which is backed up');
+        expect(s.stateDb.getSettings().syncDir).toBe(s.syncDir);
+    });
+
     test('a folder overlapping the app dir or the backing store is refused, changing nothing', async () => {
         const s = setup();
         s.leftVirtual();

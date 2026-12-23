@@ -48,6 +48,8 @@ export interface DriveControllerOptions {
     appDir: string;
     backingDir: string;
     logger: Logger;
+    // The other folders synced (#514), which the sync folder can't be moved into or around
+    otherFolders?: () => string[];
     fuseOk: boolean; // FUSE and the helper, looked for once at start
     // A supervisor for the drive at a mount point (the daemon's: its helper, socket and stray merge)
     makeSupervisor: (mountpoint: string) => DriveSupervisor;
@@ -206,6 +208,10 @@ export class DriveController {
             if (pathsOverlap(newDir, dir)) {
                 throw new Error(`${newDir} overlaps ${dir}, where Proton Drive keeps its own files; choose another folder`);
             }
+        }
+        const other = this.opts.otherFolders?.().find((dir) => pathsOverlap(newDir, dir));
+        if (other !== undefined) {
+            throw new Error(`${newDir} and ${other}, which is backed up, are inside one another; choose another folder`);
         }
         if (pathsOverlap(newDir, oldDir)) {
             throw new Error(`${newDir} and ${oldDir} are inside one another; choose a folder outside the current Proton Drive folder`);

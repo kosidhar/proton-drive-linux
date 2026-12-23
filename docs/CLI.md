@@ -22,6 +22,11 @@ protondrive selective-sync list            # Top-level folders and their availab
 protondrive selective-sync exclude <path>  # Same as hide
 protondrive selective-sync include <path>  # Same as unhide
 
+# Other folders, backed up under this computer
+protondrive backup add <folder>            # Back a folder up, synced both ways
+protondrive backup remove <folder>         # Stop: the folder and its copy in Proton Drive both stay
+protondrive backup list                    # The folders backed up and how each is doing
+
 # Conflicts
 protondrive conflicts                      # List conflicts
 protondrive conflicts resolve <id> <mode>  # Resolve one: keep-both, keep-local or keep-remote
@@ -54,3 +59,8 @@ protondrive help                           # This list
 - `status <path>` answers `Not in Proton Drive: <path>` for a path that is neither in Proton Drive nor in the sync folder.
 - These commands go through the running daemon's user-only control socket, so `protondrive daemon` must be running.
 
+**Backing up other folders:** `protondrive backup add ~/Documents` adds this computer to Proton Drive's **Computers**, under its hostname, and syncs the folder both ways with a folder of its name there.
+- If that folder is there already, from an earlier backup of the same folder, the two are merged: nothing is deleted, and a file that differs is kept in both versions.
+- A backed-up folder waits, with nothing deleted on either side, while it is missing or its disk isn't mounted, or once its copy in Proton Drive was deleted or moved. `protondrive backup list` says why.
+- The Proton Drive folder, a folder that holds it (such as your whole home folder), a folder on a network drive and a folder with another disk mounted inside it can't be backed up.
+- It needs the running daemon, as `pin` does.

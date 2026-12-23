@@ -6,6 +6,10 @@ pre-release.
 
 ## [Unreleased]
 
+### Added
+
+- Other folders, such as `~/Documents`, can be backed up under this computer in Proton Drive's **Computers**, synced both ways: `protondrive backup add <folder>`, `backup list` and `backup remove <folder>`. A folder that goes missing, or whose copy in Proton Drive is deleted, waits, and nothing is deleted on the other side. The app and the file managers don't show these folders yet (#716).
+
 ### Fixed
 
 - When the Proton Drive folder goes away while it syncs (its disk unplugged or unmounted, the folder moved), nothing in it is taken for deleted any more: Proton Drive waits for the files, as it already did when they were missing before a sync began, instead of sending them to the Proton Drive trash. The same goes for a folder replaced by another one, also while the app wasn't running. A file that can't be read (no permission, a disk error) is never taken for deleted either (#714).
