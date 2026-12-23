@@ -10,6 +10,7 @@ pre-release.
 
 - Other folders, such as `~/Documents`, can be backed up under this computer in Proton Drive's **Computers**, synced both ways: add them in **Settings › Backed-up folders**, or with `protondrive backup add <folder>`. Home and the tray show each folder's transfers and problems, and this computer can be renamed. A folder that goes missing, or whose copy in Proton Drive is deleted, waits, and nothing is deleted on the other side; when only some of its files are missing, Home offers to download them again or delete them from Proton Drive too. Files, Nemo and Dolphin show the same status icons in them as in the drive (#716, #717, #718).
 - **Version history:** a file's earlier versions, with **Restore** (the version it replaces stays in the list) and **Save a copy** (a new file next to it). Right-click a file in Files, Nemo or Dolphin and choose **Version history…** (in backed-up folders too), open its entry in the app's **Activity**, or run `protondrive-gui --versions <full path>`; on the command line, `protondrive versions list`, `restore` and `copy`. A file with changes that haven't synced is never overwritten by a restore (#733, #734, #735).
+- **Large online-only files open at once:** one of 64 MB or more, a film say, comes down in parts as the app reads it, and stays online only afterwards. File managers and tools that copy still download it whole, checked in full, and **Always keep on this device** keeps it here as before.
 
 ### Fixed
 

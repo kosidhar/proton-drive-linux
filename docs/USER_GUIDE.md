@@ -55,7 +55,7 @@ the folder again.
 | :--- | :--- |
 | Solid green check | **Always keep on this device**: always here, even offline |
 | Green ring | **Downloaded**: here now, and its space can be freed |
-| Grey cloud | **Online only**: downloads when opened. On a folder: nothing inside it is here |
+| Grey cloud | **Online only**: downloads when opened ([large files](#large-files) in parts). On a folder: nothing inside it is here |
 | Cloud with a small green check | A folder that's **partly here**: some of what's inside is on this computer |
 | Sync arrows | Syncing |
 | Warning | An error or a conflict: the app's Home says what to do |
@@ -124,6 +124,21 @@ Sheets icon. A double-click opens it at docs.proton.me in your browser.
 
 The **Trash** button on the app's Home and in Settings › Account, and **Open Proton Drive Trash** in the tray menu,
 open the Proton Drive trash in your browser, where you can restore items.
+
+## Large files
+
+An online-only file of 64 MB or more, a film or a disk image say, opens at once in most apps, and its parts come down as
+the app reads them. Jumping to the middle fetches the middle.
+
+- **It stays online only:** watching it again needs a connection again. To have it here, choose **Always keep on this
+  device**, which downloads it in full.
+- **File managers and tools that copy** (Files, `cp`, `rsync`, `tar`…) still download the whole file first, and it then
+  stays on this computer. A download is checked in full against Proton Drive's signature. Parts can't be: a damaged one
+  gives a read error, but whether the file as a whole is as it was uploaded isn't checked.
+- **Changing it** downloads it in full first.
+- **If the connection drops,** the app gets a read error, and can read on once you are back online.
+- The parts are kept in `~/.local/share/proton-drive-ubuntu/stream-cache/`: at most 2 GB, less when the disk is nearly
+  full, and none after you sign out or Proton Drive restarts.
 
 ## Apps that download many files
 

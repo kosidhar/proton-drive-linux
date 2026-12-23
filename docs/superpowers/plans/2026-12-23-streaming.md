@@ -14,6 +14,7 @@
 - **A file without block sizes gives its place back.** `getSeekableStream()` throws for it without doing so: the
   downloader is aborted, and a download started on it, which ends at once and frees the place. The open is then `whole`.
 - **60 seconds for a part,** then it is an error: a block shorter than its claimed size makes the SDK's `read` ask for ever.
+  Waiting for one of the SDK's download places comes on top, up to 10 minutes: the sync can hold them all (#749).
 - **A failed part is tried once more,** with a new downloader, before the app gets an error.
 - **Read-ahead of 2 parts,** once two parts in a row were read. The first read of a file fetches one part.
 - **`whole` also for** a file marked Always keep on this device (it is to be kept), and an opener that isn't known.
@@ -34,4 +35,6 @@
 - `POST /vfs/stream` before `hydrate` on a read-only open; reads through `/vfs/stream/read`, off the main loop, with the
   last few parts kept open. A part that went from the cache before it was opened is asked for once more.
 - `--stream-cache`, the only other folder it opens parts from.
+- Streamed opens go past the kernel's pages of the file, and so does a whole open while one is there: every open shares
+  those pages, and a program that maps an old version fills them with it.
 - README's "Not there yet" line, the user guide and the changelog.

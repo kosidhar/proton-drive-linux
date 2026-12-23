@@ -27,6 +27,7 @@ use crate::inodes::{Inodes, ROOT_INO};
 use crate::listing::{self, Entry, Kind, VOLUME_INFO_CONTENT, VOLUME_INFO_NAME};
 use crate::notices::{Notice, Notices};
 use crate::readers::{classify_pid_open, opener_interrupted, process_comm, Reader};
+use crate::streams::{open_part, Part, Streamed};
 use crate::trash::{TrashArea, TrashNode};
 use crate::unlinker::Unlinker;
 
@@ -65,6 +66,11 @@ impl DriveFs {
         drive
     }
 
+    /// Large online-only files are read in parts, from this cache of the daemon's (#516).
+    pub fn stream_from(&self, cache: PathBuf) {
+        let _ = self.state.stream_cache.set(cache);
+    }
+
     /// A drive whose guard on the system disk is `room`, and which tells the daemon of writes through `notices` (a
     /// test's, with its own reading of the disk and its own record of the notices).
     fn with_room(backing: PathBuf, daemon: DaemonClient, room: LocalRoom, notices: Arc<Notices>) -> Self {
@@ -101,6 +107,7 @@ impl DriveFs {
             shared_root: Mutex::new(None),
             shared_cache: OnceLock::new(),
             shared_work: OnceLock::new(),
+            stream_cache: OnceLock::new(),
         });
         start_unlinker(Arc::downgrade(&state), dropped);
         DriveFs { state }
@@ -245,6 +252,8 @@ struct State {
     /// Where the daemon keeps the working copies of edits of items shared with Editor access (#635); unset, the folder
     /// is read-only
     shared_work: OnceLock<PathBuf>,
+    /// Where the daemon keeps the parts of large files read as they come (#516); unset, every file opens whole
+    stream_cache: OnceLock<PathBuf>,
 }
 
 /// Recently opened folders and their last-known child entries, bounded so deep walks don't grow without limit (#408).
@@ -409,6 +418,8 @@ enum Handle {
     Cached(Arc<File>),
     /// An edit of an item shared with Editor access: its working copy, read-write, never the backing store (#635)
     Working(Arc<Working>),
+    /// A large online-only file read in parts as they come, and the entry it was opened by; read-only (#516)
+    Streamed(Arc<Streamed>, Arc<Entry>),
     /// A .trashinfo in the trash folder's info/
     TrashInfo(u64),
     /// The folder's rows as opendir saw them, so readdir's offsets stay valid while the folder changes.
@@ -483,6 +494,21 @@ fn blocked_refusal(err: &DaemonError) -> Option<Failure> {
 /// the guard gives a write that would (#295), and no log line, since it isn't an error (Home says the disk is full).
 fn room_refusal(err: &DaemonError) -> Option<Failure> {
     (err.errno == libc::ENOSPC).then_some(Failure { errno: Errno::ENOSPC, line: None })
+}
+
+/// Why a file an app opened, or a part of it, didn't come from the daemon.
+fn download_failure(rel: &str, err: &DaemonError) -> Failure {
+    if let Some(failure) = blocked_refusal(err).or_else(|| room_refusal(err)) {
+        return failure;
+    }
+    if err.errno == libc::EINTR {
+        let line = format!("protondrive-vfs: stopped waiting for {rel:?}: the app waiting for it gave up");
+        return Failure { errno: Errno::EINTR, line: Some(line) };
+    }
+    // Only what open(2) can sensibly report from a download
+    let errno = if matches!(err.errno, libc::ENOENT | libc::EACCES | libc::EPERM) { err.errno } else { libc::EIO };
+    let line = format!("protondrive-vfs: couldn't download {rel:?}: {}", err.message);
+    Failure { errno: Errno::from_i32(errno), line: Some(line) }
 }
 
 impl Failure {
@@ -903,6 +929,24 @@ impl State {
             Handle::File(file) if *of == ino => Some(file.clone()),
             _ => None,
         })
+    }
+
+    /// The size of the version an app opened last to read in parts (#516), while it is open: newer than the listing's
+    /// just after a change, and the kernel asks for a file's size without saying by which open
+    fn streamed_size(&self, ino: u64) -> Option<u64> {
+        let handles = lock(&self.handles);
+        let streamed = handles.iter().filter_map(|(fh, (of, handle))| match handle {
+            Handle::Streamed(streamed, _) if *of == ino => Some((*fh, streamed.size)),
+            _ => None,
+        });
+        streamed.max().map(|(_, size)| size)
+    }
+
+    /// How a file here opens. The kernel keeps one set of pages for a file, which every open of it shares, and a program
+    /// that maps a file read in parts (#516) fills them with the version it opened: while one is open, the others go
+    /// past those pages, or they would read that version as the newer one.
+    fn file_flags(&self, ino: u64) -> FopenFlags {
+        if self.streamed_size(ino).is_some() { FopenFlags::FOPEN_DIRECT_IO } else { FopenFlags::empty() }
     }
 
     fn is_trash_path(&self, rel: &Path) -> bool {
@@ -1357,6 +1401,10 @@ impl State {
                 Some(self.cached_attr(ino, self.path_of(INodeNo(ino)).as_deref(), &meta))
             }
             Handle::Working(working) => working.file.metadata().ok().map(|meta| self.working_attr(ino, &meta)),
+            // Of the version it reads, whatever the listing says by now
+            Handle::Streamed(streamed, entry) => {
+                Some(FileAttr { size: streamed.size, ..self.attr(ino, &Node::Online((*entry).clone())) })
+            }
             _ => None,
         }
     }
@@ -1515,7 +1563,10 @@ impl State {
             // gone share must get past that check. The helper refuses every other change there with EROFS
             // A shared file the owner may change has its write bits (#635)
             Node::Online(entry) => match (entry.kind, entry.shared && !entry.writable) {
-                (Kind::File, false) => virtual_attr(FileType::RegularFile, 0o644, entry.size, entry.mtime),
+                (Kind::File, false) => {
+                    let size = self.streamed_size(ino).unwrap_or(entry.size);
+                    virtual_attr(FileType::RegularFile, 0o644, size, entry.mtime)
+                }
                 (Kind::File, true) => virtual_attr(FileType::RegularFile, 0o444, entry.size, entry.mtime),
                 (Kind::Folder, _) => virtual_attr(FileType::Directory, 0o755, 0, entry.mtime),
             },
@@ -1549,22 +1600,61 @@ impl State {
         let opener = if tid == 0 { None } else { process_comm(tid) };
         let answered = self.daemon.hydrate(rel_str, opener.as_deref(), &|| opener_interrupted(tid));
         if let Err(err) = answered {
-            if let Some(failure) = blocked_refusal(&err).or_else(|| room_refusal(&err)) {
-                return Err(failure);
-            }
-            if err.errno == libc::EINTR {
-                let line = format!("protondrive-vfs: stopped waiting for {rel_str:?}: the app waiting for it gave up");
-                return Err(Failure { errno: Errno::EINTR, line: Some(line) });
-            }
-            // Only what open(2) can sensibly report from a download
-            let errno = if matches!(err.errno, libc::ENOENT | libc::EACCES | libc::EPERM) { err.errno } else { libc::EIO };
-            let line = format!("protondrive-vfs: couldn't download {rel_str:?}: {}", err.message);
-            return Err(Failure { errno: Errno::from_i32(errno), line: Some(line) });
+            return Err(download_failure(rel_str, &err));
         }
         if let Some(parent) = rel.parent() {
             self.forget_listing(parent); // it is local now
         }
         Ok(answered.ok().flatten())
+    }
+
+    /// Opens an online-only file to read it in parts (#516); None when it is to be downloaded whole: a small one, one
+    /// opened by a program that copies files, or with a daemon that has no streams.
+    fn stream_open(&self, ino: u64, tid: u32, rel: &Path) -> Result<Option<FileHandle>, Failure> {
+        let (Some(_), Some(rel_str)) = (self.stream_cache.get(), rel.to_str()) else { return Ok(None) };
+        let entry = rel.parent().zip(rel.file_name()).and_then(|(parent, name)| self.online_entry(parent, name));
+        let Some(entry) = entry else { return Ok(None) };
+        let opener = if tid == 0 { None } else { process_comm(tid) };
+        let opened = self.daemon.stream_open(rel_str, opener.as_deref(), &|| opener_interrupted(tid));
+        let opened = opened.map_err(|err| download_failure(rel_str, &err))?;
+        let Some((id, size)) = opened else { return Ok(None) };
+        // Not while the file is open whole, by an app that came first or from before its space was freed: that open reads
+        // through the kernel's pages (see file_flags). Looked up and added in one step, as whole opens add themselves
+        // before they look for this one
+        let mut handles = lock(&self.handles);
+        if handles.values().any(|(of, handle)| *of == ino && matches!(handle, Handle::File(_))) {
+            return Ok(None);
+        }
+        let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
+        handles.insert(fh, (ino, Handle::Streamed(Arc::new(Streamed::new(id, size)), Arc::new(entry))));
+        Ok(Some(FileHandle(fh)))
+    }
+
+    /// The part of an open file that holds the offset. One the daemon removed from its cache before it was opened here
+    /// is asked for once more.
+    fn stream_part(&self, streamed: &Streamed, tid: u32, offset: u64) -> Result<Part, Errno> {
+        let Some(cache) = self.stream_cache.get() else { return Err(Errno::EIO) };
+        let told = |line: String, errno: Errno| {
+            if streamed.first_failure() {
+                log!("protondrive-vfs: couldn't read a part of a file: {line}");
+            }
+            errno
+        };
+        let mut gone = None;
+        for _ in 0..2 {
+            let (path, start) = match self.daemon.stream_read(&streamed.id, offset, &|| opener_interrupted(tid)) {
+                Ok(named) => named,
+                Err(err) if err.errno == libc::EINTR => return Err(Errno::EINTR),
+                Err(err) if err.errno == libc::ENOSPC => return Err(told(err.message, Errno::ENOSPC)),
+                Err(err) => return Err(told(err.message, Errno::EIO)),
+            };
+            match open_part(cache, &path, start) {
+                Ok(part) => return Ok(part),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => gone = Some(err),
+                Err(err) => return Err(told(err.to_string(), Errno::EIO)),
+            }
+        }
+        Err(told(gone.map_or_else(String::new, |err| err.to_string()), Errno::EIO))
     }
 
     /// The kernel still holds the listed size of a file just downloaded, which can be short of it (0 when the cloud
@@ -1578,6 +1668,21 @@ impl State {
     /// Runs on its own thread: waits for the daemon's download, then opens the file it placed in the backing store as
     /// the app asked (read-only, or read-write: a write session, see add_open).
     fn hydrate_and_open(&self, ino: u64, tid: u32, rel: PathBuf, flags: i32, reply: ReplyOpen) {
+        if flags & libc::O_ACCMODE == libc::O_RDONLY {
+            match self.stream_open(ino, tid, &rel) {
+                Ok(Some(fh)) => {
+                    self.refresh_size(ino);
+                    // Past the kernel's cache of the file's pages, which every open of the file shares: parts of this
+                    // version must never be read as, or saved into, a newer one
+                    return reply.opened(fh, FopenFlags::FOPEN_DIRECT_IO);
+                }
+                Ok(None) => {}
+                Err(failure) => {
+                    reply.error(failure.errno);
+                    return failure.log();
+                }
+            }
+        }
         if let Err(failure) = self.hydrate_unlogged(tid, &rel) {
             reply.error(failure.errno);
             return failure.log();
@@ -1586,7 +1691,7 @@ impl State {
         match open_backing(&self.backing.join(&rel), flags) {
             Ok(file) => {
                 self.refresh_size(ino);
-                reply.opened(self.add_open(ino, Handle::File(Arc::new(file)), writing), FopenFlags::empty())
+                reply.opened(self.add_open(ino, Handle::File(Arc::new(file)), writing), self.file_flags(ino))
             }
             Err(err) => {
                 reply.error(Errno::EIO);
@@ -2309,6 +2414,8 @@ impl Filesystem for DriveFs {
         let _ = config.add_capabilities(InitFlags::FUSE_PARALLEL_DIROPS);
         // O_TRUNC comes with the open, so an online-only file opened to be overwritten isn't downloaded first
         let _ = config.add_capabilities(InitFlags::FUSE_ATOMIC_O_TRUNC);
+        // A file read in parts (#516) can still be mapped into memory
+        let _ = config.add_capabilities(InitFlags::FUSE_DIRECT_IO_ALLOW_MMAP);
         Ok(())
     }
 
@@ -2715,7 +2822,7 @@ impl Filesystem for DriveFs {
         // Whatever the listing said a moment ago, a backing file opens as it is
         match open_backing(&path, flags.0) {
             Ok(file) => {
-                return reply.opened(s.add_open(ino.0, Handle::File(Arc::new(file)), session), FopenFlags::empty())
+                return reply.opened(s.add_open(ino.0, Handle::File(Arc::new(file)), session), s.file_flags(ino.0))
             }
             Err(err) if err.kind() != std::io::ErrorKind::NotFound => return reply.error(err.into()),
             Err(_) => {}
@@ -2740,7 +2847,7 @@ impl Filesystem for DriveFs {
             return s.on_worker("truncate", move |s| {
                 match s.make_empty(&rel).and_then(|()| open_backing(&path, flags.0).map_err(Errno::from)) {
                     Ok(file) => {
-                        reply.opened(s.add_open(ino.0, Handle::File(Arc::new(file)), session), FopenFlags::empty())
+                        reply.opened(s.add_open(ino.0, Handle::File(Arc::new(file)), session), s.file_flags(ino.0))
                     }
                     Err(errno) => reply.error(errno),
                 }
@@ -2863,7 +2970,7 @@ impl Filesystem for DriveFs {
 
     fn read(
         &self,
-        _req: &Request,
+        req: &Request,
         _ino: INodeNo,
         fh: FileHandle,
         offset: u64,
@@ -2879,6 +2986,20 @@ impl Filesystem for DriveFs {
             Some(Handle::VolumeInfo) => reply.data(slice_of(VOLUME_INFO_CONTENT, offset, size)),
             Some(Handle::Placeholder(content)) => reply.data(slice_of(&content, offset, size)),
             Some(Handle::TrashInfo(id)) => reply.data(&s.trash.read_info(id, offset, size)),
+            Some(Handle::Streamed(streamed, _)) => match streamed.read_held(offset, size) {
+                Some(Ok(bytes)) => reply.data(&bytes),
+                Some(Err(errno)) => reply.error(errno),
+                // Never on a session thread: a part can take as long as the network does
+                None => {
+                    let tid = req.pid();
+                    s.on_worker("stream", move |s| {
+                        match streamed.read(offset, size, &|at| s.stream_part(&streamed, tid, at)) {
+                            Ok(bytes) => reply.data(&bytes),
+                            Err(errno) => reply.error(errno),
+                        }
+                    });
+                }
+            },
             // A deferred open is write-only
             _ => reply.error(Errno::EBADF),
         }
