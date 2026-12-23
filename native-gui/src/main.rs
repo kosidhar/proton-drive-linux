@@ -1902,11 +1902,30 @@ struct ProtonDriveNativeApp {
     share_left: Vec<share::LeftChange>,
     /// Failed share changes shown across every section until dismissed (#228)
     share_notices: Vec<String>,
-    /// Shared handoff slot populated in `on_exit` so `main()` can wait for in-flight share changes after the window closes (#228)
-    exit_shares: Option<std::sync::Arc<std::sync::Mutex<Option<PendingExitShares>>>>,
+    /// Changes Version history sent that aren't answered yet, its window closed or not: which window's, and the file's
+    /// path (#740)
+    versions_out: Vec<(u64, versions::Change, String)>,
+    /// Where `on_exit` leaves the changes still out, for `main()` to wait for after the window closes (#228, #740)
+    left_at_exit: Option<std::sync::Arc<std::sync::Mutex<Option<LeftAtExit>>>>,
 }
 
-type PendingExitShares = (Vec<share::LeftChange>, Option<(String, String)>, Receiver<WorkerEvent>);
+/// The changes not answered yet as the app closed, and where their answers come.
+struct LeftAtExit {
+    shares: Vec<share::LeftChange>,
+    /// Shared's Stop sharing: the item's path and name
+    stopping: Option<(String, String)>,
+    /// As in `versions_out`
+    versions: Vec<(u64, versions::Change, String)>,
+    rx: Receiver<WorkerEvent>,
+}
+
+impl LeftAtExit {
+    /// How long to wait for the answers: a little longer than the requests themselves do.
+    fn wait(&self) -> Duration {
+        let request = if self.versions.is_empty() { share::SHARE_WRITE_TIMEOUT } else { DRIVE_READ_TIMEOUT };
+        request + Duration::from_secs(5)
+    }
+}
 
 impl ProtonDriveNativeApp {
     fn new(
@@ -2054,7 +2073,8 @@ impl ProtonDriveNativeApp {
             shared_with_me,
             share_left: Vec::new(),
             share_notices: Vec::new(),
-            exit_shares: None,
+            versions_out: Vec::new(),
+            left_at_exit: None,
         }
     }
 
@@ -4148,7 +4168,7 @@ impl eframe::App for ProtonDriveNativeApp {
                 });
                 let _ = answer.recv_timeout(Duration::from_secs(3));
             });
-            self.handoff_pending_shares_on_exit();
+            self.hand_off_changes_on_exit();
         }
     }
 }
@@ -4165,10 +4185,10 @@ impl ProtonDriveNativeApp {
             .unwrap_or_else(|| rel_path.rsplit('/').next().unwrap_or(rel_path).to_string())
     }
 
-    /// Captures any still-pending share changes (from an open or already-closed Share window, or an in-flight Stop
-    /// sharing in Shared) and hands them off with the worker event channel so `main()` can wait for the daemon's
-    /// answers after the window closes (#228).
-    fn handoff_pending_shares_on_exit(&mut self) {
+    /// Captures any still-pending changes (from an open or already-closed Share or Version history window, or an
+    /// in-flight Stop sharing in Shared) and hands them off with the worker event channel so `main()` can wait for the
+    /// daemon's answers after the window closes (#228, #740).
+    fn hand_off_changes_on_exit(&mut self) {
         if let Some(left) = self.share.take().and_then(share::ShareWindow::left_change) {
             self.share_left.push(left);
         }
@@ -4176,15 +4196,16 @@ impl ProtonDriveNativeApp {
             let name = self.shared_item_name(&rel_path);
             (rel_path, name)
         });
-        if self.share_left.is_empty() && stopping.is_none() {
+        if self.share_left.is_empty() && stopping.is_none() && self.versions_out.is_empty() {
             return;
         }
-        if let Some(slot) = &self.exit_shares {
+        if let Some(slot) = &self.left_at_exit {
             let (_, dummy_rx) = mpsc::channel();
             let rx = std::mem::replace(&mut self.rx, dummy_rx);
-            let pending = std::mem::take(&mut self.share_left);
+            let shares = std::mem::take(&mut self.share_left);
+            let versions = std::mem::take(&mut self.versions_out);
             if let Ok(mut guard) = slot.lock() {
-                *guard = Some((pending, stopping, rx));
+                *guard = Some(LeftAtExit { shares, stopping, versions, rx });
             }
         }
     }
@@ -4229,16 +4250,11 @@ fn render_notice_banner(ui: &mut egui::Ui, text: &str) -> bool {
     dismissed
 }
 
-/// Waits after the window closes for in-flight share changes to finish and reports any failure or timeout (#228).
-fn finish_pending_shares_on_exit(
-    mut pending: Vec<share::LeftChange>,
-    mut stopping: Option<(String, String)>,
-    rx: &Receiver<WorkerEvent>,
-    timeout: Duration,
-    mut report: impl FnMut(String),
-) {
+/// Waits after the window closes for the changes still out to finish and reports any failure or timeout (#228, #740).
+fn finish_changes_on_exit(left: LeftAtExit, timeout: Duration, mut report: impl FnMut(String)) {
+    let LeftAtExit { shares: mut pending, mut stopping, mut versions, rx } = left;
     let deadline = Instant::now() + timeout;
-    while !pending.is_empty() || stopping.is_some() {
+    while !pending.is_empty() || stopping.is_some() || !versions.is_empty() {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             break;
         };
@@ -4260,6 +4276,14 @@ fn finish_pending_shares_on_exit(
                     }
                 }
             }
+            Ok(WorkerEvent::VersionsChanged { window, change, path, result }) => {
+                if let Some(i) = versions.iter().position(|(id, ..)| *id == window) {
+                    versions.remove(i);
+                    if let Err(problem) = result {
+                        report(versions::failed_text(change, &path, &problem));
+                    }
+                }
+            }
             Ok(_) => {}
             Err(mpsc::RecvTimeoutError::Timeout) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -4269,6 +4293,9 @@ fn finish_pending_shares_on_exit(
     }
     if let Some((_, name)) = stopping {
         report(shared_stop_failed_message(&name, STILL_WORKING));
+    }
+    for (_, change, path) in versions {
+        report(versions::failed_text(change, &path, versions::STILL_AT_IT));
     }
 }
 
@@ -4286,7 +4313,7 @@ fn notification_args(body: &str) -> Vec<String> {
     ]
 }
 
-/// Sends a desktop notification for a share failure that finished after the app window closed; ignored if notify-send is unavailable.
+/// Sends a desktop notification for a change that failed after the app window closed; ignored if notify-send is unavailable.
 fn send_desktop_notification(body: String) {
     let _ = Command::new("notify-send")
         .args(notification_args(&body))
@@ -5798,9 +5825,8 @@ fn main() -> eframe::Result {
         }));
     }
 
-    let exit_shares: std::sync::Arc<std::sync::Mutex<Option<PendingExitShares>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(None));
-    let exit_shares_app = std::sync::Arc::clone(&exit_shares);
+    let left_at_exit: std::sync::Arc<std::sync::Mutex<Option<LeftAtExit>>> = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let left_at_exit_app = std::sync::Arc::clone(&left_at_exit);
 
     let run_result = eframe::run_native(
         "Proton Drive",
@@ -5813,7 +5839,7 @@ fn main() -> eframe::Result {
                 initial_tab,
                 saved_geom,
             );
-            app.exit_shares = Some(exit_shares_app);
+            app.left_at_exit = Some(left_at_exit_app);
             app.scroll_to_about = cli_scroll_to_about;
             if let Some(q) = cli_search {
                 app.search_query = q;
@@ -5936,19 +5962,14 @@ fn main() -> eframe::Result {
         }),
     );
 
-    // Release the single-instance lock before waiting for any in-flight share changes so reopening the app isn't blocked (#228)
+    // Release the single-instance lock before waiting for the changes still out so reopening the app isn't blocked (#228)
     if let Some((lock, socket)) = instance_lock.take() {
         let _ = std::fs::remove_file(&socket);
         drop(lock);
     }
-    if let Some((pending, stopping, rx)) = exit_shares.lock().ok().and_then(|mut g| g.take()) {
-        finish_pending_shares_on_exit(
-            pending,
-            stopping,
-            &rx,
-            share::SHARE_WRITE_TIMEOUT + Duration::from_secs(5),
-            send_desktop_notification,
-        );
+    if let Some(left) = left_at_exit.lock().ok().and_then(|mut g| g.take()) {
+        let wait = left.wait();
+        finish_changes_on_exit(left, wait, send_desktop_notification);
     }
     run_result
 }
@@ -6519,7 +6540,8 @@ mod tests {
                 shared_with_me: shared_with_me::SharedWithMePage::default(),
                 share_left: Vec::new(),
                 share_notices: Vec::new(),
-                exit_shares: None,
+                versions_out: Vec::new(),
+                left_at_exit: None,
             };
             let ctx = egui::Context::default();
             configure_proton_theme(&ctx);
@@ -16544,54 +16566,54 @@ mod tests {
         // Case A: closed Share window left a change in flight, then the app closes before the worker answers with an error
         let mut h = share_window(Some(with_people()));
         let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
-        h.app.exit_shares = Some(std::sync::Arc::clone(&slot));
+        h.app.left_at_exit = Some(std::sync::Arc::clone(&slot));
         let left_win = shown(&h);
         h.click(h.text_at("On").unwrap());
         h.click(h.text_at("Stop sharing").unwrap());
         h.sent();
         h.click(h.text_at("Done").unwrap());
-        h.app.handoff_pending_shares_on_exit();
-        let (pending, stopping, rx) = slot.lock().unwrap().take().expect("pending share change handed off on exit");
+        h.app.hand_off_changes_on_exit();
+        let left = slot.lock().unwrap().take().expect("pending share change handed off on exit");
         let evt_tx = h.events.clone();
         let worker = thread::spawn(move || {
             thread::sleep(Duration::from_millis(20));
             let _ = evt_tx.send(WorkerEvent::ShareDone(left_win, Err("Proton Drive is offline".into())));
         });
         let mut reported = Vec::new();
-        finish_pending_shares_on_exit(pending, stopping, &rx, Duration::from_secs(2), |msg| reported.push(msg));
+        finish_changes_on_exit(left, Duration::from_secs(2), |msg| reported.push(msg));
         worker.join().unwrap();
         assert_eq!(reported, vec!["Couldn't stop sharing the link to report.pdf: Proton Drive is offline"]);
 
         // Case B: Share window is still open with a busy change when the app closes; success reports nothing
         let mut h = share_window(Some(share::ShareInfo::default()));
         let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
-        h.app.exit_shares = Some(std::sync::Arc::clone(&slot));
+        h.app.left_at_exit = Some(std::sync::Arc::clone(&slot));
         let open_win = shown(&h);
         h.click(h.text_at("Off").unwrap());
         h.sent();
-        h.app.handoff_pending_shares_on_exit();
-        let (pending, stopping, rx) = slot.lock().unwrap().take().expect("busy open Share window captured on exit");
+        h.app.hand_off_changes_on_exit();
+        let left = slot.lock().unwrap().take().expect("busy open Share window captured on exit");
         let evt_tx = h.events.clone();
         let worker = thread::spawn(move || {
             thread::sleep(Duration::from_millis(20));
             let _ = evt_tx.send(WorkerEvent::ShareDone(open_win, Ok(())));
         });
         let mut reported = Vec::new();
-        finish_pending_shares_on_exit(pending, stopping, &rx, Duration::from_secs(2), |msg| reported.push(msg));
+        finish_changes_on_exit(left, Duration::from_secs(2), |msg| reported.push(msg));
         worker.join().unwrap();
         assert!(reported.is_empty(), "a share change that succeeds after exit reports nothing");
 
         // Case C: worker never answers before exit timeout -> reports "Didn't hear back"
         let mut h = share_window(Some(with_people()));
         let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
-        h.app.exit_shares = Some(std::sync::Arc::clone(&slot));
+        h.app.left_at_exit = Some(std::sync::Arc::clone(&slot));
         h.click(h.widget_at("Remove sam@proton.me").unwrap());
         h.click(h.text_at("Remove access").unwrap());
         h.sent();
-        h.app.handoff_pending_shares_on_exit();
-        let (pending, stopping, rx) = slot.lock().unwrap().take().expect("pending change captured");
+        h.app.hand_off_changes_on_exit();
+        let left = slot.lock().unwrap().take().expect("pending change captured");
         let mut reported = Vec::new();
-        finish_pending_shares_on_exit(pending, stopping, &rx, Duration::from_millis(30), |msg| reported.push(msg));
+        finish_changes_on_exit(left, Duration::from_millis(30), |msg| reported.push(msg));
         assert_eq!(
             reported,
             vec!["Didn't hear back about removing sam@proton.me's access to report.pdf: open Share again to check"]
@@ -16600,17 +16622,17 @@ mod tests {
         // Case D: Stop sharing from Shared tab still in flight when app closes -> failure is reported
         let mut h = shared_with_rows();
         let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
-        h.app.exit_shares = Some(std::sync::Arc::clone(&slot));
+        h.app.left_at_exit = Some(std::sync::Arc::clone(&slot));
         h.app.shared.stopping = Some("Documents/report.pdf".into());
-        h.app.handoff_pending_shares_on_exit();
-        let (pending, stopping, rx) = slot.lock().unwrap().take().expect("in-flight Shared stop captured on exit");
+        h.app.hand_off_changes_on_exit();
+        let left = slot.lock().unwrap().take().expect("in-flight Shared stop captured on exit");
         let evt_tx = h.events.clone();
         let worker = thread::spawn(move || {
             thread::sleep(Duration::from_millis(20));
             let _ = evt_tx.send(WorkerEvent::SharedStopped("Documents/report.pdf".into(), Err("Proton Drive is offline".into())));
         });
         let mut reported = Vec::new();
-        finish_pending_shares_on_exit(pending, stopping, &rx, Duration::from_secs(2), |msg| reported.push(msg));
+        finish_changes_on_exit(left, Duration::from_secs(2), |msg| reported.push(msg));
         worker.join().unwrap();
         assert_eq!(reported, vec!["Couldn't stop sharing report.pdf: Proton Drive is offline"]);
     }
@@ -16971,6 +16993,73 @@ mod tests {
         answer_change(&mut h, first, Change::Restore, Ok(versions::Outcome::Restored));
         assert_eq!(h.sent(), vec![format!("versions {VERSIONED}")]);
         assert!(h.app.share_notices.is_empty() && h.app.versions.as_ref().unwrap().outcome.is_none());
+    }
+
+    // #740: a restore or a copy goes on in the daemon as the app closes; one that fails is told as a share change is
+    #[test]
+    fn closing_the_app_waits_for_version_changes_and_reports_failures() {
+        use versions::Change;
+        let offline = || Err("Proton Drive is offline".to_string());
+        // A copy asked for in a window since closed, and a restore in the one that is open
+        let mut h = versions_window(Ok(two_versions()));
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        h.app.left_at_exit = Some(std::sync::Arc::clone(&slot));
+        let first = h.app.versions.as_ref().unwrap().id;
+        h.click(h.text_at("Save a copy").unwrap());
+        h.frames(2);
+        h.click(h.text_at("Done").unwrap());
+        h.app.open_versions(VERSIONED);
+        h.sent();
+        answer_versions(&mut h, Ok(two_versions()));
+        let second = h.app.versions.as_ref().unwrap().id;
+        h.click(h.text_at("Restore").unwrap());
+        h.frames(3);
+        // The question's own Restore, beside its Cancel
+        let y = h.text_at("Cancel").unwrap().y;
+        let yes = h.text_at_all("Restore").into_iter().min_by(|a, b| (a.y - y).abs().total_cmp(&(b.y - y).abs())).unwrap();
+        h.click(yes);
+        assert_eq!(h.sent(), vec![format!("Restore v~1 of {VERSIONED}")]);
+        h.app.hand_off_changes_on_exit();
+        let left = slot.lock().unwrap().take().expect("both handed off on exit");
+        assert!(left.wait() > DRIVE_READ_TIMEOUT, "a copy may take as long as its request does");
+        let send = |window, change, result| {
+            h.events.send(WorkerEvent::VersionsChanged { window, change, path: VERSIONED.into(), result }).unwrap();
+        };
+        send(second, Change::Restore, offline());
+        send(first, Change::Copy, offline());
+        let mut reported = Vec::new();
+        finish_changes_on_exit(left, Duration::from_secs(2), |msg| reported.push(msg));
+        assert_eq!(
+            reported,
+            vec!["Couldn't restore report.pdf: Proton Drive is offline", "Couldn't save a copy of report.pdf: Proton Drive is offline"]
+        );
+
+        // One that works says nothing; one not answered in time isn't said to have failed
+        for answered in [true, false] {
+            let mut h = versions_window(Ok(two_versions()));
+            h.app.left_at_exit = Some(std::sync::Arc::clone(&slot));
+            let window = h.app.versions.as_ref().unwrap().id;
+            h.click(h.text_at("Save a copy").unwrap());
+            h.app.hand_off_changes_on_exit();
+            let left = slot.lock().unwrap().take().expect("the copy is handed off");
+            if answered {
+                let result = Ok(versions::Outcome::Saved("/d/report (copy).pdf".into()));
+                h.events.send(WorkerEvent::VersionsChanged { window, change: Change::Copy, path: VERSIONED.into(), result }).unwrap();
+            }
+            let mut reported = Vec::new();
+            finish_changes_on_exit(left, Duration::from_millis(30), |msg| reported.push(msg));
+            let expected = ["Didn't hear back about the copy of report.pdf: look in its folder in a while"];
+            assert_eq!(reported, if answered { &[][..] } else { &expected[..] });
+        }
+
+        // One answered before the app closes leaves nothing to wait for
+        let mut h = versions_window(Ok(two_versions()));
+        h.app.left_at_exit = Some(std::sync::Arc::clone(&slot));
+        let window = h.app.versions.as_ref().unwrap().id;
+        h.click(h.text_at("Save a copy").unwrap());
+        answer_change(&mut h, window, Change::Copy, offline());
+        h.app.hand_off_changes_on_exit();
+        assert!(slot.lock().unwrap().is_none());
     }
 
     #[test]
