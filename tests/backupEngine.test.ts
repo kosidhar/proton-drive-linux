@@ -207,16 +207,21 @@ describe('the sync engine on a backed-up folder', () => {
         expect(engine.getStatus()).toMatchObject({ state: 'error', lastError: gone.message });
     });
 
-    test('nor those of them a pass did not get to by walking, which it takes by their records', async () => {
+    test('deletes confirmed that a pass did not get to by walking wait too, while the cloud folder is in the trash', async () => {
         const missing = await partlyBack();
         const walk = engine as unknown as { reconcileDirectoryIncremental?: () => Promise<void> };
-        walk.reconcileDirectoryIncremental = async () => void (cloud = gone); // Reaches none of them; not told yet
+        const there = new Map(drive.nodes);
+        walk.reconcileDirectoryIncremental = async () => {
+            cloud = gone; // Not told yet; what is in it is gone with it
+            for (const uid of there.keys()) if (uid !== drive.root.uid) drive.nodes.delete(uid);
+        };
         await engine.confirmFilesMissingDeleted(missing);
         await passed();
         expect(drive.calls.trashed).toEqual([]);
-        expect(records.getItemByPath('b.txt')).not.toBeNull();
+        expect(records.getItemByPath('b.txt')).not.toBeNull(); // Not taken for gone from Proton Drive
         delete walk.reconcileDirectoryIncremental;
-        cloud = null; // Moved back: what was confirmed goes now
+        cloud = null; // Restored: what was confirmed goes now
+        for (const [uid, node] of there) drive.nodes.set(uid, node);
         await passed();
         expect(drive.calls.trashed.flat()).toHaveLength(2);
         expect(records.getItemByPath('b.txt')).toBeNull();
