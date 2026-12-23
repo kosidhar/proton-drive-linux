@@ -75,14 +75,16 @@ export class RecentOwnChanges {
     }
 
     // The user made this version the current one again, from here (#733), with these others there: Proton Drive answering
-    // with it is no late answer
+    // with it is no late answer, and with one of them is one
     noteRestored(nodeUid: string, version: PastVersion, others: PastVersion[]): void {
         this.endRestored(nodeUid, version);
-        this.restored.set(nodeUid, { version, others, at: this.now() });
-        const versions = this.superseded.get(nodeUid) ?? [];
+        const at = this.now();
+        this.restored.set(nodeUid, { version, others, at });
+        // It replaces every other version there was, those that never came down here too
+        const replaced = [...(this.superseded.get(nodeUid) ?? []), ...others.map((other) => ({ version: other, at }))];
         this.superseded.set(
             nodeUid,
-            versions.filter((seen) => !sameVersion(seen.version, version)),
+            replaced.filter((seen) => !sameVersion(seen.version, version)),
         );
     }
 

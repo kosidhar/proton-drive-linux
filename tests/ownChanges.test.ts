@@ -92,6 +92,15 @@ describe('RecentOwnChanges (#567)', () => {
             expect([late(same, v('aaa')), late(same, v('bbb')), late(same, v('ccc'))]).toEqual([true, true, false]);
         });
 
+        test('replaces every other version there was, those never here too', () => {
+            const own = new RecentOwnChanges(() => 0);
+            own.noteRestored('n', v('aaa'), [v('bbb'), v('ccc')]);
+            own.noteRecorded('n', v('zzz'), v('aaa'));
+            expect([late(own, v('aaa')), late(own, v('bbb')), late(own, v('ccc'))]).toEqual([false, true, true]);
+            own.noteRestored('n', v('bbb'), [v('aaa'), v('ccc')]);
+            expect([late(own, v('aaa')), late(own, v('bbb')), late(own, v('ccc'))]).toEqual([true, false, true]);
+        });
+
         test('is let through for the window only', () => {
             let now = 0;
             const own = new RecentOwnChanges(() => now);
