@@ -2466,6 +2466,10 @@ export class ProtonDriveSyncEngine {
                 this.clearPendingUpload(relPath);
                 return;
             }
+            if (this.goneFromHere(relPath)) {
+                this.clearPendingUpload(relPath); // Moved away since it was listed: nothing is made for it (#768)
+                return;
+            }
             // New local item -> upload/create on Proton Drive
             const parentNode = await this.ensureParentFolderNode(relPath, remoteMap, since);
             if (localInfo.isDirectory) {
@@ -3330,7 +3334,8 @@ export class ProtonDriveSyncEngine {
         since: number,
         existingNodeUid?: string,
         collisionMode: 'new-revision' | 'skip' = 'new-revision',
-        // Says whether a file that failed to upload is gone by the user's doing: the caller reports that, not a failure
+        // Says whether a file that failed to upload is gone by the user's doing (by default, whether it is gone): the
+        // caller reports that, not a failure
         leftByTheUser?: () => Promise<boolean>,
     ): Promise<UploadResult> {
         // Every look that would upload a file leaves one held as cut short alone (#300); this is for one held while that
@@ -3436,7 +3441,7 @@ export class ProtonDriveSyncEngine {
             }
             return result;
         } catch (error: unknown) {
-            if ((error as NodeJS.ErrnoException).code === 'ENOENT' && leftByTheUser && (await leftByTheUser())) {
+            if (saysGone(error) && (leftByTheUser ? await leftByTheUser() : this.goneFromHere(relPath))) {
                 throw error;
             }
             const msg = error instanceof Error ? error.message : String(error);
@@ -4029,6 +4034,15 @@ export class ProtonDriveSyncEngine {
             return lstatSync(fullPath, { throwIfNoEntry: false }) !== undefined;
         } catch {
             return false;
+        }
+    }
+
+    // Whether an item is gone from here for certain: one that can't be looked at (EACCES, EIO) isn't
+    private goneFromHere(relPath: string): boolean {
+        try {
+            return lstatSync(this.localPath(relPath), { throwIfNoEntry: false }) === undefined;
+        } catch (error: unknown) {
+            return saysGone(error);
         }
     }
 
@@ -10439,6 +10453,12 @@ export class ProtonDriveSyncEngine {
                 try {
                     await this.reconcileSinglePath(relPath, remoteChild, localChild, dbRecord, remoteMap, stepSettings, since);
                 } catch (error: unknown) {
+                    if (localChild && saysGone(error) && this.goneFromHere(relPath)) {
+                        // Moved or deleted here since this pass listed it: no failure (#768), and no proof of a delete
+                        // either. The next pass finds it missing, and decides as it does for anything missing
+                        this.clearPendingUpload(relPath);
+                        continue;
+                    }
                     this.itemFailed(relPath, error, failed);
                     continue; // Nor what is in it, this pass
                 }
