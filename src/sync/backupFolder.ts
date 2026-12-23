@@ -74,7 +74,7 @@ export function refusalToBackUp(
     const other = opts.others.find((o) => pathsOverlap(dir, o));
     if (other !== undefined) return `${shown(dir)} and ${shown(other)}, which is backed up, are inside one another`;
     if (opts.ownDirs.some((own) => pathsOverlap(dir, own))) {
-        return `${shown(dir)} holds files the Proton Drive app keeps for itself: choose a folder inside it instead`;
+        return `${shown(dir)} is, or holds, where the Proton Drive app keeps its own files: choose another folder`;
     }
     const unsafe = unsafeFolderReason(dir);
     if (unsafe !== null) return unsafe;

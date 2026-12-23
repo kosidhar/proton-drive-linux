@@ -119,7 +119,7 @@ function setup(opts: { fuseOk?: boolean; wanted?: boolean; loggedIn?: boolean; m
     let engine!: ProtonDriveSyncEngine;
     let controller!: DriveController;
     // A daemon start: a new engine and controller on the same database and folders
-    const start = (more: { fuseOk?: boolean; moveSeams?: MoveSeams } = {}) => {
+    const start = (more: { fuseOk?: boolean; moveSeams?: MoveSeams; otherFolders?: () => string[] } = {}) => {
         engine = new ProtonDriveSyncEngine(drive.sdk, drive.eventsManager, { isLoggedIn: () => opts.loggedIn ?? false }, stateDb, logger, {
             ...uploadAtOnce,
             backingDir,
@@ -132,6 +132,7 @@ function setup(opts: { fuseOk?: boolean; wanted?: boolean; loggedIn?: boolean; m
             backingDir,
             logger,
             fuseOk: more.fuseOk ?? opts.fuseOk ?? true,
+            otherFolders: more.otherFolders,
             makeSupervisor: (mountpoint) => {
                 const s = new FakeSupervisor(mountpoint);
                 supervisors.push(s);
@@ -149,7 +150,7 @@ function setup(opts: { fuseOk?: boolean; wanted?: boolean; loggedIn?: boolean; m
         return { engine, controller };
     };
     // What startSyncDaemon does with them
-    const boot = async (more: { fuseOk?: boolean; moveSeams?: MoveSeams } = {}) => {
+    const boot = async (more: Parameters<typeof start>[0] = {}) => {
         const started = start(more);
         await started.controller.settleAtStart();
         await started.engine.start({ backgroundInitialReconcile: false });

@@ -43,7 +43,7 @@ describe('a backed-up local folder', () => {
         expect(refusal(path.join(home, 'ProtonDrive'))).toContain('inside one another');
         mkdirSync(path.join(home, 'ProtonDrive', 'Sub'));
         expect(refusal(path.join(home, 'ProtonDrive', 'Sub'))).toContain('inside one another');
-        expect(refusal(path.join(home, 'app', 'files'))).toContain('keeps for itself');
+        expect(refusal(path.join(home, 'app', 'files'))).toContain('keeps its own files');
         expect(refusal(docs, { others: [docs] })).toContain('already backed up');
         mkdirSync(path.join(docs, 'Taxes'));
         expect(refusal(path.join(docs, 'Taxes'), { others: [docs] })).toContain('which is backed up');
