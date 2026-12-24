@@ -1573,6 +1573,9 @@ fn a_file_still_open_whole_is_not_read_in_parts_once_its_space_is_freed() {
     std::fs::remove_file(h.backing.join("film.mkv")).unwrap();
     until("online-only once more", online_only);
     until("read in parts once nothing has it open whole", || {
+        // The close reaches the helper after drop returns (#783): an open before that downloads the file whole again, and
+        // it would then stay here, never read in parts
+        let _ = std::fs::remove_file(h.backing.join("film.mkv"));
         std::fs::File::open(&path).unwrap().read_exact_at(&mut [0u8; 10], 0).unwrap();
         !parts_asked(&h).is_empty()
     });
