@@ -1,12 +1,13 @@
 //! The folders backed up under this computer in Proton Drive's Computers (#514): what the status says of them, their card
-//! and problems on Home, and Settings' card to add and remove them and to name this computer.
+//! and problems on Home, and the Backups page (#780), which adds, opens and removes them and names this computer.
 
 use std::path::Path;
 use std::process::Command;
 
-use eframe::egui::{self, Align, Layout, RichText, Vec2};
+use eframe::egui::{self, Align, RichText, Vec2};
 use serde::{Deserialize, Serialize};
 
+use crate::chrome::OPEN_IN_FILES;
 use crate::home::{self, Tone};
 use crate::{
     action_button, action_button_named, card_frame, control_request_at, icons, settings, shown_folder, ActiveTransfer, ButtonKind,
@@ -56,6 +57,15 @@ pub enum FolderProblem {
 /// My files keeps them online-only, this downloads them again.
 pub const DOWNLOAD_AGAIN: &str = "download-again";
 pub const DELETE_IN_CLOUD: &str = "delete-in-cloud";
+
+/// The Backups page before the first folder. A backup here syncs both ways, which the word alone doesn't say.
+pub const EMPTY_TITLE: &str = "Back up other folders";
+pub const EMPTY_HOW: &str = "Choose a folder, such as Documents. It stays where it is on this computer and syncs both ways with a copy in Proton Drive, under Computers: what you change or delete in one place changes in the other.";
+pub const SIGN_IN_FIRST: &str = "Sign in on Home to back up folders.";
+/// The page with a daemon before #514, still running after an update
+pub const OLDER_SERVICE: &str =
+    "The background service is an older version, which can't back up folders. Quit Proton Drive from its tray icon and open it again.";
+const RENAMING: &str = "Renaming…";
 
 /// The folders backed up; none from a daemon before #514.
 pub fn folders(status: &DaemonStatus) -> &[BackupFolder] {
@@ -142,6 +152,16 @@ pub fn held_names_text(path: &str, n: u64) -> String {
     )
 }
 
+/// Why a folder needs the user, as the Backups page says it under the folder. The choice about missing files is Home's.
+pub fn problem_text(path: &str, problem: &FolderProblem) -> String {
+    match problem {
+        FolderProblem::Missing(missing) => format!("{} Home asks what to do.", missing.message),
+        FolderProblem::Stopped(why) => why.clone(),
+        FolderProblem::Failed(n) => failed_text(path, *n),
+        FolderProblem::HeldNames(n) => held_names_text(path, *n),
+    }
+}
+
 /// POST /backup/add, /backup/remove, /backup/rename or /backup/files-missing on the control socket.
 pub fn request_at(socket: &Path, route: &str, body: &serde_json::Value) -> Result<(), String> {
     control_request_at(socket, "POST", route, Some(body), crate::DRIVE_READ_TIMEOUT).map(|_| ())
@@ -152,6 +172,34 @@ pub fn pick_folder() -> Option<String> {
     let out = Command::new("zenity").args(["--file-selection", "--directory", "--title=Choose a folder to back up"]).output().ok()?;
     let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (out.status.success() && !chosen.is_empty()).then_some(chosen)
+}
+
+/// Quiet words of the page, wrapped.
+fn note(ui: &mut egui::Ui, text: &str) {
+    ui.add(egui::Label::new(RichText::new(text).size(12.5).color(TEXT_MUTED())).wrap());
+}
+
+/// One folder on Home: its path, cut short to the room its state leaves, highlighted under the pointer.
+fn folder_row(ui: &mut egui::Ui, folder: &BackupFolder) -> egui::Response {
+    let (state, tone) = folder_state(folder);
+    let path = shown_folder(&folder.path);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), egui::Sense::click());
+    let (enabled, name) = (ui.is_enabled(), format!("Show {} in Backups", folder_name(&folder.path)));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, &name));
+    ui.ctx().accesskit_node_builder(resp.id, |node| node.set_description(format!("{path}: {state}")));
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter().rect_filled(rect.expand2(Vec2::new(6.0, 0.0)), egui::CornerRadius::same(6), crate::BG_CARD_ALT());
+    }
+    let (painter, y) = (ui.painter(), rect.center().y);
+    let state = painter.text(egui::pos2(rect.right(), y), egui::Align2::RIGHT_CENTER, state, egui::FontId::proportional(12.5), home::tone_color(tone));
+    painter.text(egui::pos2(rect.left(), y), egui::Align2::LEFT_CENTER, icons::FOLDER, icons::font(18.0), TEXT_MUTED());
+    let (x, font) = (rect.left() + 26.0, egui::FontId::proportional(13.5));
+    let shown = crate::truncate_end_to_width(painter, &path, &font, (state.left() - 12.0 - x).max(40.0));
+    painter.text(egui::pos2(x, y), egui::Align2::LEFT_CENTER, shown, font, TEXT_PRIMARY());
+    crate::focus_ring(ui, &resp, 6.0);
+    crate::scroll_to_focused(ui, &resp);
+    resp.on_hover_text(&folder.path)
 }
 
 impl ProtonDriveNativeApp {
@@ -179,31 +227,22 @@ impl ProtonDriveNativeApp {
         self.send_backup("/backup/files-missing", path, "Working…".into(), body);
     }
 
-    /// Home's card: each folder and how it is. Its problems are under Needs attention.
+    /// Home's card: each folder and how it is; a click on one opens the Backups page. Its problems are under Needs
+    /// attention.
     pub(crate) fn render_backup_folders(&mut self, ui: &mut egui::Ui) {
+        let mut open = false;
         card_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.label(RichText::new("Backed-up folders").font(crate::bold(13.0)).color(TEXT_MUTED()));
+            ui.add_space(4.0);
+            ui.spacing_mut().item_spacing.y = 2.0;
             for folder in folders(&self.status) {
-                ui.add_space(8.0);
-                let (state, tone) = folder_state(folder);
-                let state = RichText::new(state).size(12.5).color(home::tone_color(tone));
-                ui.horizontal(|ui| {
-                    crate::decoration(ui, icons::FOLDER, 18.0, TEXT_MUTED());
-                    let state_w = egui::WidgetText::from(state.clone())
-                        .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body)
-                        .size()
-                        .x;
-                    // The state whole, and the path cut short to the room left
-                    let path_w = (ui.available_width() - state_w - 2.0 * ui.spacing().item_spacing.x).max(40.0);
-                    ui.allocate_ui_with_layout(Vec2::new(path_w, 20.0), Layout::left_to_right(Align::Center), |ui| {
-                        ui.set_min_width(path_w);
-                        home::elided(ui, RichText::new(shown_folder(&folder.path)).size(13.5).color(TEXT_PRIMARY()), &folder.path);
-                    });
-                    ui.label(state);
-                });
+                open |= folder_row(ui, folder).clicked();
             }
         });
+        if open {
+            self.open_tab(NavTab::Backups);
+        }
     }
 
     /// One folder's problem under Needs attention.
@@ -220,9 +259,9 @@ impl ProtonDriveNativeApp {
                 ui.add_space(2.0);
                 ui.add(egui::Label::new(RichText::new(why).size(12.5).color(TEXT_MUTED())).wrap());
                 ui.add_space(8.0);
-                let name = format!("Show {} in Settings", folder_name(path));
-                if action_button_named(ui, ButtonKind::Secondary, None, "Show in Settings", &name, 30.0).clicked() {
-                    self.open_tab(NavTab::Settings);
+                let name = format!("Show {} in Backups", folder_name(path));
+                if action_button_named(ui, ButtonKind::Secondary, None, "Show in Backups", &name, 30.0).clicked() {
+                    self.open_tab(NavTab::Backups);
                 }
             }
         });
@@ -269,54 +308,127 @@ impl ProtonDriveNativeApp {
         }
     }
 
-    /// Settings' card: this computer's name, each folder with Remove…, and Add a folder…
-    pub(crate) fn render_backup_card(&mut self, ui: &mut egui::Ui) {
-        let Some(folders) = self.status.backups.clone() else {
-            return; // A daemon before #514
-        };
-        if self.this_computer() != self.backup.rename_of {
-            self.backup.rename = None; // Typed for another account's computer, or for one that is gone
-        }
-        let can = self.daemon_online && self.backup.working.is_none();
-        let (mut remove, mut add, mut save) = (None, false, false);
+    /// The Backups page: this computer's name, then each folder with Open in Files and Remove…, and Add a folder…
+    pub(crate) fn render_backups(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().id_salt("backups_scroll").auto_shrink([false, false]).show(ui, |ui| {
+            egui::Frame::NONE.inner_margin(crate::SCROLL_GUTTER).show(ui, |ui| {
+                let offline = (!self.daemon_online)
+                    .then(|| home::status_summary(&self.status, false, self.initial_connecting, 0, home::now_ms()).headline);
+                let Some(folders) = self.status.backups.clone() else {
+                    card_frame().show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        note(ui, offline.as_deref().unwrap_or(OLDER_SERVICE));
+                    });
+                    return;
+                };
+                if self.this_computer() != self.backup.rename_of {
+                    self.backup.rename = None; // Typed for another account's computer, or for one that is gone
+                }
+                let can = self.daemon_online && self.backup.working.is_none();
+                if let Some(computer) = self.status.computer.clone() {
+                    self.render_computer_card(ui, &computer, can);
+                    ui.add_space(14.0);
+                }
+                let waits = offline.or_else(|| (!self.status.logged_in).then(|| SIGN_IN_FIRST.to_string()));
+                self.render_folders_card(ui, &folders, waits.as_deref(), can);
+            });
+        });
+    }
+
+    fn render_computer_card(&mut self, ui: &mut egui::Ui, computer: &str, can: bool) {
+        let mut save = false;
         card_frame().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            settings::card_heading(
-                ui,
-                "Backed-up folders",
-                Some("Other folders, such as Documents, synced both ways with Proton Drive"),
-                Some("They stay where they are on this computer. In Proton Drive they are under Computers, in this computer's name."),
-            );
+            save = self.render_computer_name(ui, computer, can);
+            if self.backup.working.as_deref() == Some(RENAMING) {
+                ui.add_space(8.0);
+                crate::working_line(ui, RENAMING);
+            }
+            if let Some((_, error)) = self.backup.error.as_ref().filter(|(about, _)| about.is_empty()) {
+                ui.add_space(8.0);
+                ui.add(egui::Label::new(RichText::new(error).size(12.5).color(DANGER_TEXT())).wrap());
+            }
+        });
+        if save {
+            let name = self.backup.rename.clone().unwrap_or_default();
+            self.send_backup("/backup/rename", "", RENAMING.into(), serde_json::json!({ "name": name.trim() }));
+        }
+    }
+
+    /// `waits`: why nothing can be added now, if so.
+    fn render_folders_card(&mut self, ui: &mut egui::Ui, folders: &[BackupFolder], waits: Option<&str>, can: bool) {
+        let (mut remove, mut add) = (None, false);
+        let problems = problems(&self.status);
+        card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            if folders.is_empty() {
+                home::card_title(ui, EMPTY_TITLE);
+                ui.add_space(4.0);
+                note(ui, EMPTY_HOW);
+            } else {
+                settings::card_heading(
+                    ui,
+                    "Backed-up folders",
+                    Some("Other folders, such as Documents, synced both ways with Proton Drive"),
+                    Some("They stay where they are on this computer. In Proton Drive they are under Computers, in this computer's name. What you change or delete in one place changes in the other."),
+                );
+            }
+            if let Some(waits) = waits {
+                ui.add_space(8.0);
+                note(ui, waits);
+            }
             ui.add_space(10.0);
-            for folder in &folders {
+            for folder in folders {
                 let state = folder_state(folder).0;
-                settings::setting_row(ui, &shown_folder(&folder.path), Some(&state), None, |ui| {
-                    let name = format!("Remove {} from backup…", folder_name(&folder.path));
-                    let button =
-                        ui.add_enabled_ui(can, |ui| action_button_named(ui, ButtonKind::Secondary, None, "Remove…", &name, 30.0)).inner;
-                    if button.clicked() {
-                        remove = Some(folder.path.clone());
-                    }
-                    button
+                let width = |label| crate::action_button_width(ui, None, label);
+                let buttons_w = width(OPEN_IN_FILES) + width("Remove…") + ui.spacing().item_spacing.x;
+                let path = shown_folder(&folder.path);
+                // Beside the buttons, the path has the room they leave: two are more than a row keeps for its control
+                let shown = if ui.available_width() < settings::STACKED_BELOW {
+                    path.clone()
+                } else {
+                    let room = ui.available_width() - buttons_w - settings::CONTROL_GAP - 2.0 * ui.spacing().item_spacing.x;
+                    crate::truncate_end_to_width(ui.painter(), &path, &egui::FontId::proportional(settings::LABEL_SIZE), room)
+                };
+                let label = settings::setting_row(ui, &shown, Some(&state), None, |ui| {
+                    let (open_name, remove_name) =
+                        (format!("Open {} in Files", folder_name(&folder.path)), format!("Remove {} from backup…", folder_name(&folder.path)));
+                    // Left to right for the Tab key too, wherever the row puts them
+                    ui.allocate_ui_with_layout(Vec2::new(buttons_w, 30.0), egui::Layout::left_to_right(Align::Center), |ui| {
+                        if action_button_named(ui, ButtonKind::Secondary, None, OPEN_IN_FILES, &open_name, 30.0).clicked() {
+                            home::open_in_files(Path::new(&folder.path));
+                        }
+                        let button = ui
+                            .add_enabled_ui(can, |ui| action_button_named(ui, ButtonKind::Secondary, None, "Remove…", &remove_name, 30.0))
+                            .inner;
+                        if button.clicked() {
+                            remove = Some(folder.path.clone());
+                        }
+                        button
+                    })
+                    .inner
                 });
+                if shown != path {
+                    ui.ctx().accesskit_node_builder(label.id, |node| node.set_value(path.as_str()));
+                    label.on_hover_text(&path);
+                }
+                for (_, problem) in problems.iter().filter(|(path, _)| *path == folder.path) {
+                    note(ui, &problem_text(&folder.path, problem));
+                }
                 ui.add_space(settings::ROW_GAP);
             }
+            ui.add_space(4.0);
+            let kind = if folders.is_empty() { ButtonKind::Primary } else { ButtonKind::Secondary };
             add = ui
                 .add_enabled_ui(can && self.status.logged_in, |ui| {
-                    action_button(ui, ButtonKind::Secondary, Some(icons::FOLDER_OPEN), "Add a folder…", 32.0).clicked()
+                    action_button(ui, kind, Some(icons::FOLDER_OPEN), "Add a folder…", 32.0).clicked()
                 })
                 .inner;
-            if let Some(computer) = self.status.computer.clone() {
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(10.0);
-                save = self.render_computer_name(ui, &computer, can);
-            }
-            if let Some(working) = &self.backup.working {
+            if let Some(working) = self.backup.working.as_deref().filter(|working| *working != RENAMING) {
                 ui.add_space(8.0);
                 crate::working_line(ui, working);
             }
-            if let Some((_, error)) = &self.backup.error {
+            if let Some((_, error)) = self.backup.error.as_ref().filter(|(about, _)| !about.is_empty()) {
                 ui.add_space(8.0);
                 ui.add(egui::Label::new(RichText::new(error).size(12.5).color(DANGER_TEXT())).wrap());
             }
@@ -330,9 +442,22 @@ impl ProtonDriveNativeApp {
             self.backup.error = None;
             let _ = self.tx.send(WorkerCommand::BackupPick);
         }
-        if save {
-            let name = self.backup.rename.clone().unwrap_or_default();
-            self.send_backup("/backup/rename", "", "Renaming…".into(), serde_json::json!({ "name": name.trim() }));
+    }
+
+    /// Settings' one line about them: 0.3.0 had them there, and its notes say so.
+    pub(crate) fn render_backups_link_card(&mut self, ui: &mut egui::Ui) {
+        let mut open = false;
+        card_frame().show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let hint = "Other folders, such as Documents, synced both ways. They have a page of their own.";
+            settings::setting_row(ui, "Backed-up folders", Some(hint), None, |ui| {
+                let button = action_button(ui, ButtonKind::Secondary, None, "Show Backups", 32.0);
+                open = button.clicked();
+                button
+            });
+        });
+        if open {
+            self.open_tab(NavTab::Backups);
         }
     }
 

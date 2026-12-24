@@ -6,6 +6,12 @@ pre-release.
 
 ## [Unreleased]
 
+### Changed
+
+- **Backing up other folders has a page of its own:** **Backups**, in the app's left bar, with each folder and how it is,
+  what is wrong when one needs you, **Open in Files**, **Remove…**, **Add a folder…** and this computer's name. It was a card
+  in Settings, which now has a button to the page, as each folder on Home does (#780).
+
 ## [0.3.0] - 2026-12-23
 
 ### Added

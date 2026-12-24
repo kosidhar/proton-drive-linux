@@ -88,8 +88,10 @@ shrink() {
 shot home dark --tab home
 shot shared dark --tab shared --fake-shared readme
 shot shared-with-me dark --tab shared-with-me --fake-shared-with-me readme
+shot backups dark --tab backups
 shot activity dark --tab activity
 shot settings dark --tab settings
+shot versions dark --fake-versions list
 shot share dark --fake-share readme --share "/home/user/ProtonDrive/Documents/Lease agreement.pdf"
 
 # The demo daemon logs what it was asked and doesn't know: show it, to find what a page needs

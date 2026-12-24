@@ -27,6 +27,8 @@ pub fn add_to_fonts(fonts: &mut egui::FontDefinitions) {
 pub const HOME: &str = ph::HOUSE;
 /// The Shared section, with Proton's chain for it
 pub const SHARED: &str = ph::LINK;
+/// The Backups page: other folders, going up to Proton Drive (and back)
+pub const BACKUPS: &str = ph::CLOUD_ARROW_UP;
 pub const ACTIVITY: &str = ph::CLOCK_COUNTER_CLOCKWISE;
 pub const SETTINGS: &str = ph::GEAR;
 
@@ -94,10 +96,10 @@ pub const MORE: &str = ph::DOTS_THREE;
 
 /// Every icon, for the tests
 #[cfg(test)]
-pub const ALL: [&str; 39] = [
+pub const ALL: [&str; 40] = [
     HOME, SHARED, ACTIVITY, SETTINGS, FOLDER_OPEN, TRASH, SYNC, PAUSE, RESUME, CHECK, WARNING, OFFLINE, LINK,
     LINK_BROKEN, LOCK, CLOCK, PEOPLE, COPY, MANAGE, WEB, REFRESH, SEARCH, INFO, SIGN_OUT, SIGN_IN, REMOVE, FOLDER, FILE,
-    ONLINE_ONLY, MOUNT, RESTART, MOVE_BACK, KEEP_BOTH, KEEP_LOCAL, KEEP_REMOTE, PERSON, DOC, SHEET, MORE,
+    ONLINE_ONLY, MOUNT, RESTART, MOVE_BACK, KEEP_BOTH, KEEP_LOCAL, KEEP_REMOTE, PERSON, DOC, SHEET, MORE, BACKUPS,
 ];
 
 #[cfg(test)]

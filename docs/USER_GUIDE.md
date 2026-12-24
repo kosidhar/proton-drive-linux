@@ -206,6 +206,8 @@ Files downloads more than 20 files in a minute, for example a code indexer or `r
   browser, as yours do. On the page, an item's **⋯** menu has **Show in Files**, which opens the folder with the item
   selected. To hide the folder, turn off **Show Shared with me in the drive** in Settings; that also removes the files
   opened from it.
+- **Backups:** the [other folders you back up](#backing-up-other-folders): how each is, and adding, opening or removing
+  them.
 - **Activity:** what was synced, with a search. Click an entry for its details, and for **Show in Files**, **Open** and
   **Version history** when the file is on this computer or in the drive.
 - **Version history:** the versions Proton Drive keeps of a file, newest first, with when each was saved, its size and
@@ -264,9 +266,9 @@ example because the disk is full, Home lets you finish it, move it back, or retr
 Folders outside your Proton Drive folder, such as `~/Documents`, can be backed up too. Each appears in Proton Drive under
 **Computers**, in this computer's name, and syncs both ways: a change on either side reaches the other.
 
-In the app, **Settings › Backed-up folders** has **Add a folder…**, **Remove…** for each folder (the folder and its copy
-in Proton Drive both stay), and **Rename…** for this computer's name in Proton Drive. Home shows how each folder is, what
-it uploads and downloads, and what needs you. In a terminal, `protondrive backup add ~/Documents`, `backup list` and
+The app's **Backups** page has **Add a folder…**, **Open in Files** and **Remove…** for each folder (removing one keeps both
+the folder and its copy in Proton Drive), and **Rename…** for this computer's name in Proton Drive. Home shows how each
+folder is, what it uploads and downloads, and what needs you. In a terminal, `protondrive backup add ~/Documents`, `backup list` and
 `backup remove ~/Documents` do the same.
 
 - Everything in the folder is kept on this computer: there are no online-only files in it.

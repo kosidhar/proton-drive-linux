@@ -280,6 +280,7 @@ enum NavTab {
     Home,
     Shared,
     SharedWithMe,
+    Backups,
     Activity,
     Settings,
 }
@@ -292,6 +293,7 @@ fn parse_tab(name: &str) -> NavTab {
         "settings" | "about" => NavTab::Settings,
         "shared" => NavTab::Shared,
         "shared-with-me" => NavTab::SharedWithMe,
+        "backups" => NavTab::Backups,
         _ => NavTab::Home,
     }
 }
@@ -3512,6 +3514,7 @@ impl ProtonDriveNativeApp {
                     NavTab::Home => self.render_home(ui),
                     NavTab::Shared => self.render_shared(ui),
                     NavTab::SharedWithMe => self.render_shared_with_me(ui),
+                    NavTab::Backups => self.render_backups(ui),
                     NavTab::Activity => self.render_activity(ui),
                     NavTab::Settings => self.render_settings_tab(ui),
                 }
@@ -3536,7 +3539,7 @@ impl ProtonDriveNativeApp {
                     self.render_drive_card(ui, vfs.as_ref());
                     ui.add_space(14.0);
                     if self.status.backups.is_some() {
-                        self.render_backup_card(ui);
+                        self.render_backups_link_card(ui);
                         ui.add_space(14.0);
                     }
                     if vfs.is_some() {
@@ -5384,7 +5387,8 @@ USAGE:
   protondrive-gui [OPTIONS]
 
 OPTIONS:
-  --tab <TAB>           initial section (home | shared | shared-with-me | activity | settings | about)
+  --tab <TAB>           initial section (home | shared | shared-with-me | backups | activity |
+                        settings | about)
   --screenshot <PATH>   render UI, save a PNG screenshot to PATH, and exit
   --search <QUERY>      pre-fill the activity search
   --share <PATH>        open the share window for the item at the absolute PATH (in a running app too)
@@ -10216,7 +10220,7 @@ mod tests {
         };
 
         for signed_in in [true, false] {
-            for zoom in [1.7, 1.8, 2.0, 3.0] {
+            for zoom in [1.5, 1.7, 1.8, 2.0, 3.0] {
                 let mut h = if signed_in {
                     home_with(|s| s.account = Some(three_of_510()))
                 } else {
@@ -10242,8 +10246,8 @@ mod tests {
                         );
                     }
                 }
-                // At 1.7x, all five sections still fit in the window without scrolling (Shared with me made them five)
-                if zoom <= 1.7 {
+                // At 1.5x, all six sections still fit in the window without scrolling (Backups made them six, #780)
+                if zoom <= 1.5 {
                     assert!(
                         settings.bottom() <= h.screen.y,
                         "signed_in={signed_in} zoom={zoom}: Settings {settings:?} should stay visible in {:?}",
@@ -10523,7 +10527,7 @@ mod tests {
     #[test]
     fn the_top_bar_titles_each_section_once() {
         let mut h = Harness::new();
-        for tab in [NavTab::Home, NavTab::Shared, NavTab::Activity, NavTab::Settings] {
+        for tab in [NavTab::Home, NavTab::Shared, NavTab::Backups, NavTab::Activity, NavTab::Settings] {
             h.app.open_tab(tab);
             h.frames(3);
             let title = chrome::tab_title(tab);
@@ -10776,7 +10780,7 @@ mod tests {
         let inside = |h: &Harness, r: egui::Rect| {
             r.left() > SIDEBAR_EDGE && r.right() <= h.screen.x && r.top() >= 0.0 && r.bottom() <= chrome::TOP_BAR_HEIGHT
         };
-        for tab in [NavTab::Home, NavTab::Shared, NavTab::Activity, NavTab::Settings] {
+        for tab in [NavTab::Home, NavTab::Shared, NavTab::Backups, NavTab::Activity, NavTab::Settings] {
             h.app.open_tab(tab);
             h.frames(3);
             let title = chrome::tab_title(tab);
@@ -13114,10 +13118,153 @@ mod tests {
         );
     }
 
+    /// The Backups page (#780), signed in, with these folders backed up.
+    fn backups_page(folders: serde_json::Value) -> Harness {
+        let mut h = Harness::new();
+        h.app.status.logged_in = true;
+        h.app.open_tab(NavTab::Backups);
+        h.sent();
+        with_backups(&mut h, folders);
+        h
+    }
+
+    // #780: backing up folders has a page of its own in the left bar, easy to find with no folder yet
     #[test]
-    fn settings_adds_and_removes_a_backed_up_folder_only_after_asking() {
-        let mut h = Harness::settings(None, None);
-        assert!(h.text_at("Backed-up folders").is_none(), "a daemon before #514 has none");
+    fn the_left_bar_opens_the_backups_page() {
+        let mut h = Harness::new();
+        let row = |h: &Harness, name: &str| h.widgets_at_all(name).into_iter().find(|p| p.x < SIDEBAR_EDGE).unwrap_or_else(|| panic!("no {name}"));
+        let (with_me, backups, activity) = (row(&h, "Shared with me"), row(&h, "Backups"), row(&h, "Activity"));
+        assert!(with_me.y < backups.y && backups.y < activity.y, "between Shared with me and Activity");
+        h.click(backups);
+        assert_eq!(h.app.tab, NavTab::Backups);
+        assert!(title_is_bold(&h, "Backups"));
+        assert_eq!(parse_tab("backups"), NavTab::Backups);
+    }
+
+    #[test]
+    fn the_backups_page_says_what_backing_up_does_before_the_first_folder() {
+        let mut h = backups_page(serde_json::json!([]));
+        assert!(h.text_at(backups::EMPTY_TITLE).is_some());
+        assert!(h.text_at(backups::EMPTY_HOW).is_some());
+        assert!(backups::EMPTY_HOW.contains("both ways") && backups::EMPTY_HOW.contains("delete"), "a backup here isn't a one-way copy");
+        h.click(h.text_at("Add a folder…").unwrap());
+        assert_eq!(h.sent(), vec!["pick a folder"]);
+        // Signed out, nothing can be added, and the page says why
+        h.app.backup.working = None;
+        h.app.status.logged_in = false;
+        h.frames(2);
+        assert!(h.text_at(backups::SIGN_IN_FIRST).is_some());
+        h.click(h.text_at("Add a folder…").unwrap());
+        assert_eq!(h.sent(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_backups_page_says_when_the_service_is_older_or_out_of_reach() {
+        let mut h = Harness::new();
+        h.app.open_tab(NavTab::Backups);
+        h.app.status.backups = None;
+        h.frames(2);
+        assert!(h.text_at(backups::OLDER_SERVICE).is_some());
+        assert!(h.text_at("Add a folder…").is_none(), "a daemon before #514 can't");
+        h.app.daemon_online = false;
+        h.frames(2);
+        assert!(h.text_at(backups::OLDER_SERVICE).is_none());
+        assert!(h.text_at("Can't reach Proton Drive's background service").is_some());
+        h.app.initial_connecting = true;
+        h.frames(2);
+        assert!(h.text_at("Connecting…").is_some());
+    }
+
+    #[test]
+    fn a_backed_up_folder_opens_in_files_from_the_page() {
+        let launched = || home::LAUNCHED.with(|l| std::mem::take(&mut *l.borrow_mut()));
+        launched();
+        let mut h = backups_page(serde_json::json!([{ "path": "/data/Docs", "state": "idle" }, { "path": "/data/Music", "state": "idle" }]));
+        h.click(h.widget_at("Open Music in Files").expect("named after its folder"));
+        assert_eq!(launched(), vec!["/data/Music".to_string()]);
+        assert_eq!(h.sent(), Vec::<String>::new(), "nothing goes to the daemon");
+        h.click(h.widget_at("Remove Docs from backup…").unwrap());
+        assert!(h.text_at("Stop backing up Docs?").is_some());
+    }
+
+    #[test]
+    fn the_backups_page_says_why_a_folder_needs_attention() {
+        let missing = serde_json::json!({ "root": "/data/Docs", "names": ["a"], "items": 1, "message": "1 item is missing from /data/Docs." });
+        let h = backups_page(serde_json::json!([
+            { "path": "/data/Docs", "state": "error", "lastError": "1 item…", "filesMissing": missing },
+            { "path": "/data/Photos", "state": "error", "lastError": "Its disk isn't connected." },
+            { "path": "/data/Work", "state": "idle", "failedItems": 2 },
+            { "path": "/data/Music", "state": "idle" },
+        ]));
+        assert_eq!(h.text_at_all("Needs attention").len(), 3);
+        assert!(h.text_at("1 item is missing from /data/Docs. Home asks what to do.").is_some());
+        assert!(h.text_at("Its disk isn't connected.").is_some());
+        assert!(h.text_at("2 files in /data/Work couldn't sync").is_some());
+        assert!(h.text_at("Up to date").is_some());
+    }
+
+    #[test]
+    fn everything_on_the_backups_page_fits_at_any_width() {
+        let path = "/data/a folder with quite a long name, longer than the room there is for it/Documents of last year";
+        let mut h = backups_page(serde_json::json!([{ "path": path, "state": "idle" }]));
+        for width in (640..=1400).step_by(20) {
+            h.resize_zoomed(Vec2::new(width as f32, 540.0), 1.0);
+            let on_page = |h: &Harness, text: &str| {
+                *h.text_rects_all(text).iter().find(|r| r.left() > SIDEBAR_EDGE).unwrap_or_else(|| panic!("no {text} at {width}"))
+            };
+            for name in ["Rename…", chrome::OPEN_IN_FILES, "Remove…", "Add a folder…"] {
+                assert!(on_page(&h, name).right() < h.screen.x, "{name} at {width}");
+            }
+            let (open, remove) = (on_page(&h, chrome::OPEN_IN_FILES), on_page(&h, "Remove…"));
+            assert!(open.right() < remove.left(), "at {width}");
+            let label = h.text_rect_starting("/data/a").expect("the path, whole or shortened");
+            assert!(label.right() < open.left() || label.bottom() < open.top(), "the path runs under the buttons at {width}: {label:?} {open:?}");
+            assert!(h.label_at(path).is_some(), "screen readers get the whole path at {width}");
+        }
+        h.resize_zoomed(Vec2::new(900.0, 540.0), 1.0);
+        tooltips_at_once(&h);
+        let label = h.label_at(path).unwrap();
+        hover(&mut h, label);
+        assert_eq!(h.text_at_all(path).len(), 1, "and so does the pointer, once");
+    }
+
+    #[test]
+    fn home_and_settings_lead_to_the_backups_page() {
+        let mut h = Harness::new();
+        with_backups(
+            &mut h,
+            serde_json::json!([{ "path": "/data/Docs", "state": "idle" }, { "path": "/data/Photos", "state": "error", "lastError": "Its disk isn't connected." }]),
+        );
+        // A folder on Home, with the mouse and with the keyboard
+        h.click(h.text_at("/data/Docs").unwrap());
+        assert_eq!(h.app.tab, NavTab::Backups);
+        h.app.open_tab(NavTab::Home);
+        h.frames(2);
+        tab_to(&mut h, "Show Docs in Backups");
+        press_key(&mut h, egui::Key::Enter);
+        assert_eq!(h.app.tab, NavTab::Backups);
+        // One that isn't syncing
+        h.app.open_tab(NavTab::Home);
+        h.frames(2);
+        h.click(h.text_at("Show in Backups").unwrap());
+        assert_eq!(h.app.tab, NavTab::Backups);
+        // Settings, where 0.3.0 had it
+        h.app.open_tab(NavTab::Settings);
+        h.frames(3);
+        assert!(h.text_at("Add a folder…").is_none() && h.text_at("Rename…").is_none(), "in one place only");
+        h.click(h.text_at("Show Backups").unwrap());
+        assert_eq!(h.app.tab, NavTab::Backups);
+        assert_eq!(h.sent().iter().filter(|s| s.starts_with("/backup")).count(), 0);
+        // A daemon before #514
+        h.app.status.backups = None;
+        h.app.open_tab(NavTab::Settings);
+        h.frames(2);
+        assert!(h.text_at("Show Backups").is_none());
+    }
+
+    #[test]
+    fn the_backups_page_adds_and_removes_a_folder_only_after_asking() {
+        let mut h = backups_page(serde_json::json!([]));
         with_backups(&mut h, serde_json::json!([{ "path": "/data/Docs", "state": "idle" }]));
         assert!(h.text_at("/data/Docs").is_some());
         h.click(h.text_at("Add a folder…").unwrap());
@@ -13148,9 +13295,8 @@ mod tests {
     }
 
     #[test]
-    fn settings_renames_this_computer() {
-        let mut h = Harness::settings(None, None);
-        with_backups(&mut h, serde_json::json!([{ "path": "/data/Docs", "state": "idle" }]));
+    fn the_backups_page_renames_this_computer() {
+        let mut h = backups_page(serde_json::json!([{ "path": "/data/Docs", "state": "idle" }]));
         assert!(h.text_at("laptop").is_some());
         h.click(h.text_at("Rename…").unwrap());
         assert_eq!(h.app.backup.rename.as_deref(), Some("laptop"));
