@@ -44,6 +44,7 @@ downloaded, online only, or syncing.</sub>
 - **Home:** whether you're in sync, and what needs you.
 - **Shared:** your share links (with passwords and expiry dates) and the people you've invited.
 - **Shared with me:** invitations to accept, and what others share with you.
+- **Backups:** the other folders you back up.
 - **Activity:** what was synced.
 - **Version history:** a file's earlier versions, to restore or save as a copy.
 - **Settings:** your account, the drive, and apps blocked from downloading.
@@ -98,7 +99,11 @@ It's used every day on GNOME. Other desktops are less tested, so reports are ver
 <table>
   <tr>
     <td align="center" width="50%"><img src="docs/images/home.png" alt="Home: up to date, the drive mounted, and Proton storage"><br><sub><b>Home</b></sub></td>
+    <td align="center" width="50%"><img src="docs/images/backups.png" alt="Backups: this computer's name, and two folders backed up, both up to date"><br><sub><b>Backups</b></sub></td>
+  </tr>
+  <tr>
     <td align="center" width="50%"><img src="docs/images/activity.png" alt="Activity: what was uploaded, downloaded and shared"><br><sub><b>Activity</b></sub></td>
+    <td align="center" width="50%"><img src="docs/images/versions.png" alt="Version history: a file's earlier versions, each with Save a copy and Restore"><br><sub><b>Version history</b></sub></td>
   </tr>
   <tr>
     <td align="center" width="50%"><img src="docs/images/share.png" alt="The Share window: a link with a password and expiry, and invited people"><br><sub><b>Sharing</b></sub></td>

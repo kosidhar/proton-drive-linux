@@ -17,7 +17,7 @@ use crate::{
 pub(crate) const THEME_CHOICES: [(&str, &str); 3] = [("system", "Follow the system"), ("light", "Light"), ("dark", "Dark")];
 
 /// A setting's label, and its hint under it
-const LABEL_SIZE: f32 = 13.5;
+pub(crate) const LABEL_SIZE: f32 = 13.5;
 const HINT_SIZE: f32 = 12.0;
 /// The room between a setting's label and its hint
 const HINT_GAP: f32 = 2.0;
@@ -26,7 +26,7 @@ pub(crate) const ROW_HEIGHT: f32 = 36.0;
 /// The room between two settings' rows
 pub(crate) const ROW_GAP: f32 = 6.0;
 /// The room between a setting's label and its control
-const CONTROL_GAP: f32 = 16.0;
+pub(crate) const CONTROL_GAP: f32 = 16.0;
 /// The least share of a row its control has, however much its label would take
 const CONTROL_SHARE: f32 = 0.4;
 /// The ⓘ after a label

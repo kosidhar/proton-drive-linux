@@ -62,6 +62,7 @@ pub(crate) fn tab_title(tab: NavTab) -> &'static str {
         NavTab::Home => "Home",
         NavTab::Shared => "Shared",
         NavTab::SharedWithMe => crate::shared_with_me::TITLE,
+        NavTab::Backups => "Backups",
         NavTab::Activity => "Activity",
         NavTab::Settings => "Settings",
     }
@@ -152,13 +153,14 @@ impl ProtonDriveNativeApp {
         }
     }
 
-    /// Home, Shared, Shared with me, Activity and Settings. Home counts what needs the user.
+    /// Home, Shared, Shared with me, Backups, Activity and Settings. Home counts what needs the user.
     fn render_sections(&mut self, ui: &mut egui::Ui) {
         let count = (!self.attention.is_empty()).then(|| self.attention.len().to_string());
         let sections = [
             (NavTab::Home, icons::HOME, "Home", count),
             (NavTab::Shared, icons::SHARED, "Shared", None),
             (NavTab::SharedWithMe, icons::PEOPLE, crate::shared_with_me::TITLE, None),
+            (NavTab::Backups, icons::BACKUPS, "Backups", None),
             (NavTab::Activity, icons::ACTIVITY, "Activity", None),
             (NavTab::Settings, icons::SETTINGS, "Settings", None),
         ];
