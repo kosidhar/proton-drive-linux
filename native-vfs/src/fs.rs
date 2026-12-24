@@ -108,6 +108,7 @@ impl DriveFs {
             shared_root: Mutex::new(None),
             shared_cache: OnceLock::new(),
             shared_work: OnceLock::new(),
+            shared_room: OnceLock::new(),
             stream_cache: OnceLock::new(),
             outdated: Mutex::new(HashMap::new()),
             retries: Mutex::new(Retries::default()),
@@ -255,6 +256,8 @@ struct State {
     /// Where the daemon keeps the working copies of edits of items shared with Editor access (#635); unset, the folder
     /// is read-only
     shared_work: OnceLock<PathBuf>,
+    /// A guard of its own for them, when they are on another disk than My files (#787)
+    shared_room: OnceLock<Option<LocalRoom>>,
     /// Where the daemon keeps the parts of large files read as they come (#516); unset, every file opens whole
     stream_cache: OnceLock<PathBuf>,
     /// Numbers whose path has a newer one, each with that path and the version read in parts under it (see `look_again`)
@@ -1435,10 +1438,25 @@ impl State {
         self.notices.send(Notice::SharedClosed { token, path: rel.to_string(), refused });
     }
 
+    /// The daemon makes the working folder on demand, so compare devices at the first edit. On the same disk,
+    /// count both kinds of writes against the same reading of the space left.
+    fn working_room(&self) -> &LocalRoom {
+        let separate = self.shared_room.get_or_init(|| {
+            let work = self.shared_work.get()?;
+            if matches!((std::fs::metadata(&self.backing), std::fs::metadata(work)), (Ok(a), Ok(b)) if a.dev() == b.dev()) {
+                return None;
+            }
+            let room = LocalRoom::of_disk(work.clone());
+            report_refusals(&room, &self.notices);
+            Some(room)
+        });
+        separate.as_ref().unwrap_or(&self.room)
+    }
+
     /// A write to a working copy, through the disk guard; one it refuses marks the copy cut short (#635)
     fn working_write(&self, fh: FileHandle, offset: u64, data: &[u8]) -> Result<(), Errno> {
         let Some(Handle::Working(working)) = self.handle(fh) else { return Err(Errno::EBADF) };
-        let written = self.write_within_room(&working.file, offset, data);
+        let written = Self::write_within_room(self.working_room(), &working.file, offset, data);
         if written == Err(Errno::ENOSPC) {
             working.refused.store(true, Ordering::SeqCst);
         }
@@ -1454,7 +1472,7 @@ impl State {
     /// A working copy's new size: growing it is the guard's to allow, as for a backing file (#295, #635)
     fn set_working_len(&self, file: &File, size: u64) -> std::io::Result<()> {
         let grows_by = growth(file.metadata()?.len(), 0, size);
-        self.room.allow(grows_by).map_err(|errno| std::io::Error::from_raw_os_error(errno.code()))?;
+        self.working_room().allow(grows_by).map_err(|errno| std::io::Error::from_raw_os_error(errno.code()))?;
         file.set_len(size)
     }
 
@@ -1959,10 +1977,10 @@ impl State {
     /// end, or into a hole), it is the guard's to allow (#295), and one it refuses writes nothing. An overwrite in
     /// place is never refused. A refusal for room, the guard's or the disk's, is marked in the file's write session.
     fn write_at(&self, ino: u64, file: &File, offset: u64, data: &[u8]) -> Result<(), Errno> {
-        self.noting_refusal(ino, self.write_within_room(file, offset, data))
+        self.noting_refusal(ino, Self::write_within_room(&self.room, file, offset, data))
     }
 
-    fn write_within_room(&self, file: &File, offset: u64, data: &[u8]) -> Result<(), Errno> {
+    fn write_within_room(room: &LocalRoom, file: &File, offset: u64, data: &[u8]) -> Result<(), Errno> {
         let meta = file.metadata()?;
         let old_len = meta.len();
         // A file opened to append takes every write at its end, whatever offset the kernel sent (pwrite(2) on Linux)
@@ -1970,7 +1988,7 @@ impl State {
         let at = if flags != -1 && flags & libc::O_APPEND != 0 { old_len } else { offset };
         let end = at.saturating_add(data.len() as u64);
         let holes = hole_bytes(&meta, at, end.min(old_len), seek_in(file));
-        self.room.allow(growth(old_len, at, data.len() as u64).saturating_add(holes))?;
+        room.allow(growth(old_len, at, data.len() as u64).saturating_add(holes))?;
         Ok(file.write_all_at(data, offset)?)
     }
 
@@ -3570,6 +3588,23 @@ mod tests {
         let (daemon, room) = (DaemonClient::new(root.join("d.sock")), room_of(available).0);
         let drive = DriveFs::with_room(backing.clone(), daemon, room, recording().0);
         (drive, root, backing.join("a.txt"))
+    }
+
+    #[test]
+    fn shared_edits_check_room_on_the_disk_holding_the_working_copy() {
+        let (drive, root, path) = guarded_drive("guard-shared-disk", 100 * GB);
+        let s = &drive.state;
+        // /proc is a second file system with zero available bytes. Only its free space is read.
+        // All writes, even if the guard fails, go to the test's temporary file.
+        s.shared_work.set(PathBuf::from("/proc")).unwrap();
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        let working = Arc::new(Working { file, token: None, refused: AtomicFlag::new(false) });
+        let fh = s.add_handle(2, Handle::Working(working.clone()));
+        assert_eq!(s.room.allow(1), Ok(()));
+        assert_eq!(s.working_write(fh, 5, b"!"), Err(Errno::ENOSPC));
+        assert_eq!(s.set_working_len(&working.file, 6).unwrap_err().raw_os_error(), Some(libc::ENOSPC));
+        assert_eq!(std::fs::read(path).unwrap(), b"hello");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
