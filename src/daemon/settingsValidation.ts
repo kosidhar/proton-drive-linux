@@ -1,3 +1,5 @@
+import path from 'node:path';
+
 import { isConflictStrategy, CONFLICT_STRATEGIES, RETIRED_CONFLICT_STRATEGIES, problemWithBlockedApps, problemWithIgnorePatterns } from '../sync/settingsRules';
 import type { SyncSettings } from '../sync/syncStateDb';
 
@@ -48,11 +50,11 @@ export function parseSettings(body: Record<string, unknown>): ParsedSettings {
     return { ok: true, value };
 }
 
-// What POST /drive/settings on the control socket accepts: the plain settings (settings), and the drive folder and
-// the virtual drive switch, which move files
+// The storage folder moves independently of the visible drive and the virtual drive switch.
 export interface SettingsChange {
     settings: Partial<SyncSettings>;
     syncDir?: string;
+    backingDir?: string;
     virtualDriveWanted?: boolean;
 }
 
@@ -64,6 +66,7 @@ const SETTING_KEYS: readonly string[] = [
     'blockedApps',
     'sharedInDrive',
     'syncDir',
+    'backingDir',
     'virtualDriveWanted',
 ];
 
@@ -71,7 +74,14 @@ const SETTING_KEYS: readonly string[] = [
 export function parseSettingsRequest(body: Record<string, unknown>): { ok: true; value: SettingsChange } | { ok: false; error: string } {
     const unknown = Object.keys(body).filter((key) => !SETTING_KEYS.includes(key));
     if (unknown.length > 0) return { ok: false, error: `Unknown setting: ${unknown.join(', ')}` };
-    const { syncDir, virtualDriveWanted } = body;
+    const { syncDir, backingDir, virtualDriveWanted } = body;
+    if (backingDir !== undefined) {
+        if (typeof backingDir !== 'string' || !path.isAbsolute(backingDir) || backingDir.includes('\0')) {
+            return { ok: false, error: 'backingDir must be the absolute path of a folder' };
+        }
+        if (Object.keys(body).length !== 1) return { ok: false, error: 'Change backingDir separately from other settings' };
+        return { ok: true, value: { settings: {}, backingDir } };
+    }
     if (syncDir !== undefined && (typeof syncDir !== 'string' || !syncDir.trim())) return { ok: false, error: 'syncDir must be the path of a folder' };
     if (virtualDriveWanted !== undefined && typeof virtualDriveWanted !== 'boolean') return { ok: false, error: 'virtualDriveWanted must be true or false' };
     const plain = parseSettings(body);

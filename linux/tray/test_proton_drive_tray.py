@@ -588,6 +588,10 @@ class PauseChoicesTest(unittest.TestCase):
 class ProblemCountTest(unittest.TestCase):
     """Counted as the app's Needs attention lists them: one per conflict, one for failed files, one each for the rest."""
 
+    def test_a_storage_disk_that_is_gone_is_one_problem_not_two(self):
+        gone = status(vfs={"mode": "virtual", "mounted": False, "reason": "storage-unavailable"}, lastError="its disk isn't there")
+        self.assertEqual(tray.problem_count(gone), 1)
+
     def test_problem_count_counts_up_to_three_cut_short_files_then_one(self):
         # The app lists a file the disk guard cut short on its own row up to three, and one summary row above
         for held, problems in ((0, 0), (1, 1), (2, 2), (3, 3), (4, 1), (214, 1)):

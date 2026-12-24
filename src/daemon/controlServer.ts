@@ -76,13 +76,16 @@ export interface ControlServerOptions {
     fileManager?: FileManagerSource;
     // Mount again (the tray and the app): absent while Proton Drive is a plain folder
     mountAgain?: () => Promise<void>;
+    // Stop waiting for a disk that held the downloaded files, given the folder the user was shown (see
+    // DriveController.giveUpStorage)
+    giveUpStorage?: (dir: string) => Promise<void>;
     // The account's storage in bytes, or null while it isn't known: what the drive reports as its size (#181)
     space?: () => Promise<{ usedSpace: number; maxSpace: number } | null>;
     // Finish, move back or retry a move that stopped (see DriveController.resolveMove); its errors may carry an HTTP
     // status and the move waiting now
     driveMove?: (action: DriveMoveAction, from?: string, to?: string) => Promise<void>;
-    // Save settings, which may move the drive folder or switch the virtual drive (see driveSettings in settingsRoute.ts);
-    // the request is checked already, and the answer is the response
+    // Save settings, which may move the drive folder, move the storage folder or switch the virtual drive.
+    // The request is already checked by parseSettingsRequest.
     driveSettings?: (change: SettingsChange) => Promise<Response>;
     // Sharing an item (see ShareService, shareRoutes.ts), while signed in: absent, the /share routes are not found
     share?: ShareService;
@@ -515,6 +518,24 @@ async function mountRoute(req: Request, mountAgain: ControlServerOptions['mountA
     }
 }
 
+// POST /drive/storage {action: 'give-up', dir}: the disk with the downloaded files is gone for good, and what was on it is
+// online-only from now on (#685). dir is the folder the user was shown (backingDir in /api/status). { ok: true }; 400 for
+// a malformed request; 409 { error, code: 'EEXIST' } when that isn't so any more. Never reachable from the TCP API.
+async function storageRoute(req: Request, giveUpStorage: ControlServerOptions['giveUpStorage']): Promise<Response> {
+    if (req.method !== 'POST') return jsonError('Method not allowed', 405);
+    if (!giveUpStorage) return jsonError('Not found', 404);
+    const body = await jsonBody(req);
+    if (body?.action !== 'give-up' || typeof body.dir !== 'string' || !body.dir) {
+        return Response.json({ error: "action must be 'give-up', and dir the folder", code: 'EINVAL' }, { status: 400 });
+    }
+    try {
+        await giveUpStorage(body.dir);
+        return Response.json({ ok: true });
+    } catch (err) {
+        return Response.json({ error: messageOf(err), code: 'EEXIST' }, { status: 409 });
+    }
+}
+
 // POST /drive/move {action: 'finish' | 'move-back' | 'retry', from?, to?}: acts on a move that stopped, as /api/status
 // vfs.move lists it (a relocation needs its from and to). { ok: true }; 400 for a malformed request; 409 { error, move }
 // when the action can't be taken now (nothing waiting, another move, not possible), with the move waiting now (or null);
@@ -540,11 +561,9 @@ async function driveMoveRoute(req: Request, driveMove: ControlServerOptions['dri
     }
 }
 
-// POST /drive/settings {ignorePatterns?, conflictStrategy?, notificationsEnabled?, syncDir?, virtualDriveWanted?}: the
-// only way to save settings. syncDir and virtualDriveWanted move every file, so they are reachable only here, never
-// through the TCP API. Every field is checked before any is stored (see parseSettingsRequest; an unknown key is
-// refused). Answers 200 { ok: true, settings, virtualDriveWanted, vfs, folderError, switchError } (an error is null or
-// why that change was refused or failed); 400 { error, code: 'EINVAL' } for an invalid request, with nothing stored.
+// POST /drive/settings saves settings only over the control socket. A request to move virtual drive storage
+// carries only { backingDir }. Every field is checked before any is stored (see parseSettingsRequest).
+// The settings handler reports any move errors. An invalid request gets 400 { error, code: 'EINVAL' } with nothing stored.
 async function driveSettingsRoute(req: Request, driveSettings: ControlServerOptions['driveSettings']): Promise<Response> {
     const invalid = (message: string) => Response.json({ error: message, code: 'EINVAL' }, { status: 400 });
     if (req.method !== 'POST') return jsonError('Method not allowed', 405);
@@ -714,6 +733,9 @@ export async function startControlServer(opts: ControlServerOptions): Promise<{ 
             }
             if (url.pathname === '/remote/mkdir') {
                 return remoteMkdirRoute(req, opts.remoteMkdir);
+            }
+            if (url.pathname === '/drive/storage') {
+                return storageRoute(req, opts.giveUpStorage);
             }
             if (url.pathname === '/drive/settings') {
                 return driveSettingsRoute(req, opts.driveSettings);

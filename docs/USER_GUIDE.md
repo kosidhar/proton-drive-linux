@@ -9,6 +9,7 @@
 - [The app](#the-app)
 - [The tray menu](#the-tray-menu)
 - [The virtual drive and the plain folder](#the-virtual-drive-and-the-plain-folder)
+- [Moving downloaded files to another disk](#moving-downloaded-files-to-another-disk)
 - [Moving the sync folder](#moving-the-sync-folder)
 
 ## Your drive in Files
@@ -227,7 +228,7 @@ Files downloads more than 20 files in a minute, for example a code indexer or `r
   too, and so does `protondrive-gui --versions <full path>`, in the drive or in a backed-up folder.
 - **Settings:**
   - your account;
-  - the drive's location, the virtual-drive switch, and whether the drive shows Shared with me;
+  - the drive's location, where downloaded files are stored, the virtual-drive switch, and whether the drive shows Shared with me;
   - blocked apps, and what's hidden from this computer;
   - **Start Proton Drive when I log in**.
 
@@ -250,15 +251,14 @@ it back.
 
 ## The virtual drive and the plain folder
 
-With the virtual drive (the default), downloaded files are kept in a hidden store,
-`~/.local/share/proton-drive-ubuntu/files`, and `~/ProtonDrive` is a FUSE view of it. The `protondrive-vfs` helper,
-installed next to `protondrive`, serves that view.
+With the virtual drive, `~/ProtonDrive` is a FUSE view of your files. The `protondrive-vfs` helper, installed next
+to `protondrive`, serves that view. By default, downloads go to `~/.local/share/proton-drive-ubuntu/files`.
 
 Proton Drive is set up as an ordinary folder, with every file downloaded, when:
 - FUSE isn't available: no `/dev/fuse`, no `fusermount3`, or no helper;
 - you're running the Flatpak build;
 - **Show online-only files in Files (virtual drive)** is off in Settings;
-- the sync folder is on a different disk from `~/.local/share`.
+- the sync folder already contains files and is on a different disk from the default storage when first enabling the drive.
 
 Settings shows which applies. If FUSE goes away later on a computer that already uses the virtual drive, Home says the
 drive isn't mounted, rather than switching to a plain folder.
@@ -266,9 +266,43 @@ drive isn't mounted, rather than switching to a plain folder.
 **Before uninstalling or going back to an older version, switch the virtual drive off.** [INSTALL.md](INSTALL.md#uninstalling-or-going-back-to-an-older-version)
 explains why.
 
+## Moving downloaded files to another disk
+
+**Settings → Drive → Downloaded files → Change…** keeps the files you've downloaded in another folder, on another disk if
+you like. Your drive stays where it is in Files, such as `~/ProtonDrive`. You need the virtual drive on.
+
+1. Connect the disk, and close any open files in the drive.
+2. Click **Browse…** and choose an empty folder you own, or type its full path. It can be a new folder in one that
+   exists, such as `/mnt/data/Drive storage`. It can't be inside the drive or a backed-up folder.
+3. Click **Move**. Sync pauses and the drive goes away while the files move. Going to another disk, each copy is checked
+   before the original is removed, which takes a while for many files. If the move stops, Home lets you try again or move
+   the files back.
+
+**Which disks work.** One formatted as ext4, Btrfs or XFS, as Linux disks usually are. exFAT, FAT and NTFS disks, as most
+USB sticks and Windows disks are, are refused: Proton Drive can hold names they can't, such as `Notes: May.txt`, or
+`Report.txt` beside `report.txt`. The disk must have room for the files, with 5 GB left free.
+
+**Keep the disk connected** while Proton Drive runs, and quit Proton Drive before you eject it. If it goes away, or isn't
+there when Proton Drive starts, the drive goes away too and nothing syncs. Connect it again and the drive comes back by
+itself. Nothing missing in the meantime is taken for deleted.
+
+**If you won't get the disk back,** choose **Stop using this disk…** on Home. Your files stay in Proton Drive and download
+again to this computer when you need them. Only changes that hadn't uploaded yet are lost with the disk.
+
+Your files are in a hidden folder there, `.protondrive-…`, with a small `.id` file beside it. Leave both alone, and open and
+change files through the drive.
+
+To go back to the usual place on this computer, use **Change…** again and click **Use the usual folder**. Do this, or switch
+the virtual drive off, **before going back to version 0.3.0 or older**: those don't know of the other folder, and would say
+that your files are missing.
+
+Online-only files stay online-only. The app's own data and copies of files shared with you stay where they were.
+
 ## Moving the sync folder
 
-**Move…** in Settings moves the drive to another folder, which must be empty or new. If a move stops partway, for
+**Settings → Drive → Location → Move…** changes where the drive appears in Files. With the virtual drive on,
+downloaded files stay in their storage location. With a plain folder, the files move too.
+The new folder must be empty or new. If a move stops partway, for
 example because the disk is full, Home lets you finish it, move it back, or retry.
 
 ## Backing up other folders

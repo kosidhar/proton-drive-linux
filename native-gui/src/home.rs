@@ -230,7 +230,9 @@ pub fn attention_items(
     if status.stats.error_items > 0 {
         items.push(Attention::FailedItems(status.stats.error_items));
     }
-    if status.files_missing.is_none() && status.account_mismatch.is_none() {
+    // A storage disk that isn't there is the drive's row above, and the reason nothing syncs (#685)
+    let disk_gone = status.vfs.as_ref().is_some_and(|v| v.reason.as_deref() == Some("storage-unavailable"));
+    if status.files_missing.is_none() && status.account_mismatch.is_none() && !disk_gone {
         if let Some(e) = status.last_error.as_deref().filter(|e| !e.trim().is_empty()) {
             items.push(Attention::LastError(e.to_string()));
         }
@@ -1227,6 +1229,14 @@ impl ProtonDriveNativeApp {
                     if let Some(hint) = self.status.vfs.as_ref().and_then(files_safe_hint) {
                         ui.add_space(2.0);
                         ui.add(egui::Label::new(RichText::new(hint).size(12.5).color(TEXT_MUTED())).wrap());
+                    }
+                    let lost_disk = self.status.vfs.as_ref().is_some_and(|v| v.reason.as_deref() == Some("storage-unavailable"));
+                    if let Some(dir) = self.status.backing_dir.clone().filter(|_| lost_disk) {
+                        ui.add_space(8.0);
+                        let ready = self.daemon_online && !self.drive_working;
+                        if action_button_if_named(ui, ready, ButtonKind::Secondary, None, "Stop using this disk…", "Stop using this disk…", 32.0).clicked() {
+                            self.pending_confirm = Some(crate::PendingConfirm::GiveUpStorage { dir });
+                        }
                     }
                     if *can_mount {
                         ui.add_space(8.0);

@@ -5,7 +5,7 @@ import type { BackupFolders } from './backupFolders';
 import type { BackupSource } from './backupRoutes';
 import type { ControlServerOptions } from './controlServer';
 import type { DriveController } from './driveController';
-import { driveSettings } from './settingsRoute';
+import { driveSettings, type SettingsRouteDeps } from './settingsRoute';
 import { statesOnlyWhileMounted } from './fileManagerRoutes';
 
 // What the daemon gives the control socket: the routes that change things, reachable only there, never through the
@@ -23,7 +23,7 @@ export function controlServerOptions(deps: {
             | 'itemStates'
             | 'stateEvents'
         >;
-    drive: Pick<DriveController, 'mountAgain' | 'resolveMove' | 'relocate' | 'setVirtualDriveWanted' | 'status'>;
+    drive: SettingsRouteDeps['drive'] & Pick<DriveController, 'mountAgain' | 'resolveMove' | 'giveUpStorage'>;
     stateDb: SyncStateDatabase;
     signIn: NonNullable<ControlServerOptions['login']>;
     signOut: NonNullable<ControlServerOptions['logout']>;
@@ -47,6 +47,7 @@ export function controlServerOptions(deps: {
         engine,
         backups: deps.backups,
         mountAgain: () => drive.mountAgain(),
+        giveUpStorage: (dir) => drive.giveUpStorage(dir),
         space: deps.space,
         share: deps.share,
         sharedWithMe: deps.sharedWithMe,

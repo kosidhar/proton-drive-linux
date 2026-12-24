@@ -51,20 +51,19 @@ pub struct DriveFs {
 impl DriveFs {
     /// `shared_cache`: where the daemon downloads the Shared with me folder's opened files (#629); without it, nothing
     /// there opens.
-    pub fn new(backing: PathBuf, daemon: DaemonClient, shared_cache: Option<PathBuf>, shared_work: Option<PathBuf>) -> Self {
-        let room = LocalRoom::of_disk(backing.clone());
+    pub fn new(backing: &Path, daemon: DaemonClient, shared_cache: Option<PathBuf>, shared_work: Option<PathBuf>) -> std::io::Result<Self> {
         // Posted on a client of their own: nothing of the listings' backoff applies to them
         let poster = daemon.on_same_socket();
         let notices = Notices::start(move |notice| poster.notify(notice.route(), notice.body()));
-        report_refusals(&room, &notices);
-        let drive = DriveFs::with_room(backing, daemon, room, notices);
+        let drive = DriveFs::with_room(backing, daemon, None, notices)?;
+        report_refusals(&drive.state.room, &drive.state.notices);
         if let Some(dir) = shared_work {
             let _ = drive.state.shared_work.set(dir);
         }
         if let Some(dir) = shared_cache {
             let _ = drive.state.shared_cache.set(dir);
         }
-        drive
+        Ok(drive)
     }
 
     /// Large online-only files are read in parts, from this cache of the daemon's (#516).
@@ -72,12 +71,18 @@ impl DriveFs {
         let _ = self.state.stream_cache.set(cache);
     }
 
-    /// A drive whose guard on the system disk is `room`, and which tells the daemon of writes through `notices` (a
-    /// test's, with its own reading of the disk and its own record of the notices).
-    fn with_room(backing: PathBuf, daemon: DaemonClient, room: LocalRoom, notices: Arc<Notices>) -> Self {
+    /// Tests can supply their own reading of free space and record of the notices.
+    fn with_room(backing: &Path, daemon: DaemonClient, room: Option<LocalRoom>, notices: Arc<Notices>) -> std::io::Result<Self> {
+        // Pin the original directory for the lifetime of the mount and its worker threads. If storage disappears,
+        // even a recursive mkdir for an online-only folder must never recreate the store or write to a replacement.
+        // The trailing /. makes the root itself a directory for symlink_metadata and AT_SYMLINK_NOFOLLOW.
+        let root = OpenOptions::new().read(true).custom_flags(libc::O_PATH | libc::O_DIRECTORY).open(backing)?;
+        let backing = PathBuf::from(format!("/proc/self/fd/{}/.", root.as_raw_fd()));
+        let room = room.unwrap_or_else(|| LocalRoom::of_disk(backing.clone()));
         let uid = unsafe { libc::getuid() };
         let (drops, dropped) = mpsc::channel();
         let state = Arc::new(State {
+            _backing_dir: root,
             backing,
             daemon,
             inodes: Mutex::new(Inodes::new()),
@@ -114,7 +119,7 @@ impl DriveFs {
             retries: Mutex::new(Retries::default()),
         });
         start_unlinker(Arc::downgrade(&state), dropped);
-        DriveFs { state }
+        Ok(DriveFs { state })
     }
 
     /// Keeps the account's storage up to date for statfs, on a thread of its own: statfs never waits on the daemon,
@@ -206,6 +211,8 @@ pub struct Mount {
 
 /// Shared with the threads that wait for the daemon.
 struct State {
+    /// Held open for as long as the drive is mounted: `backing` goes through it
+    _backing_dir: File,
     backing: PathBuf,
     daemon: DaemonClient,
     inodes: Mutex<Inodes>,
@@ -3586,7 +3593,7 @@ mod tests {
         std::fs::create_dir_all(&backing).unwrap();
         std::fs::write(backing.join("a.txt"), b"hello").unwrap();
         let (daemon, room) = (DaemonClient::new(root.join("d.sock")), room_of(available).0);
-        let drive = DriveFs::with_room(backing.clone(), daemon, room, recording().0);
+        let drive = DriveFs::with_room(&backing, daemon, Some(room), recording().0).unwrap();
         (drive, root, backing.join("a.txt"))
     }
 
@@ -3931,8 +3938,8 @@ mod tests {
                     });
                 }
             });
-            let (room, (notices, sent)) = (LocalRoom::of_disk(backing.clone()), recording());
-            let drive = DriveFs::with_room(backing, DaemonClient::new(socket), room, notices);
+            let (notices, sent) = recording();
+            let drive = DriveFs::with_room(&backing, DaemonClient::new(socket), None, notices).unwrap();
             Gated { drive, root, listings, downloads, gate, notices: sent }
         }
 
@@ -4182,9 +4189,28 @@ mod tests {
         let gate = Arc::new((Mutex::new(true), Condvar::new()));
         let none = || Arc::new(AtomicUsize::new(0));
         let (backing, daemon, (notices, sent)) = (root.join("backing"), DaemonClient::new(socket), recording());
-        let room = room.unwrap_or_else(|| LocalRoom::of_disk(backing.clone()));
-        let drive = DriveFs::with_room(backing, daemon, room, notices);
+        let drive = DriveFs::with_room(&backing, daemon, room, notices).unwrap();
         Gated { drive, root, listings: none(), downloads: none(), gate, notices: sent }
+    }
+
+    // Saving in an online-only folder makes the missing parents, but must never rebuild the store on another disk.
+    #[test]
+    fn a_missing_backing_store_is_never_recreated_or_replaced() {
+        let g = scripted("store-gone", None, |_, _| {
+            (200, r#"{"entries":[{"name":"Docs","type":"folder","size":0,"mtimeMs":5}]}"#.into())
+        });
+        let s = &g.drive.state;
+        let store = g.root.join("backing");
+        let docs = Path::new("Docs");
+        assert!(std::fs::symlink_metadata(&s.backing).unwrap().is_dir());
+        s.backing_folder(docs).unwrap();
+        std::fs::remove_dir(store.join(docs)).unwrap();
+        std::fs::remove_dir(&store).unwrap();
+        assert!(s.backing_folder(docs).is_err());
+        assert!(!store.exists());
+        std::fs::create_dir(&store).unwrap();
+        assert!(s.backing_folder(docs).is_err());
+        assert!(!store.join(docs).exists());
     }
 
     // #64: write sessions. A daemon that takes anything, over a backing store holding a.txt ("hello"), with a guard

@@ -145,7 +145,7 @@ export { BUILTIN_IGNORE_PATTERNS };
 export const DEFAULT_IGNORE_PATTERNS = ['.git', '.git/**', 'node_modules', 'node_modules/**', '*~'];
 
 // Meta keys whose change changes where the files are, so every emblem may be stale
-const RESET_META_KEYS: readonly string[] = ['driveLayout', 'virtualDriveWanted'];
+const RESET_META_KEYS: readonly string[] = ['driveLayout', 'virtualDriveWanted', 'backingDir'];
 
 // A stored time (epoch ms), or null when there is none or it is not one
 function storedTime(raw: string | undefined): number | null {

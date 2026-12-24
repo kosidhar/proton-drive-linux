@@ -18,13 +18,14 @@ afterEach(() => {
     while (cleanups.length) cleanups.pop()!();
 });
 
-function setup(opts: { loginEntryFails?: boolean } = {}) {
+function setup(opts: { loginEntryFails?: boolean; plain?: boolean; storageError?: string } = {}) {
     const dir = mkdtempSync(path.join(os.tmpdir(), 'pd-settings-'));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
     const stateDb = new SyncStateDatabase(path.join(dir, 'state.sqlite'));
     cleanups.push(() => stateDb.close());
     stateDb.updateSettings({ syncDir: path.join(dir, 'ProtonDrive'), notificationsEnabled: true, conflictStrategy: 'keep-both' });
     let reconciles = 0;
+    let backingDir = path.join(dir, 'files');
     const sharedInDrive: boolean[] = [];
     const deps = {
         onSharedInDriveChanged: (on: boolean) => void sharedInDrive.push(on),
@@ -38,8 +39,13 @@ function setup(opts: { loginEntryFails?: boolean } = {}) {
         stateDb,
         drive: {
             relocate: async (to: string) => to,
+            backingDir: () => backingDir,
+            relocateBacking: async (to: string) => {
+                if (opts.storageError) throw new Error(opts.storageError);
+                backingDir = to;
+            },
             setVirtualDriveWanted: async () => {},
-            status: () => ({}) as never,
+            status: () => ({ mode: opts.plain ? 'plain' : 'virtual', mounted: !opts.plain, reason: null } as const),
         },
         engine: { reconcileNow: async () => void (reconciles += 1) },
     };
@@ -65,6 +71,46 @@ function setup(opts: { loginEntryFails?: boolean } = {}) {
         },
     };
 }
+
+describe('virtual drive storage on the control socket', () => {
+    test('a storage move leaves the drive location alone and reports where the files are now', async () => {
+        const s = setup();
+        const backingDir = path.join(s.dir, 'Offline files');
+        const res = await s.save({ backingDir });
+        expect(res).toMatchObject({ status: 200, json: { ok: true, backingDir, folderError: null, switchError: null } });
+        expect(s.stateDb.getSettings()).toEqual(s.before);
+        expect(s.reconciles()).toBe(0);
+        expect((await s.save({ notificationsEnabled: false })).json.backingDir).toBe(backingDir);
+    });
+
+    test('a refused move reports the folder error and the original storage location', async () => {
+        const s = setup({ storageError: 'The folder is full' });
+        const res = await s.save({ backingDir: path.join(s.dir, 'Other') });
+        expect(res).toMatchObject({ status: 200, json: { backingDir: path.join(s.dir, 'files'), folderError: 'The folder is full' } });
+        expect(s.stateDb.getSettings()).toEqual(s.before);
+    });
+
+    test('a plain folder has no separate storage location in the reply', async () => {
+        const s = setup({ plain: true });
+        expect((await s.save({})).json).not.toHaveProperty('backingDir');
+    });
+
+    test('storage needs an absolute path and a request of its own', async () => {
+        const s = setup();
+        const backingDir = path.join(s.dir, 'Other');
+        for (const body of [
+            ...[null, 1, '', '  ', 'files', '~/files', '/mnt/files\0x'].map((value) => ({ backingDir: value })),
+            { backingDir, syncDir: path.join(s.dir, 'New') },
+            { backingDir, virtualDriveWanted: false },
+            { backingDir, notificationsEnabled: false },
+        ]) {
+            const res = await s.save(body);
+            expect([body, res.status, res.json.code]).toEqual([body, 400, 'EINVAL']);
+        }
+        expect(s.stateDb.getSettings()).toEqual(s.before);
+        expect((await s.save({})).json.backingDir).toBe(path.join(s.dir, 'files'));
+    });
+});
 
 const everything = ['*', '**', '**/*', ' * ', '*/**', '**/**', '**/*/**'];
 

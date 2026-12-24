@@ -65,6 +65,8 @@ export interface MoveSeams {
     fsyncDir?: (dir: Buffer) => void;
     // Whether the destination takes two names that differ only in case for one (FAT, exFAT); probed otherwise
     destinationFoldsCase?: () => boolean;
+    keepsNames?: () => boolean; // whether a disk for the drive's store holds every name; probed otherwise (#685)
+    freeBytes?: (dir: string) => number;
     deviceOf?: (p: string) => number;
     readMountInfo?: () => string;
     onStep?: (step: MoveStep, path: string) => void;
@@ -82,7 +84,7 @@ function messageOf(error: unknown): string {
 }
 
 // Moves the files to the layout given, finishing first a move that was cut short (meta layoutMoving, which is set for
-// as long as files move). Moving into the backing store takes renames on one disk: a sync folder found on another disk
+// as long as files move). Moving into the default store takes renames on one disk: a sync folder found on another disk
 // before anything moves stays as it is ('different-disk'); a cross-device refusal once the move began throws
 // DifferentDiskError with the move still marked, for the caller to move everything back. Moving out copies across disks
 // when it has to, file by file, verifying each copy before its source goes. The engine and the drive must be stopped
@@ -95,6 +97,8 @@ export async function moveToLayout(opts: {
     target: DriveLayout;
     logger: Logger;
     appDir?: string; // never moved into or out of
+    // An explicitly chosen store may be on another disk. Never create it or commit a move if the disk is gone.
+    checkCustomStore?: () => void;
     now?: Date; // the time in conflict names
     seams?: MoveSeams;
 }): Promise<'moved' | 'already' | 'different-disk'> {
@@ -111,8 +115,9 @@ export async function moveToLayout(opts: {
     }
     // Either way: files moved into a mount go into the drive, and a listing of one isn't what is on disk
     refuseIfMounted(syncDir, seams.readMountInfo ?? readMountInfo);
+    opts.checkCustomStore?.();
     if (target === 'virtual' && !resuming) {
-        if (hasEntries(syncDir) && !onSameDisk(syncDir, backingDir, seams.deviceOf)) {
+        if (!opts.checkCustomStore && hasEntries(syncDir) && !onSameDisk(syncDir, backingDir, seams.deviceOf)) {
             logger.warn(`${syncDir} and ${backingDir} are on different disks: the files stay in ${syncDir}`);
             return 'different-disk';
         }
@@ -126,14 +131,20 @@ export async function moveToLayout(opts: {
     }
 
     const [from, to] = target === 'virtual' ? [syncDir, backingDir] : [backingDir, syncDir];
-    mkdirSync(to, target === 'virtual' ? { recursive: true, mode: 0o700 } : { recursive: true });
+    if (target === 'virtual') {
+        if (!opts.checkCustomStore) mkdirSync(to, { recursive: true, mode: 0o700 });
+    } else {
+        mkdirSync(to, { recursive: true });
+    }
     if (target === 'plain') {
         chmodSync(syncDir, 0o755); // the drive's mount point is 0555 while unmounted
     }
     refuseCaseClashes(from, to, seams, logger);
     stateDb.setMeta(LAYOUT_MOVING, target);
-    const mover = new Mover({ stateDb, logger, now: opts.now ?? new Date(), allowCopy: target === 'plain', seams, from, to });
+    const mover = new Mover({ stateDb, logger, now: opts.now ?? new Date(), allowCopy: target === 'plain' || !!opts.checkCustomStore, seams, from, to });
     const left = existsSync(from) ? mover.moveAll() : [];
+    opts.checkCustomStore?.();
+    if (opts.checkCustomStore && left.length) throw new Error(`Some files could not move from ${from}. Move back or retry after checking the disk.`);
     if (target === 'virtual') {
         mkdirSync(syncDir, { recursive: true });
         if (left.length === 0) {
@@ -249,7 +260,7 @@ function refuseIfMounted(syncDir: string, readInfo: () => string): void {
 
 // A destination that takes two names differing only in case for one (FAT, exFAT) can't hold both: the second would
 // take the first's place. Such names are refused, before anything moves, naming them.
-function refuseCaseClashes(from: string, to: string, seams: MoveSeams, logger: Logger): void {
+export function refuseCaseClashes(from: string, to: string, seams: MoveSeams, logger: Logger): void {
     if (!existsSync(from) || !(seams.destinationFoldsCase ?? (() => foldsCase(to)))()) return;
     const clashes = caseClashes(from);
     if (clashes.length > 0) {
@@ -260,7 +271,7 @@ function refuseCaseClashes(from: string, to: string, seams: MoveSeams, logger: L
 }
 
 // Made under one case, looked for under another
-function foldsCase(dir: string): boolean {
+export function foldsCase(dir: string): boolean {
     const probe = joinBytes(Buffer.from(dir), Buffer.from(`${COPY_PREFIX}case-probe`));
     try {
         removeOwnCopy(probe);
@@ -498,6 +509,15 @@ export class Mover {
         return left;
     }
 
+    // One entry to a path that must be free (false when it is taken), for a caller that merges by itself: a file saved
+    // into the bare mount point, with the store on another disk
+    moveEntry(from: Buffer, to: Buffer): boolean {
+        const moved = this.move(from, to);
+        this.modes.putBack(this.from, this.to, (p, mode) => this.setMode(p, mode));
+        this.syncTouched();
+        return moved;
+    }
+
     private mergeOne(from: Buffer, to: Buffer): void {
         for (const renamed of mergeInto(from, to, this.merge)) {
             this.opts.logger.warn(`Something was already where ${from} goes; it was kept as ${renamed}`);
@@ -706,6 +726,21 @@ export class Mover {
     }
 }
 
+// How a caller that merges by itself moves an entry between two folders that may be on different disks (#685): renamed
+// where that works, else copied, checked and only then removed, as a move of all the files does
+export function copyingMove(opts: Pick<MoverOptions, 'stateDb' | 'logger' | 'from' | 'to'>): (from: Buffer, to: Buffer) => boolean {
+    let mover: Mover | null = null;
+    return (from, to) => {
+        try {
+            return moveWithoutReplacing(from, to);
+        } catch (error: unknown) {
+            if (errnoOf(error) !== 'EXDEV') throw error;
+        }
+        mover ??= new Mover({ ...opts, now: new Date(), allowCopy: true, seams: {} });
+        return mover.moveEntry(from, to);
+    };
+}
+
 function copyExclusive(from: Buffer, to: Buffer): void {
     copyFileSync(from, to, constants.COPYFILE_EXCL);
 }
@@ -727,7 +762,7 @@ function removeOwnCopy(copy: Buffer): void {
 }
 
 // So that a power cut after the source goes can't lose what the copy holds
-function syncToDisk(p: PathLike): void {
+export function syncToDisk(p: PathLike): void {
     const fd = openSync(p, 'r');
     try {
         fsyncSync(fd);

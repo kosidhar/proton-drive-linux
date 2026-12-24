@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
+import { randomUUID } from 'node:crypto';
 import {
     appendFileSync,
     chmodSync,
@@ -12,6 +13,7 @@ import {
     rmSync,
     statSync,
     symlinkSync,
+    unlinkSync,
     writeFileSync,
     writeSync,
     type Stats,
@@ -34,8 +36,11 @@ import {
     VfsSupervisor,
     type VfsTiming,
 } from '../src/daemon/vfsSupervisor';
+import { checkStorage } from '../src/sync/backingStorage';
 import { formatConflictFileName } from '../src/sync/conflictResolver';
+import { copyingMove } from '../src/sync/layoutMigration';
 import { mountsUnder } from '../src/sync/mountPoint';
+import { SyncStateDatabase } from '../src/sync/syncStateDb';
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -164,6 +169,7 @@ function harness(opts: {
     diesOn?: 'any-kill' | 'sigkill' | 'never';
     exitsOnUnmount?: boolean;
     mergeStray?: (fullPath: string, h: { mountpoint: string; backing: string }) => Promise<void>;
+    customStorage?: boolean;
     stat?: (p: string, runs: string[][]) => Stats;
     mountpointMode?: number;
     noMountpoint?: boolean;
@@ -179,13 +185,14 @@ function harness(opts: {
     const root = tempRoot();
     const custom = opts.paths?.(root) ?? {};
     const appDir = custom.appDir ?? path.join(root, 'app');
-    const backing = custom.backing ?? path.join(appDir, 'files');
+    const backing = custom.backing ?? (opts.customStorage ? path.join(root, '.protondrive-' + randomUUID()) : path.join(appDir, 'files'));
     const mountpoint = custom.mountpoint ?? path.join(root, 'Proton Drive');
     // mountinfo, the helper and fusermount3 use the canonical path
     const target = opts.linkedMountpoint ? path.join(root, 'real drive') : mountpoint;
     const logPath = path.join(appDir, 'vfs.log');
     mkdirSync(appDir, { recursive: true });
     mkdirSync(backing, { recursive: true });
+    if (opts.customStorage) writeFileSync(backing + '.id', '');
     if (!opts.noMountpoint) {
         mkdirSync(target, { recursive: true });
         chmodSync(target, opts.mountpointMode ?? 0o555);
@@ -225,6 +232,7 @@ function harness(opts: {
     const supervisor = new VfsSupervisor({
         mountpoint,
         backingDir: backing,
+        checkBacking: opts.customStorage ? () => checkStorage(backing) : undefined,
         appDir,
         socketPath: path.join(root, 'control.sock'),
         helperPath: '/fake/bin/protondrive-vfs',
@@ -576,9 +584,9 @@ describe('VfsSupervisor: preparing the mount point', () => {
         const h = harness({
             mountpointMode: 0o700,
             mergeStray: async (fullPath, { mountpoint, backing }) => {
-                mergeStrayInto(fullPath, mountpoint, backing, new Date(), (folder) => {
+                mergeStrayInto(fullPath, mountpoint, backing, { beforeRmdir: (folder) => {
                     writeFileSync(path.join(folder, 'late.txt'), 'late'); // an app saves just before it goes
-                });
+                } });
             },
         });
         mkdirSync(path.join(h.backing, 'Docs'));
@@ -718,6 +726,45 @@ describe('VfsSupervisor: the helper session', () => {
         expect(h.spawns[1]!.mountsAtSpawn).toBe(0);
         await until(() => h.supervisor.status().mounted);
     });
+
+    test('a crash restart verifies custom storage before moving a stray into it', async () => {
+        const h = harness({ customStorage: true });
+        await h.supervisor.start();
+        await until(() => h.supervisor.status().mounted);
+        unlinkSync(h.backing + '.id');
+        const stray = path.join(h.mountpoint, 'notes.txt');
+        writeFileSync(stray, 'keep');
+        h.crash();
+        await until(() => h.spawns.length > 1 || h.supervisor.status().reason === 'storage-unavailable');
+        expect(h.merged).toEqual([]);
+        expect(h.spawns).toHaveLength(1);
+        expect(h.supervisor.status().error).toMatch(/reconnect/i);
+        await expect(h.supervisor.mountAgain()).rejects.toThrow(/reconnect/i);
+        expect(readFileSync(stray, 'utf8')).toBe('keep');
+        writeFileSync(h.backing + '.id', '');
+        await h.supervisor.mountAgain();
+        expect(h.spawns).toHaveLength(2);
+        expect(readFileSync(path.join(h.backing, 'notes.txt'), 'utf8')).toBe('keep');
+    });
+
+    for (const files of [1, 2]) {
+        test(`custom storage lost during a merge stops the ${files === 1 ? 'helper launch' : 'next merge'}`, async () => {
+            const h = harness({
+                customStorage: true,
+                mountpointMode: 0o700,
+                mergeStray: async (fullPath, { mountpoint, backing }) => {
+                    mergeStrayInto(fullPath, mountpoint, backing);
+                    unlinkSync(backing + '.id');
+                },
+            });
+            for (let i = 0; i < files; i++) writeFileSync(path.join(h.mountpoint, String(i)), 'keep');
+            await h.supervisor.start();
+            expect(h.merged).toHaveLength(1);
+            expect(h.spawns).toEqual([]);
+            expect(h.supervisor.status().reason).toBe('storage-unavailable');
+            expect(modeOf(h.mountpoint)).toBe(0o555);
+        });
+    }
 
     test('a crash shows unmounted at once, while its dead mount is still being cleared', async () => {
         let release!: () => void;
@@ -1339,7 +1386,7 @@ describe('mergeStrayInto', () => {
         put(path.join(mp, 'Docs', 'Sub', 'deep.txt'), 'deep');
         put(path.join(mp, 'Docs', 'Fresh', 'f.txt'), 'f');
 
-        expect(mergeStrayInto(path.join(mp, 'Docs'), mp, b, when)).toEqual([
+        expect(mergeStrayInto(path.join(mp, 'Docs'), mp, b, { now: when })).toEqual([
             path.join(b, 'Docs', formatConflictFileName('same.txt', when)),
         ]);
 
@@ -1359,8 +1406,8 @@ describe('mergeStrayInto', () => {
         mkdirSync(path.join(b, 'Music'));
         put(path.join(mp, 'Music'), 'a file in the mount point');
 
-        mergeStrayInto(path.join(mp, 'Photos'), mp, b, when);
-        mergeStrayInto(path.join(mp, 'Music'), mp, b, when);
+        mergeStrayInto(path.join(mp, 'Photos'), mp, b, { now: when });
+        mergeStrayInto(path.join(mp, 'Music'), mp, b, { now: when });
 
         expect(read(path.join(b, 'Photos'))).toBe('a file in the store');
         expect(read(path.join(b, formatConflictFileName('Photos', when), 'p.jpg'))).toBe('jpg');
@@ -1375,7 +1422,7 @@ describe('mergeStrayInto', () => {
         put(path.join(b, conflict), 'an earlier conflict');
         put(path.join(mp, 'a.txt'), 'mine');
 
-        mergeStrayInto(path.join(mp, 'a.txt'), mp, b, when);
+        mergeStrayInto(path.join(mp, 'a.txt'), mp, b, { now: when });
 
         expect(read(path.join(b, 'a.txt'))).toBe('cloud');
         expect(read(path.join(b, conflict))).toBe('an earlier conflict');
@@ -1386,7 +1433,7 @@ describe('mergeStrayInto', () => {
         const { mountpoint: mp, backing: b } = dirs();
         mkdirSync(path.join(b, 'Docs'));
         symlinkSync('/etc', path.join(mp, 'Docs'));
-        mergeStrayInto(path.join(mp, 'Docs'), mp, b, when);
+        mergeStrayInto(path.join(mp, 'Docs'), mp, b, { now: when });
         expect(statSync(path.join(b, 'Docs')).isDirectory()).toBe(true);
         expect(readdirSync(path.join(b, 'Docs'))).toEqual([]);
         expect(existsSync(path.join(b, formatConflictFileName('Docs', when)))).toBe(true);
@@ -1397,7 +1444,7 @@ describe('mergeStrayInto', () => {
         put(path.join(b, 'Docs', 'cloud.txt'), 'cloud');
         put(path.join(mp, 'Docs', 'mine.txt'), 'mine');
         chmodSync(path.join(mp, 'Docs'), 0o555);
-        expect(() => mergeStrayInto(path.join(mp, 'Docs'), mp, b, when)).toThrow(/EACCES|permission/i);
+        expect(() => mergeStrayInto(path.join(mp, 'Docs'), mp, b, { now: when })).toThrow(/EACCES|permission/i);
         expect(read(path.join(mp, 'Docs', 'mine.txt'))).toBe('mine');
         expect(read(path.join(b, 'Docs', 'cloud.txt'))).toBe('cloud');
         expect(readdirSync(path.join(b, 'Docs'))).toEqual(['cloud.txt']);
@@ -1405,11 +1452,11 @@ describe('mergeStrayInto', () => {
 
     test('refuses a path outside the mount point, but not a name starting with two dots', () => {
         const { mountpoint: mp, backing: b, put, read } = dirs();
-        expect(() => mergeStrayInto(path.join(path.dirname(mp), 'elsewhere'), mp, b, when)).toThrow();
-        expect(() => mergeStrayInto(mp, mp, b, when)).toThrow();
-        expect(() => mergeStrayInto(path.dirname(mp), mp, b, when)).toThrow();
+        expect(() => mergeStrayInto(path.join(path.dirname(mp), 'elsewhere'), mp, b, { now: when })).toThrow();
+        expect(() => mergeStrayInto(mp, mp, b, { now: when })).toThrow();
+        expect(() => mergeStrayInto(path.dirname(mp), mp, b, { now: when })).toThrow();
         put(path.join(mp, '..notes'), 'n');
-        mergeStrayInto(path.join(mp, '..notes'), mp, b, when);
+        mergeStrayInto(path.join(mp, '..notes'), mp, b, { now: when });
         expect(read(path.join(b, '..notes'))).toBe('n');
     });
 });
@@ -1802,4 +1849,32 @@ loop.run()
             ),
         60_000,
     );
+});
+
+// #685: with the store on another disk, a file saved into the bare mount point can't be renamed into it
+const otherDisk = '/dev/shm';
+const apart = existsSync(otherDisk) && statSync(otherDisk).dev !== statSync(os.tmpdir()).dev;
+test.skipIf(!apart)('strays are copied into a store on another disk, checked, and never replace anything there', () => {
+    const mountpoint = mkdtempSync(path.join(os.tmpdir(), 'pd-stray-'));
+    const store = mkdtempSync(path.join(otherDisk, 'pd-store-'));
+    const stateDb = new SyncStateDatabase(':memory:');
+    try {
+        mkdirSync(path.join(mountpoint, 'Docs/Deep'), { recursive: true });
+        writeFileSync(path.join(mountpoint, 'Docs/Deep/new.txt'), 'new');
+        writeFileSync(path.join(mountpoint, 'Docs/a.txt'), 'mine');
+        mkdirSync(path.join(store, 'Docs'));
+        writeFileSync(path.join(store, 'Docs/a.txt'), 'already there');
+        const logger = { debug() {}, info() {}, warn() {}, error() {} };
+        const renamed = mergeStrayInto(path.join(mountpoint, 'Docs'), mountpoint, store, { move: copyingMove({ stateDb, logger, from: mountpoint, to: store }) });
+        expect(readFileSync(path.join(store, 'Docs/Deep/new.txt'), 'utf8')).toBe('new');
+        expect(readFileSync(path.join(store, 'Docs/a.txt'), 'utf8')).toBe('already there');
+        expect(renamed).toHaveLength(1);
+        expect(readFileSync(renamed[0]!, 'utf8')).toBe('mine');
+        expect(readdirSync(mountpoint)).toEqual([]);
+        expect(readdirSync(path.join(store, 'Docs')).filter((name) => name.startsWith('.'))).toEqual([]);
+    } finally {
+        stateDb.close();
+        rmSync(mountpoint, { recursive: true, force: true });
+        rmSync(store, { recursive: true, force: true });
+    }
 });

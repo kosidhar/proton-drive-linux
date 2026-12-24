@@ -63,6 +63,8 @@ export function demoStatus(now: number, state: DemoState = 'idle') {
             usedDriveSpace: 34 * GB,
         },
         vfs: { mode: 'virtual', mounted: true, reason: null, error: null, move: null },
+        backingDir: '/media/backup/Drive storage',
+        defaultBackingDir: '/home/user/.local/share/proton-drive-ubuntu/files',
         virtualDriveWanted: true,
         computer: 'alex-laptop',
         backups: ['Documents', 'Pictures'].map((name) => ({

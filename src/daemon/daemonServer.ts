@@ -20,6 +20,8 @@ import {
     THIRD_PARTY_DISCLOSURE,
 } from '../sdk';
 import { migrateExcludedFolders } from '../sync/availabilityMigration';
+import { checkStorage } from '../sync/backingStorage';
+import { copyingMove } from '../sync/layoutMigration';
 import { DriveOpError } from '../sync/driveOps';
 import { backingDirFor, virtualDriveWanted } from '../sync/driveMode';
 import { drivePathOrNull, ProtonDriveSyncEngine } from '../sync/syncEngine';
@@ -111,9 +113,11 @@ export async function startSyncDaemon(options: {
         enableMetrics: false,
     });
 
-    const stateDbPath = path.join(runtime.config.appDir, 'ubuntu-sync-state.sqlite');
+    const appDir = runtime.config.appDir;
+    const stateDbPath = path.join(appDir, 'ubuntu-sync-state.sqlite');
     const stateDb = new SyncStateDatabase(stateDbPath);
 
+    const defaultBackingDir = backingDirFor(appDir);
     const syncLogger = wireSyncLogging(runtime, stateDb);
     const engine: ProtonDriveSyncEngine = new ProtonDriveSyncEngine(
         runtime.sdk,
@@ -121,7 +125,7 @@ export async function startSyncDaemon(options: {
         runtime.auth,
         stateDb,
         syncLogger,
-        { backingDir: backingDirFor(runtime.config.appDir), otherEngines: () => backups.engines() },
+        { backingDir: defaultBackingDir, otherEngines: () => backups.engines() },
     );
     // The other folders backed up under this computer (#514), each with an engine of its own
     const backups: BackupFolders = new BackupFolders({
@@ -141,21 +145,21 @@ export async function startSyncDaemon(options: {
 
     // The drive: the files move between the sync folder and the backing store to match the mode, and the helper runs
     // while they are in the store. FUSE and the helper are looked for once, here, so /api/status stays cheap.
-    const appDir = runtime.config.appDir;
-    const backingDir = backingDirFor(appDir);
     const helperPath = findHelper();
     const drive: DriveController = new DriveController({
         stateDb,
         engine,
         appDir,
-        backingDir,
+        backingDir: defaultBackingDir,
         logger: runtime.logger,
         fuseOk: fuseAvailable(helperPath),
         otherFolders: () => backups.paths(),
-        makeSupervisor: (mountpoint) =>
-            new VfsSupervisor({
+        makeSupervisor: (mountpoint, backingDir) => {
+            const strayMove = copyingMove({ stateDb, logger: runtime.logger, from: mountpoint, to: backingDir });
+            return new VfsSupervisor({
                 mountpoint,
                 backingDir,
+                checkBacking: backingDir === defaultBackingDir ? undefined : () => checkStorage(backingDir),
                 appDir,
                 socketPath: defaultControlSocketPath(),
                 helperPath: helperPath ?? 'protondrive-vfs', // spawned only when FUSE and the helper were found
@@ -164,7 +168,7 @@ export async function startSyncDaemon(options: {
                 nudge: true, // so Files shows the drive in its sidebar as soon as it mounts (#49)
                 // A file saved into the bare folder while the drive was down: the engine uploads it as a new local file
                 mergeStray: async (fullPath) => {
-                    for (const renamed of mergeStrayInto(fullPath, mountpoint, backingDir)) {
+                    for (const renamed of mergeStrayInto(fullPath, mountpoint, backingDir, { move: strayMove })) {
                         runtime.logger.warn(`A stray in ${mountpoint} took a name already in the drive; kept it as ${renamed}`);
                     }
                 },
@@ -172,7 +176,8 @@ export async function startSyncDaemon(options: {
                 onHelperStart: () => engine.clearDriveWriting(),
                 // What Files, Nemo and Dolphin show starts over: states only while the drive is mounted (#582)
                 onMountedChange: () => engine.stateEvents.reset(),
-            }),
+            });
+        },
     });
 
     // The drive's read-only Shared with me folder (#629): listed live, its opened files in a cache of their own, never in
@@ -219,7 +224,7 @@ export async function startSyncDaemon(options: {
     // The names at the top of the backing store: one only here keeps its name against the folder too
     const localTopNames = () => {
         try {
-            return readdirSync(backingDir);
+            return readdirSync(engine.localRoot());
         } catch {
             return [];
         }
@@ -585,6 +590,8 @@ export async function startSyncDaemon(options: {
         getBackups: () => backups.list(),
         getComputer: () => backups.computer(),
         getVfsStatus: () => drive.status(),
+        defaultBackingDir,
+        getBackingDir: () => (drive.status().mode === 'virtual' ? drive.backingDir() : undefined),
         getVirtualDriveWanted: () => virtualDriveWanted(stateDb),
         getAccount: async () => {
             if (!cachedAccount && runtime.auth.isLoggedIn()) {
