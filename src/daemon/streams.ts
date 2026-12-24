@@ -27,6 +27,22 @@ const IDLE_MS = 5000;
 const PART_TIMEOUT_MS = 60_000;
 // Making a downloader waits for a place among the SDK's, for minutes while the sync downloads large files
 const PLACE_TIMEOUT_MS = 10 * 60_000;
+// A file read in parts is kept, when the user chose so (#795), once an app has taken this long over it, the time it waited
+// for its parts left out, or has read this many of them (64 MB). A thumbnail, or a player looking through a folder for its
+// library, does neither.
+const KEEP_AFTER_MS = 10_000;
+const KEEP_AFTER_PARTS = 16;
+// An app that opens a file again this soon goes on with it
+const SAME_USE_MS = 60_000;
+// One that couldn't be kept (no room, no connection) is tried again after this, if it is still read
+const KEEP_AGAIN_MS = 5 * 60_000;
+// What is kept downloads up to 10 blocks of 4 MB at once, which a slow connection takes a while over even once it is told to
+// wait. An app that has caught up with what was fetched ahead of it was held up by that: the download stands back for this
+// long, and twice as long each time after. Nothing read for as long as KEEP_QUIET_MS, and it goes on.
+const STAND_BACK_MS = 60_000;
+const KEEP_QUIET_MS = 30_000;
+// This many parts read in order, and playing has settled: the first after a seek are always waited for
+const SETTLED_PARTS = 3;
 // What is remembered of an open is its version and size: the helper never says when a file is closed
 const MAX_STREAMS = 1000;
 
@@ -59,6 +75,13 @@ export interface StreamsDeps {
     };
     cacheDir: string;
     freeBytes(dir: string): Promise<number>;
+    // Keeping what is read on in (#795): whether the user wants it, and what downloads the file in full (see
+    // engine.keepOpened), answering false for one to be tried again later
+    keep?: {
+        wanted(): boolean;
+        start(relPath: string, opts: { uid: string; opener: string | undefined; wait: () => boolean }): Promise<boolean>;
+    };
+    now?(): number;
     // Through redactingLogger: no addresses
     logger: Logger;
     limitBytes?: number;
@@ -88,7 +111,21 @@ interface Reader {
     idle?: ReturnType<typeof setTimeout>;
 }
 
+// How much an app has made of a file, over opens that follow one another closely
+interface Use {
+    ownMs: number; // the time it took over what it had read
+    reading: number;
+    answeredAt: number | null;
+    parts: Set<number>;
+    keep: 'no' | 'running' | 'settled';
+    keepAgainAt: number;
+}
+
 interface Stream {
+    rel: string;
+    uid: string;
+    use: Use;
+    settled: number; // parts read in order since the last seek
     opener: string | undefined;
     revisionUid: string;
     size: number;
@@ -118,6 +155,11 @@ export function createStreams(deps: StreamsDeps): Streams {
     let placing: Promise<unknown> = Promise.resolve();
     let ending = new AbortController(); // aborted by clear
     let epoch = 0;
+    const now = deps.now ?? Date.now;
+    let kept = 0; // full downloads under way
+    let lastRead = 0; // when an app last asked for a part, or got it
+    let standBackUntil = 0;
+    let standBackMs = STAND_BACK_MS;
 
     const gone = () => new DriveOpError('EIO', 'The file is no longer open: open it again');
 
@@ -343,6 +385,40 @@ export function createStreams(deps: StreamsDeps): Streams {
         }
     }
 
+    function useOf(key: string, opener: string | undefined): Use {
+        const before = [...streams.values()].filter((s) => s.key === key && s.opener === opener).at(-1)?.use;
+        if (before && (before.reading > 0 || (before.answeredAt !== null && now() - before.answeredAt < SAME_USE_MS))) {
+            before.answeredAt = before.answeredAt === null ? null : now(); // The time between the two isn't use
+            return before;
+        }
+        return { ownMs: 0, reading: 0, answeredAt: null, parts: new Set(), keep: 'no', keepAgainAt: 0 };
+    }
+
+    // Whether the full downloads are to begin nothing more for now: what an app reads comes first
+    function keepWaits(): boolean {
+        if (fetching.size > 0) return true;
+        if (now() - lastRead >= KEEP_QUIET_MS) {
+            standBackUntil = 0;
+            standBackMs = STAND_BACK_MS;
+        }
+        return now() < standBackUntil;
+    }
+
+    function keepIfUsed({ rel, uid, opener, use }: Stream): void {
+        if (!deps.keep || use.keep !== 'no' || now() < use.keepAgainAt) return;
+        if ((use.ownMs < KEEP_AFTER_MS && use.parts.size < KEEP_AFTER_PARTS) || !deps.keep.wanted()) return;
+        use.keep = 'running';
+        kept++;
+        deps.keep
+            .start(rel, { uid, opener, wait: keepWaits })
+            .catch(() => false)
+            .then((settled) => {
+                kept--;
+                use.keep = settled ? 'settled' : 'no';
+                use.keepAgainAt = now() + KEEP_AGAIN_MS;
+            });
+    }
+
     return {
         async open(relPath, opener) {
             if (opener === undefined || isCopyingTool(opener)) return { whole: true };
@@ -365,7 +441,8 @@ export function createStreams(deps: StreamsDeps): Streams {
                 // Opened again and again by one app, it is one file
                 if (![...streams.values()].some((s) => s.key === key && s.opener === opener)) engine.countDownload(opener);
                 const id = randomUUID();
-                const stream: Stream = { opener, revisionUid: revision.uid, size, key, last: null, inOrder: false, queue: Promise.resolve(), reader: null };
+                const use = useOf(key, opener);
+                const stream: Stream = { rel: file.rel, uid: file.uid, use, settled: 0, opener, revisionUid: revision.uid, size, key, last: null, inOrder: false, queue: Promise.resolve(), reader: null };
                 hold(reader, stream);
                 rest(reader);
                 streams.set(id, stream);
@@ -393,7 +470,12 @@ export function createStreams(deps: StreamsDeps): Streams {
             if (stream.last === null || n < stream.last - 1 || n > stream.last) {
                 stream.inOrder = stream.last !== null && n === stream.last + 1;
                 stream.last = n;
+                stream.settled = stream.inOrder ? stream.settled + 1 : 0;
             }
+            const { use } = stream;
+            const asked = (lastRead = now());
+            if (use.reading === 0 && use.answeredAt !== null) use.ownMs += asked - use.answeredAt;
+            use.reading++;
             const born = epoch;
             const name = `${stream.key}-${n}`;
             const start = n * PART_BYTES;
@@ -401,6 +483,10 @@ export function createStreams(deps: StreamsDeps): Streams {
             try {
                 while (!(await isCached(name, length))) {
                     if (born !== epoch) throw gone();
+                    if (kept > 0 && stream.settled > SETTLED_PARTS && asked >= standBackUntil) {
+                        standBackUntil = asked + standBackMs;
+                        standBackMs *= 2;
+                    }
                     // Part of another open's reading ahead that was called off: asked for again
                     if (await fetchInTurn(stream, n, false)) break;
                 }
@@ -408,8 +494,13 @@ export function createStreams(deps: StreamsDeps): Streams {
                 if (error instanceof DriveOpError) throw error;
                 logger.warn(`Reading a part of a file failed: ${messageOf(error)}`);
                 throw new DriveOpError('EIO', "Proton Drive couldn't download this part of the file", { cause: error });
+            } finally {
+                use.reading--;
+                use.answeredAt = lastRead = now();
             }
             if (born !== epoch) throw gone();
+            use.parts.add(n);
+            keepIfUsed(stream);
             if (stream.inOrder && n === stream.last) readAhead(stream, n);
             return { path: path.join(cacheDir, name), start, length };
         },

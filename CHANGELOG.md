@@ -13,6 +13,10 @@ pre-release.
   drive goes away with the disk, and comes back by itself with it; nothing is taken for deleted meanwhile. exFAT, FAT and
   NTFS disks can't hold every file name, and are refused. Thanks to @matiasfreitas for the idea and the first version (#685, #793).
 
+- **Keep large files after opening them:** a switch in **Settings › Drive**, off at first. Films and other files of 64 MB
+  or more still open at once, and with it on they also download in full while you use them, so you can copy or edit them
+  afterwards, or watch them again without a connection. Playing comes first, and **Free up space** removes them (#795).
+
 ### Changed
 
 - **Backing up other folders has a page of its own:** **Backups**, in the app's left bar, with each folder and how it is,

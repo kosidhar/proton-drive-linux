@@ -339,6 +339,9 @@ struct SyncSettings {
     /// The virtual drive shows the Shared with me folder (#638); on unless the daemon says otherwise
     #[serde(default = "on")]
     shared_in_drive: bool,
+    /// A large file opened in parts comes here in full too, once an app has read on in it (#795)
+    #[serde(default)]
+    keep_large_files: bool,
 }
 
 fn on() -> bool {
@@ -1921,6 +1924,7 @@ struct ProtonDriveNativeApp {
     edit_notifications: bool,
     edit_start_at_login: bool,
     edit_shared_in_drive: bool,
+    edit_keep_large_files: bool,
 
     /// Screenshot-only: `--drive-status` and `--drive-move`, laid over every status from the daemon
     fake_drive: Option<(String, Option<String>)>,
@@ -2055,6 +2059,7 @@ impl ProtonDriveNativeApp {
         let edit_notifications = initial_status.settings.notifications_enabled;
         let edit_start_at_login = initial_status.settings.start_at_login;
         let edit_shared_in_drive = initial_status.settings.shared_in_drive;
+        let edit_keep_large_files = initial_status.settings.keep_large_files;
         let ignore_patterns_text = initial_status.settings.ignore_patterns.join("\n");
         let loaded_settings = initial_status.settings.clone();
         let attention = home::attention_items(&initial_status, &[], &[], &[]);
@@ -2115,6 +2120,7 @@ impl ProtonDriveNativeApp {
             edit_notifications,
             edit_start_at_login,
             edit_shared_in_drive,
+            edit_keep_large_files,
             fake_drive: None,
             fake_files_missing: false,
             fake_attention: None,
@@ -2300,6 +2306,9 @@ impl ProtonDriveNativeApp {
         if !self.is_pending("sharedInDrive") {
             self.edit_shared_in_drive = settings.shared_in_drive;
         }
+        if !self.is_pending("keepLargeFiles") {
+            self.edit_keep_large_files = settings.keep_large_files;
+        }
         let typed = parse_ignore_patterns(&self.ignore_patterns_text)
             != parse_ignore_patterns(&self.loaded_settings.ignore_patterns.join("\n"));
         if !self.is_pending("ignorePatterns") && !typed {
@@ -2385,6 +2394,7 @@ impl ProtonDriveNativeApp {
                         "notificationsEnabled" => self.edit_notifications = held.notifications_enabled,
                         "startAtLogin" => self.edit_start_at_login = held.start_at_login,
                         "sharedInDrive" => self.edit_shared_in_drive = held.shared_in_drive,
+                        "keepLargeFiles" => self.edit_keep_large_files = held.keep_large_files,
                         _ => {}
                     }
                     self.setting_notes.insert(sent.key.clone(), note(Notice::error(&why), None));
@@ -3739,6 +3749,19 @@ impl ProtonDriveNativeApp {
                     self.edit_shared_in_drive = !self.edit_shared_in_drive;
                     self.apply_setting("sharedInDrive", serde_json::Value::from(self.edit_shared_in_drive));
                 }
+                ui.add_space(settings::ROW_GAP);
+                let note = self.setting_note("keepLargeFiles");
+                if settings::switch_row_noted(
+                    ui,
+                    "Keep large files after opening them",
+                    None,
+                    Some("Films and other files of 64 MB or more still open at once, and also download in full while you use them."),
+                    self.edit_keep_large_files,
+                    note.as_ref(),
+                ) {
+                    self.edit_keep_large_files = !self.edit_keep_large_files;
+                    self.apply_setting("keepLargeFiles", serde_json::Value::from(self.edit_keep_large_files));
+                }
             }
             // Why the drive is a plain folder although the switch is on (switched off is the user's own choice)
             if on && matches!(vfs.reason.as_deref(), Some("fuse-unavailable" | "different-disk")) {
@@ -3948,6 +3971,7 @@ impl ProtonDriveNativeApp {
         let (strategy, notifications, login) =
             (self.edit_conflict_strategy == held.conflict_strategy, self.edit_notifications == held.notifications_enabled, self.edit_start_at_login == held.start_at_login);
         let shared = self.edit_shared_in_drive == held.shared_in_drive;
+        let keep_large = self.edit_keep_large_files == held.keep_large_files;
         let pending: Vec<String> = self.pending_settings.iter().map(|p| p.key.clone()).collect();
         self.setting_notes.retain(|key, note| {
             if !note.notice.error || note.until.is_some() || pending.contains(key) {
@@ -3959,6 +3983,7 @@ impl ProtonDriveNativeApp {
                 "notificationsEnabled" => notifications && old,
                 "startAtLogin" => login && old,
                 "sharedInDrive" => shared && old,
+                "keepLargeFiles" => keep_large && old,
                 "ignorePatterns" => text == stored,
                 _ => false,
             };
@@ -6677,6 +6702,7 @@ mod tests {
                 edit_notifications: false,
                 edit_start_at_login: true,
                 edit_shared_in_drive: true,
+                edit_keep_large_files: false,
                 fake_drive: None,
                 fake_files_missing: false,
                 fake_attention: None,
@@ -9844,7 +9870,30 @@ mod tests {
             blocked_apps: Vec::new(),
             start_at_login: true,
             shared_in_drive: true,
+            keep_large_files: false,
         }
+    }
+
+    // #795: off unless turned on; it goes back when the daemon refuses, and a plain folder has no use for it
+    #[test]
+    fn large_files_are_kept_after_opening_only_when_switched_on() {
+        const KEEP: &str = "Keep large files after opening them";
+        const EXPLAINED: &str = "Films and other files of 64 MB or more still open at once, and also download in full while you use them.";
+        let older: SyncSettings = serde_json::from_value(serde_json::json!({ "syncDir": "/home/u/ProtonDrive" })).unwrap();
+        assert!(!older.keep_large_files);
+        let mut h = settings_tall(Some(vfs("virtual", true, None)), Some(true));
+        let info = info_after(&h, KEEP);
+        hover(&mut h, info);
+        assert!(h.text_at(EXPLAINED).is_some());
+        assert!(!h.app.edit_keep_large_files);
+        h.click(node_rect(&h.nodes_named(KEEP)[0]).center());
+        assert_eq!(h.sent(), vec![r#"save {"keepLargeFiles":true}"#.to_string()]);
+        assert!(h.app.edit_keep_large_files);
+        h.event(WorkerEvent::SettingsSaved { seq: h.app.settings_seq, keys: vec!["keepLargeFiles".into()], result: Err("No".into()) });
+        assert!(!h.app.edit_keep_large_files, "refused: back to off");
+        h.app.status.vfs = Some(vfs("plain", false, Some("switched-off")));
+        h.frames(2);
+        assert!(h.text_at(KEEP).is_none());
     }
 
     // #92: Start at login reads as on from a daemon that doesn't send it

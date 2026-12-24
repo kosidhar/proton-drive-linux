@@ -218,6 +218,10 @@ export async function startSyncDaemon(options: {
         cacheDir: streamCacheDir(appDir),
         freeBytes,
         logger: redactingLogger(runtime.logger),
+        keep: {
+            wanted: () => stateDb.getSettings().keepLargeFiles,
+            start: (relPath, opts) => engine.keepOpened(relPath, opts),
+        },
     });
     const clearStreams = () => streams.clear().catch((e: unknown) => runtime.logger.warn(`Emptying the cache of streamed files failed: ${String(e)}`));
     await clearStreams();

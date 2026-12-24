@@ -137,6 +137,8 @@ export interface SyncSettings {
     blockedApps: string[];
     // The virtual drive shows the Shared with me folder, on unless turned off (#638)
     sharedInDrive: boolean;
+    // A large file read in parts comes here in full too, once an app has read on in it: off unless turned on (#795)
+    keepLargeFiles: boolean;
 }
 
 export { BUILTIN_IGNORE_PATTERNS };
@@ -411,6 +413,7 @@ export class SyncStateDatabase {
             ignorePatterns,
             blockedApps: this.storedBlockedApps(map.get('blockedApps')),
             sharedInDrive: map.has('sharedInDrive') ? map.get('sharedInDrive') === 'true' : true,
+            keepLargeFiles: map.get('keepLargeFiles') === 'true',
         };
     }
 
@@ -441,6 +444,7 @@ export class SyncStateDatabase {
         store('ignorePatterns', JSON.stringify(next.ignorePatterns));
         store('blockedApps', JSON.stringify(next.blockedApps));
         store('sharedInDrive', String(next.sharedInDrive));
+        store('keepLargeFiles', String(next.keepLargeFiles));
 
         if (
             (partial.syncDir !== undefined && partial.syncDir !== current.syncDir) ||

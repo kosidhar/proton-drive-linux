@@ -168,6 +168,12 @@ the app reads them. Jumping to the middle fetches the middle.
 
 - **It stays online only:** watching it again needs a connection again. To have it here, choose **Always keep on this
   device**, which downloads it in full.
+- **To keep every large file you use,** to copy or edit it afterwards say, turn on **Settings › Drive › Keep large files
+  after opening them**. It is off at first. A file still opens at once, and once an app has used it for about 10 seconds,
+  or read 64 MB of it, it also downloads in full in the background; a thumbnail or a quick look downloads nothing more.
+  What you play comes first: the download waits while the app needs a part, and steps aside for a while if playing had to
+  wait. It is then a file like any other you downloaded: **Free up space** removes it, and the 5 GB kept free stay free.
+  What you already watched downloads a second time.
 - **File managers and tools that copy** (Files, `cp`, `rsync`, `tar`…) still download the whole file first, and it then
   stays on this computer. A download is checked in full against Proton Drive's signature. Parts can't be: a damaged one
   gives a read error, but whether the file as a whole is as it was uploaded isn't checked.
