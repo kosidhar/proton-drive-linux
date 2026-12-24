@@ -56,6 +56,7 @@ import { pathsOverlap } from './mountPoint';
 import { DocNodes, docRecordOf, placeholderContent, placeholderName, type DocRecord } from './docNodes';
 import { entryFromNode, RemoteIndex, type RemoteIndexEntry } from './remoteIndex';
 import { type RemoteOp, RemoteOpsJournal } from './remoteOps';
+import { type RoomWatch, watchRoom } from './roomWatch';
 import type { ConflictRecord, CutShortFile, EditBaseline, SyncedItemRecord, SyncSettings, SyncStateDatabase } from './syncStateDb';
 import { forgetFailedThumbnail } from './thumbnailCache';
 import { UnsafeNamedNodes } from './unsafeNamedNodes';
@@ -173,10 +174,8 @@ const DISK_FULL_ROOM_BYTES = 1_000_000_000;
 // An open refused for room is logged no more than once in this long (#301; see roomToDownload), as the drive helper logs
 // the writes its guard refuses: an app retrying, or walking a folder, would otherwise write a line for every try
 const ROOM_REFUSAL_LOGGED_EVERY_MS = 30_000;
-// While a download of the sync's own runs, the disk is looked at again each time this much more of it is here (#342): it
-// stops if something else took the room meanwhile, and is tried again only after ROOM_RETRY_MS, as each try can be
-// gigabytes
-const ROOM_LOOKED_AT_EVERY_BYTES = 64_000_000;
+// A download of the sync's own that stopped as something else took its room (see watchRoom) is tried again only after
+// this long, as each try can be gigabytes (#342)
 const ROOM_RETRY_MS = 30 * 60_000;
 // Uid prefix of the remote index entries that stand for folders made here that Proton Drive doesn't have yet, holding
 // what a pending move puts in them (see applyPendingOpsToIndex). Never a node: never resolved, moved or trashed.
@@ -191,9 +190,10 @@ const SLOW_DOWNLOAD_NOTICE_MS = 2000;
 const BUSY_MOVING = 'Proton Drive is busy moving files';
 // How long a start waits to check the account signed in to before going on as if offline (#35)
 const START_ACCOUNT_CHECK_MS = 10_000;
-// A download refused for room on this computer's disk (see roomToDownload). `stopped`: it had begun
+// A download refused for room on this computer's disk (see roomToDownload), or stopped for it partway, with what the disk
+// had free then (see watchRoom)
 class NoRoomError extends DriveOpError {
-    constructor(readonly stopped = false) {
+    constructor(readonly stoppedAt: number | null = null) {
         super('ENOSPC', "Not enough room on this computer's disk");
     }
 }
@@ -3226,8 +3226,7 @@ export class ProtonDriveSyncEngine {
         const transferId = `dl:${relPath}`;
         const promised = syncDownloadKey(relPath);
         const size = sizeToDownload(remoteNode);
-        const outOfRoom = new AbortController();
-        let lookedAt = 0;
+        const room = this.watchRoom();
         this.watcher.suppressPath(relPath, 10000);
         this.activeTransfers.set(transferId, {
             id: transferId,
@@ -3258,16 +3257,10 @@ export class ProtonDriveSyncEngine {
                         return; // Over already: a part that was still coming as it stopped
                     }
                     this.hydrationSizes.set(promised, Math.max(0, size - downloadedBytes)); // The rest is on the disk
-                    if (downloadedBytes - lookedAt >= ROOM_LOOKED_AT_EVERY_BYTES) {
-                        lookedAt = downloadedBytes;
-                        this.diskFreeNow().then(
-                            (free) => free < LOCAL_RESERVE_BYTES && outOfRoom.abort(new NoRoomError(true)),
-                            () => {}, // A disk that can't be read stops nothing
-                        );
-                    }
+                    room.onProgress(downloadedBytes);
                 },
                 beforeDownload: () => this.roomToDownload(promised, size),
-                signal: outOfRoom.signal,
+                signal: room.signal,
                 // Never in another folder than the one it is for (#714). Before the caller's check, which comes last
                 beforePlacing: async () => !this.folderReplaced() && (await (beforePlacing?.() ?? true)),
                 noReplace: opts.noReplace,
@@ -4677,7 +4670,9 @@ export class ProtonDriveSyncEngine {
             if (taken(copy) || (await this.existsLocally(copy))) {
                 continue;
             }
-            await this.roomToDownload(copy, Math.max(revision.claimedSize ?? 0, revision.storageSize));
+            const size = Math.max(revision.claimedSize ?? 0, revision.storageSize);
+            await this.roomToDownload(copy, size);
+            const room = this.watchRoom();
             const result = await downloadDriveNodeToLocal({
                 sdk: this.sdk,
                 logger: this.logger,
@@ -4687,12 +4682,19 @@ export class ProtonDriveSyncEngine {
                 localPath: this.localPath(copy),
                 rootDir: this.localRoot(),
                 noReplace: true,
+                signal: room.signal,
+                onProgress: room.onProgress,
                 // Never in another folder than the one it is for, nor in the way of an item that came meanwhile
                 beforePlacing: async () => {
                     refuseIfAway();
                     return !taken(copy);
                 },
-            }).finally(() => this.hydrationSizes.delete(copy));
+            })
+                .catch((error: unknown) => {
+                    this.noteStoppedForRoom(error, `finish saving ${copy}`, size);
+                    throw error;
+                })
+                .finally(() => this.hydrationSizes.delete(copy));
             if (result.status === 'skipped-unsupported') {
                 throw new DriveOpError('EIO', 'Proton Docs and Sheets can only be opened in the browser');
             }
@@ -6802,7 +6804,8 @@ export class ProtonDriveSyncEngine {
     // make room for, as the guard never refuses what doesn't grow a file: it isn't checked (a file whose size the index
     // doesn't have, which it says is 0, is checked once the node is read). A disk that can't be read refuses nothing, as
     // before the check: that is logged, once until a reading works again. Nothing runs between the reading and the
-    // count, so two opens at once can't both squeeze into the room of one.
+    // count, so two opens at once can't both squeeze into the room of one. What else is written meanwhile isn't counted
+    // here (the drive helper's guard doesn't know of these downloads either): watchRoom stops the download then (#771).
     // A download of the sync's own (#342) is refused the same way, under its syncDownloadKey; its caller has it wait, and
     // says so (see onceThereIsRoom).
     private async roomToDownload(rel: string, size: number, counted = 0): Promise<void> {
@@ -6816,6 +6819,20 @@ export class ProtonDriveSyncEngine {
             this.logRoomRefusal(`download ${rel} for an app to open it`, size, available!);
         }
         throw new NoRoomError();
+    }
+
+    // Looks at the store's disk as a download runs, and stops it with a NoRoomError once the reserve is gone
+    private watchRoom(): RoomWatch {
+        return watchRoom(() => this.diskFreeNow(), LOCAL_RESERVE_BYTES, (free) => new NoRoomError(free));
+    }
+
+    // A download an app or the user waits for that stopped partway for room (#771) is told of as one refused before it
+    // began: by the status, and in the log
+    private noteStoppedForRoom(error: unknown, what: string, size: number): void {
+        if (error instanceof NoRoomError && error.stoppedAt !== null) {
+            this.driveRefused(size, error.stoppedAt);
+            this.logRoomRefusal(what, size, error.stoppedAt);
+        }
     }
 
     // The free bytes of the store's disk now, or null if they can't be read
@@ -6897,7 +6914,7 @@ export class ProtonDriveSyncEngine {
                         this.forgetWaitingForRoom(relPath); // It fails for another reason now, which is what is said
                         throw error;
                     }
-                    stopped = error.stopped;
+                    stopped = error.stoppedAt !== null;
                 }
             }
         }
@@ -6977,6 +6994,7 @@ export class ProtonDriveSyncEngine {
         if (size > counted) {
             await this.roomToDownload(rel, size, counted);
         }
+        const room = this.watchRoom();
         const staging = this.localPath(`${HYDRATE_STAGING_PREFIX}${randomUUID()}`);
         const transferId = `dl:${rel}`;
         this.hydrateStaging.add(staging);
@@ -6998,7 +7016,9 @@ export class ProtonDriveSyncEngine {
                     filePath: staging,
                     forApp: true,
                     onStart: downloadStarted,
+                    signal: room.signal,
                     onProgress: (bytes, total) => {
+                        room.onProgress(bytes);
                         const transfer = this.activeTransfers.get(transferId);
                         if (transfer) {
                             transfer.bytesTransferred = bytes;
@@ -7007,6 +7027,10 @@ export class ProtonDriveSyncEngine {
                     },
                 });
             } catch (error: unknown) {
+                if (error instanceof NoRoomError) {
+                    this.noteStoppedForRoom(error, `finish downloading ${rel} for an app to open it`, size);
+                    throw error; // "No space left on device", as for one refused before it began
+                }
                 this.stateDb.logActivity({ action: 'error', localRelPath: rel, details: `Download failed: ${messageOf(error)}` });
                 throw new DriveOpError('EIO', messageOf(error), { cause: error });
             }
