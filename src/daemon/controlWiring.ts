@@ -23,7 +23,7 @@ export function controlServerOptions(deps: {
             | 'itemStates'
             | 'stateEvents'
         >;
-    drive: SettingsRouteDeps['drive'] & Pick<DriveController, 'mountAgain' | 'resolveMove'>;
+    drive: SettingsRouteDeps['drive'] & Pick<DriveController, 'mountAgain' | 'resolveMove' | 'giveUpStorage'>;
     stateDb: SyncStateDatabase;
     signIn: NonNullable<ControlServerOptions['login']>;
     signOut: NonNullable<ControlServerOptions['logout']>;
@@ -47,6 +47,7 @@ export function controlServerOptions(deps: {
         engine,
         backups: deps.backups,
         mountAgain: () => drive.mountAgain(),
+        giveUpStorage: (dir) => drive.giveUpStorage(dir),
         space: deps.space,
         share: deps.share,
         sharedWithMe: deps.sharedWithMe,

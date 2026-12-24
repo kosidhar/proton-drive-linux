@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import {
     chmodSync,
+    cpSync,
     chownSync,
     existsSync,
     lstatSync,
@@ -1509,4 +1510,206 @@ describe('Storage changes while work is in flight', () => {
             if (direction === 'download') expect(existsSync(local)).toBeFalse();
         });
     }
+});
+
+// #685: the disk that holds the store comes and goes while Proton Drive runs
+describe('A storage disk that comes back', () => {
+    async function onAnotherDisk(opts: Parameters<typeof setup>[0] = {}) {
+        const s = setup({ loggedIn: true, ...opts });
+        s.drive.add('a.txt', 'offline');
+        const { controller, engine } = await s.boot();
+        engine.availability.setPin(s.drive.root.uid, 'pinned', false);
+        await engine.reconcileNow();
+        const to = path.join(s.root, 'disk');
+        await controller.relocateBacking(to);
+        await settled(engine);
+        await engine.start();
+        const store = engine.localRoot();
+        expect(readFileSync(path.join(store, 'a.txt'), 'utf8')).toBe('offline');
+        const unplug = () => expect(moveWithoutReplacing(to, to + '-away')).toBeTrue();
+        const plugIn = () => expect(moveWithoutReplacing(to + '-away', to)).toBeTrue();
+        return { ...s, to, store, controller, engine, unplug, plugIn };
+    }
+
+    test('one connected after the start is used without a restart', async () => {
+        const s = await onAnotherDisk();
+        await s.controller.stop();
+        await s.engine.stop();
+        s.unplug();
+        const count = s.supervisors.length;
+        const { controller, engine } = await s.boot();
+        await controller.lookAtStorage();
+        expect(controller.status()).toMatchObject({ mounted: false, reason: 'storage-unavailable' });
+        expect(controller.status().error).not.toMatch(/restart/i);
+        expect(s.supervisors).toHaveLength(count);
+
+        s.plugIn();
+        await controller.lookAtStorage();
+        await settled(engine);
+        expect(controller.status()).toMatchObject({ mounted: true, reason: null });
+        expect(s.supervisors.at(-1)!.backing).toBe(s.store);
+        await engine.start();
+        s.put(path.join(s.store, 'new.txt'), 'edit');
+        await engine.reconcileNow();
+        expect(s.drive.calls.uploads.length).toBe(1);
+        expect(s.drive.calls.trashed).toEqual([]);
+        expect(engine.getStatus().lastError).toBeNull();
+        // Nothing left to do: another look leaves the drive alone
+        const events = s.supervisors.length;
+        await controller.lookAtStorage();
+        expect(s.supervisors).toHaveLength(events);
+    });
+
+    test('one that goes while the drive runs takes the drive down, and brings it back up', async () => {
+        const s = await onAnotherDisk();
+        const helper = s.supervisors.at(-1)!;
+        s.unplug();
+        await s.controller.lookAtStorage();
+        expect(helper.events).toEqual(['start', 'stop', 'release']);
+        expect(s.controller.status()).toMatchObject({ mounted: false, reason: 'storage-unavailable' });
+        await s.controller.lookAtStorage();
+        expect(helper.events).toEqual(['start', 'stop', 'release']);
+        await s.engine.reconcileNow();
+        expect(s.drive.calls.trashed).toEqual([]);
+
+        s.plugIn();
+        await s.controller.lookAtStorage();
+        await settled(s.engine);
+        expect(s.supervisors.at(-1)).not.toBe(helper);
+        expect(s.controller.status().mounted).toBeTrue();
+        await s.engine.start();
+        await s.engine.reconcileNow();
+        expect(s.drive.calls.trashed).toEqual([]);
+        expect(readFileSync(path.join(s.store, 'a.txt'), 'utf8')).toBe('offline');
+    });
+
+    test('one unplugged and connected again between two looks gets a new helper, as the old one holds the old disk', async () => {
+        const s = await onAnotherDisk();
+        const helper = s.supervisors.at(-1)!;
+        s.unplug();
+        // The same files, in a folder made anew: what a disk mounted again looks like to a helper that kept the old one
+        cpSync(s.to + '-away', s.to, { recursive: true });
+        await s.controller.lookAtStorage();
+        expect(helper.events).toEqual(['start', 'stop', 'release']);
+        expect(s.supervisors.at(-1)).not.toBe(helper);
+        expect(s.controller.status().mounted).toBeTrue();
+    });
+
+    test('a move that stopped with its disk gone goes on once the disk is back', async () => {
+        const s = setup();
+        let fail = true;
+        const { controller } = await s.boot({ moveSeams: { onStep: (step) => { if (step === 'entry' && fail) throw enospc(); } } });
+        s.put(path.join(s.backingDir, 'a'), 'first');
+        s.put(path.join(s.backingDir, 'b'), 'second');
+        const to = path.join(s.root, 'disk');
+        await expect(controller.relocateBacking(to)).rejects.toThrow('ENOSPC');
+        fail = false;
+        expect(moveWithoutReplacing(to, to + '-away')).toBeTrue();
+        await controller.stop();
+        const again = await s.boot();
+        expect(again.controller.status().mounted).toBeFalse();
+        await again.controller.lookAtStorage();
+        expect(existsSync(to)).toBeFalse();
+        expect(moveWithoutReplacing(to + '-away', to)).toBeTrue();
+        await again.controller.lookAtStorage();
+        expect(again.controller.status()).toMatchObject({ mounted: true, reason: null });
+        expect(readFileSync(path.join(again.engine.localRoot(), 'a'), 'utf8')).toBe('first');
+        expect(readFileSync(path.join(again.engine.localRoot(), 'b'), 'utf8')).toBe('second');
+    });
+
+    test('a move the user is asked about is left for them to answer', async () => {
+        const s = setup();
+        const { controller } = await s.boot({ moveSeams: { onStep: (step) => { if (step === 'entry') throw enospc(); } } });
+        s.put(path.join(s.backingDir, 'a'), 'first');
+        await expect(controller.relocateBacking(path.join(s.root, 'disk'))).rejects.toThrow('ENOSPC');
+        await controller.lookAtStorage();
+        expect(controller.status().move).toMatchObject({ kind: 'storage', actions: ['move-back', 'retry'] });
+    });
+
+    test('a disk that is gone for good can be given up: its files are online only, and nothing is deleted', async () => {
+        const s = await onAnotherDisk();
+        const downloads = s.drive.calls.downloads.length;
+        await expect(s.controller.giveUpStorage(s.to)).rejects.toThrow(/is there/);
+        s.unplug();
+        await s.controller.lookAtStorage();
+        await expect(s.controller.giveUpStorage(s.syncDir)).rejects.toThrow(/disk/);
+        await s.controller.giveUpStorage(s.to);
+        await settled(s.engine);
+        await s.engine.start();
+        await s.engine.reconcileNow();
+        expect(s.controller.backingDir()).toBe(s.backingDir);
+        expect(s.controller.status()).toMatchObject({ mounted: true, reason: null });
+        expect(s.supervisors.at(-1)!.backing).toBe(s.backingDir);
+        expect(s.engine.getStatus().filesMissing).toBeNull();
+        expect(s.drive.calls.trashed).toEqual([]);
+        // Kept on this device before, so it comes down again
+        expect(readFileSync(path.join(s.backingDir, 'a.txt'), 'utf8')).toBe('offline');
+        expect(s.drive.calls.downloads.length).toBe(downloads + 1);
+        expect(readFileSync(path.join(s.to + '-away', path.basename(s.store), 'a.txt'), 'utf8')).toBe('offline');
+    });
+
+    test('the virtual drive can be switched on again without a disk that went while it was off', async () => {
+        const s = setup();
+        const { controller, engine } = await s.boot();
+        const to = path.join(s.root, 'disk');
+        s.put(path.join(s.backingDir, 'work.txt'), 'edit');
+        await controller.relocateBacking(to);
+        await controller.setVirtualDriveWanted(false);
+        expect(readFileSync(path.join(s.syncDir, 'work.txt'), 'utf8')).toBe('edit');
+        expect(moveWithoutReplacing(to, to + '-away')).toBeTrue();
+        await controller.setVirtualDriveWanted(true);
+        expect(controller.status().mounted).toBeTrue();
+        expect(engine.localRoot()).toBe(s.backingDir);
+        expect(readFileSync(path.join(s.backingDir, 'work.txt'), 'utf8')).toBe('edit');
+        expect(existsSync(to)).toBeFalse();
+    });
+});
+
+describe('Which folder can hold the storage', () => {
+    test('never one that is backed up, nor one around or inside it', async () => {
+        const s = setup();
+        const docs = path.join(s.root, 'Documents');
+        mkdirSync(path.join(docs, 'sub'), { recursive: true });
+        const { controller, engine } = await s.boot({ otherFolders: () => [docs] });
+        for (const dir of [path.join(docs, 'sub'), path.join(docs, 'new')]) {
+            await expect(controller.relocateBacking(dir)).rejects.toThrow(/backed up/);
+        }
+        expect(controller.syncFolders()).toEqual([s.syncDir]);
+        const to = path.join(s.root, 'disk');
+        await controller.relocateBacking(to);
+        await settled(engine);
+        expect(controller.syncFolders()).toEqual([s.syncDir, to]); // so that no backup can take it in either
+    });
+
+    test('never a disk that mixes up names, such as exFAT, and nothing is left behind there', async () => {
+        const s = setup();
+        const to = path.join(s.root, 'disk');
+        for (const moveSeams of [{ destinationFoldsCase: () => true }, { keepsNames: () => false }]) {
+            const { controller, engine } = await s.boot({ moveSeams });
+            s.put(path.join(s.backingDir, 'a'), 'keep');
+            await expect(controller.relocateBacking(to)).rejects.toThrow(/exFAT/);
+            expect(existsSync(to)).toBeFalse();
+            expect(engine.localRoot()).toBe(s.backingDir);
+            expect(controller.status()).toMatchObject({ mounted: true, reason: null });
+            await controller.stop();
+        }
+    });
+
+    test('never a disk without room for the files and the 5 GB kept free', async () => {
+        const s = setup();
+        const to = path.join(s.root, 'disk');
+        let free = 5_000_000_003;
+        const { controller, engine } = await s.boot({ moveSeams: {
+            deviceOf: (dir) => (dir.startsWith(to) ? 2 : 1),
+            freeBytes: () => free,
+        } });
+        s.put(path.join(s.backingDir, 'Docs/a'), 'four');
+        await expect(controller.relocateBacking(to)).rejects.toThrow(/room/);
+        expect(existsSync(to)).toBeFalse();
+        expect(readFileSync(path.join(s.backingDir, 'Docs/a'), 'utf8')).toBe('four');
+        expect(controller.status()).toMatchObject({ mounted: true, reason: null });
+        free += 1;
+        await controller.relocateBacking(to);
+        expect(readFileSync(path.join(engine.localRoot(), 'Docs/a'), 'utf8')).toBe('four');
+    });
 });

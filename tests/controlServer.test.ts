@@ -796,6 +796,37 @@ describe('POST /vfs/mount', () => {
     });
 });
 
+describe('/drive/storage: giving up a disk that is gone (#685)', () => {
+    async function startWith(giveUpStorage?: (dir: string) => Promise<void>) {
+        const root = mkdtempSync(path.join(os.tmpdir(), 'pd-control-'));
+        cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+        const socketPath = path.join(root, 'control.sock');
+        const server = await startControlServer({ socketPath, engine: makeFake() as never, giveUpStorage });
+        cleanups.push(() => server.stop());
+        return socketPath;
+    }
+    const post = (socketPath: string, body: unknown) =>
+        call(socketPath, '/drive/storage', { method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json' } });
+
+    test('names the folder the user was shown, and says why it was refused', async () => {
+        const given: string[] = [];
+        const socketPath = await startWith(async (dir) => {
+            given.push(dir);
+            if (dir !== '/mnt/disk') throw new Error('The disk with your downloaded files is there');
+        });
+        const ok = await post(socketPath, { action: 'give-up', dir: '/mnt/disk' });
+        expect([ok.status, await ok.json()]).toEqual([200, { ok: true }]);
+        const refused = await post(socketPath, { action: 'give-up', dir: '/mnt/other' });
+        expect([refused.status, await refused.json()]).toEqual([409, { error: 'The disk with your downloaded files is there', code: 'EEXIST' }]);
+        for (const body of [{}, { action: 'give-up' }, { action: 'give-up', dir: '' }, { action: 'delete', dir: '/mnt/disk' }]) {
+            expect((await post(socketPath, body)).status).toBe(400);
+        }
+        expect((await call(socketPath, '/drive/storage')).status).toBe(405);
+        expect(given).toEqual(['/mnt/disk', '/mnt/other']);
+        expect((await post(await startWith(), { action: 'give-up', dir: '/mnt/disk' })).status).toBe(404);
+    });
+});
+
 describe('/share routes', () => {
     async function startWith(share?: ShareService, signedIn = true, shareLog?: (line: string) => void) {
         const root = mkdtempSync(path.join(os.tmpdir(), 'pd-control-'));

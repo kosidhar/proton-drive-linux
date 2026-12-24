@@ -65,6 +65,8 @@ export interface MoveSeams {
     fsyncDir?: (dir: Buffer) => void;
     // Whether the destination takes two names that differ only in case for one (FAT, exFAT); probed otherwise
     destinationFoldsCase?: () => boolean;
+    keepsNames?: () => boolean; // whether a disk for the drive's store holds every name; probed otherwise (#685)
+    freeBytes?: (dir: string) => number;
     deviceOf?: (p: string) => number;
     readMountInfo?: () => string;
     onStep?: (step: MoveStep, path: string) => void;
@@ -269,7 +271,7 @@ export function refuseCaseClashes(from: string, to: string, seams: MoveSeams, lo
 }
 
 // Made under one case, looked for under another
-function foldsCase(dir: string): boolean {
+export function foldsCase(dir: string): boolean {
     const probe = joinBytes(Buffer.from(dir), Buffer.from(`${COPY_PREFIX}case-probe`));
     try {
         removeOwnCopy(probe);
@@ -507,6 +509,15 @@ export class Mover {
         return left;
     }
 
+    // One entry to a path that must be free (false when it is taken), for a caller that merges by itself: a file saved
+    // into the bare mount point, with the store on another disk
+    moveEntry(from: Buffer, to: Buffer): boolean {
+        const moved = this.move(from, to);
+        this.modes.putBack(this.from, this.to, (p, mode) => this.setMode(p, mode));
+        this.syncTouched();
+        return moved;
+    }
+
     private mergeOne(from: Buffer, to: Buffer): void {
         for (const renamed of mergeInto(from, to, this.merge)) {
             this.opts.logger.warn(`Something was already where ${from} goes; it was kept as ${renamed}`);
@@ -713,6 +724,21 @@ export class Mover {
         this.opts.seams.onStep?.('removed', from.toString());
         return true;
     }
+}
+
+// How a caller that merges by itself moves an entry between two folders that may be on different disks (#685): renamed
+// where that works, else copied, checked and only then removed, as a move of all the files does
+export function copyingMove(opts: Pick<MoverOptions, 'stateDb' | 'logger' | 'from' | 'to'>): (from: Buffer, to: Buffer) => boolean {
+    let mover: Mover | null = null;
+    return (from, to) => {
+        try {
+            return moveWithoutReplacing(from, to);
+        } catch (error: unknown) {
+            if (errnoOf(error) !== 'EXDEV') throw error;
+        }
+        mover ??= new Mover({ ...opts, now: new Date(), allowCopy: true, seams: {} });
+        return mover.moveEntry(from, to);
+    };
 }
 
 function copyExclusive(from: Buffer, to: Buffer): void {

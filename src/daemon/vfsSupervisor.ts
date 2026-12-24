@@ -21,7 +21,7 @@ import type { Logger } from '@protontech/drive-sdk';
 
 import type { DriveLayout } from '../sync/driveMode';
 import { makeUserFolder } from '../sync/layoutMigration';
-import { mergeInto } from '../sync/localMerge';
+import { mergeInto, type MergeOptions } from '../sync/localMerge';
 import { localPathIn } from '../sync/localPath';
 import { canonicalPath, mountsAt, mountsUnder, pathsOverlap, readMountInfo } from '../sync/mountPoint';
 import { sharedCacheDir, sharedWorkDir } from './sharedDrive';
@@ -207,19 +207,19 @@ export function unsupervisedStatus(layout: DriveLayout, wanted: boolean, fuseOk:
 // Moves an entry found in the bare mount point to the same place in the backing store, where the engine picks it up
 // as a new local file. Nothing is ever replaced: a folder already in the store is merged into, and an entry whose
 // name is taken there gets a conflict name. Answers where conflict-named entries went. Throws when something can't be
-// moved; what wasn't moved stays put. beforeRmdir is for tests: it runs as an emptied stray folder is about to go.
+// moved; what wasn't moved stays put. `move` is how one entry goes to a free path (copyingMove, for a store on another
+// disk). beforeRmdir is for tests: it runs as an emptied stray folder is about to go.
 export function mergeStrayInto(
     strayPath: string,
     mountpoint: string,
     backingDir: string,
-    now = new Date(),
-    beforeRmdir?: (folder: string) => void,
+    opts: Pick<MergeOptions, 'now' | 'beforeRmdir' | 'move'> = {},
 ): string[] {
     const rel = path.relative(mountpoint, strayPath);
     if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
         throw new Error(`${strayPath} isn't inside ${mountpoint}`);
     }
-    return mergeInto(strayPath, localPathIn(backingDir, rel), { now, beforeRmdir });
+    return mergeInto(strayPath, localPathIn(backingDir, rel), opts);
 }
 
 // Runs a command, killed after 10 s, and answers its exit code. A failure is logged with what the command said, unless

@@ -21,6 +21,7 @@ import {
 } from '../sdk';
 import { migrateExcludedFolders } from '../sync/availabilityMigration';
 import { checkStorage } from '../sync/backingStorage';
+import { copyingMove } from '../sync/layoutMigration';
 import { DriveOpError } from '../sync/driveOps';
 import { backingDirFor, virtualDriveWanted } from '../sync/driveMode';
 import { drivePathOrNull, ProtonDriveSyncEngine } from '../sync/syncEngine';
@@ -153,8 +154,9 @@ export async function startSyncDaemon(options: {
         logger: runtime.logger,
         fuseOk: fuseAvailable(helperPath),
         otherFolders: () => backups.paths(),
-        makeSupervisor: (mountpoint, backingDir) =>
-            new VfsSupervisor({
+        makeSupervisor: (mountpoint, backingDir) => {
+            const strayMove = copyingMove({ stateDb, logger: runtime.logger, from: mountpoint, to: backingDir });
+            return new VfsSupervisor({
                 mountpoint,
                 backingDir,
                 checkBacking: backingDir === defaultBackingDir ? undefined : () => checkStorage(backingDir),
@@ -166,7 +168,7 @@ export async function startSyncDaemon(options: {
                 nudge: true, // so Files shows the drive in its sidebar as soon as it mounts (#49)
                 // A file saved into the bare folder while the drive was down: the engine uploads it as a new local file
                 mergeStray: async (fullPath) => {
-                    for (const renamed of mergeStrayInto(fullPath, mountpoint, backingDir)) {
+                    for (const renamed of mergeStrayInto(fullPath, mountpoint, backingDir, { move: strayMove })) {
                         runtime.logger.warn(`A stray in ${mountpoint} took a name already in the drive; kept it as ${renamed}`);
                     }
                 },
@@ -174,7 +176,8 @@ export async function startSyncDaemon(options: {
                 onHelperStart: () => engine.clearDriveWriting(),
                 // What Files, Nemo and Dolphin show starts over: states only while the drive is mounted (#582)
                 onMountedChange: () => engine.stateEvents.reset(),
-            }),
+            });
+        },
     });
 
     // The drive's read-only Shared with me folder (#629): listed live, its opened files in a cache of their own, never in

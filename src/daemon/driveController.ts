@@ -1,4 +1,4 @@
-import { chmodSync, lstatSync, realpathSync, statSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 
 import type { Logger } from '@protontech/drive-sdk';
@@ -12,6 +12,8 @@ import {
     type StorageAction,
     storageDestination,
     storageFolder,
+    storageIdentity,
+    storageMissing,
     storageProblem,
 } from '../sync/backingStorage';
 import { type DriveLayout, readDriveLayout, virtualDriveWanted } from '../sync/driveMode';
@@ -30,7 +32,7 @@ import {
     SYNC_DIR_MOVING,
 } from '../sync/layoutMigration';
 import { pathsOverlap } from '../sync/mountPoint';
-import { FILES_HOLD, type ProtonDriveSyncEngine, resolveSyncDirInput } from '../sync/syncEngine';
+import { FILES_HOLD, LOCAL_RESERVE_BYTES, type ProtonDriveSyncEngine, resolveSyncDirInput } from '../sync/syncEngine';
 import type { SyncStateDatabase } from '../sync/syncStateDb';
 import {
     type DriveMove,
@@ -52,10 +54,12 @@ export type DriveSupervisor = Pick<VfsSupervisor, 'start' | 'stop' | 'mountAgain
 const BUSY = 'Proton Drive is busy moving files';
 // How long a switch waits for what the engine is doing (an upload, a download) before giving up
 const HOLD_TIMEOUT_MS = 60_000;
+// How often the disk that holds the store is looked at, when it isn't the default one (#685)
+const STORAGE_LOOK_MS = 3000;
 
 export interface DriveControllerOptions {
     stateDb: SyncStateDatabase;
-    engine: Pick<ProtonDriveSyncEngine, 'start' | 'holdForMove' | 'releaseHold' | 'recoverLocalMove' | 'relocateSyncFolder'>;
+    engine: Pick<ProtonDriveSyncEngine, 'start' | 'holdForMove' | 'releaseHold' | 'recoverLocalMove' | 'relocateSyncFolder' | 'forgetLocalFiles'>;
     appDir: string;
     backingDir: string;
     logger: Logger;
@@ -93,7 +97,13 @@ export class DriveController {
     // is finished or moved back
     private stuck = false;
     private moveError: string | null = null;
-    private unavailableAtStart: string | null = null;
+    // The disk that holds the store (#685): gone, until a look finds it back and the drive is brought up again
+    private storageLost = false;
+    private storageUsed: string | null = null; // which folder the helper was started on
+    private storageTo: string | null = null; // where the store is moving to
+    private storageTimer: ReturnType<typeof setInterval> | null = null;
+    private looking = false;
+    private beforeLayoutMove: (() => Promise<void>) | undefined;
     private differentDisk = false;
     private driveStarted = false;
     private socketUp = false; // whether the helper can reach this daemon
@@ -113,7 +123,10 @@ export class DriveController {
         const { stateDb, fuseOk } = this.opts;
         const mode = readDriveLayout(stateDb);
         if (this.moving) return { mode, mounted: false, reason: 'moving' };
-        const unavailable = this.unavailableAtStart ?? storageProblem(stateDb);
+        const unavailable = storageProblem(stateDb);
+        if (this.storageLost && !unavailable && !storageMissing(stateDb, this.opts.backingDir)) {
+            return { mode, mounted: false, reason: 'starting' }; // back: the next look brings the drive up
+        }
         if (unavailable && !this.layoutMovePending() && stateDb.getMeta(BACKING_DIR_MOVING) === null) {
             return { mode, mounted: false, reason: 'storage-unavailable', error: unavailable };
         }
@@ -138,6 +151,7 @@ export class DriveController {
     async settleAtStart(beforeLayoutMove?: () => Promise<void>): Promise<void> {
         const { stateDb, engine, logger } = this.opts;
         this.moving = true;
+        this.beforeLayoutMove = beforeLayoutMove;
         try {
             await engine.holdForMove();
             try {
@@ -147,15 +161,13 @@ export class DriveController {
                     moveStorage(this.opts, 'retry');
                 }
                 const unavailable = storageProblem(stateDb);
-                if (unavailable) {
-                    if (!this.layoutMovePending()) this.unavailableAtStart = unavailable;
-                    throw new Error(unavailable);
-                }
+                if (unavailable) throw new Error(unavailable);
                 await finishRelocation({ stateDb, logger, seams: this.opts.moveSeams });
             } catch (error: unknown) {
                 logger.error(`Could not finish moving the Proton Drive folder: ${messageOf(error)}`);
                 this.moveError = messageOf(error);
                 this.stuck = true;
+                this.storageLost = storageMissing(stateDb, this.opts.backingDir) !== null;
                 return;
             }
             const pending = stateDb.getMeta(LAYOUT_MOVING);
@@ -195,6 +207,101 @@ export class DriveController {
         this.driveStarted = true;
         this.socketUp = controlSocketUp;
         await this.superviseIfVirtual();
+        this.storageTimer ??= setInterval(() => {
+            void this.lookAtStorage().catch((error: unknown) => {
+                this.opts.logger.error(`Could not follow the disk with the downloaded files: ${messageOf(error)}`);
+            });
+        }, STORAGE_LOOK_MS);
+        this.storageTimer.unref?.();
+    }
+
+    // Whether the disk that holds the store, when it isn't the default one, is still there (#685). When it goes the drive
+    // is unmounted: the helper would hold a disk that is no more, and refuse everything. Once it is back, whether it went
+    // while Proton Drive ran or wasn't there at the start, everything goes on from there. A move that stopped for another
+    // reason waits for the user (see resolveMove).
+    async lookAtStorage(): Promise<void> {
+        const { stateDb, logger } = this.opts;
+        if (this.moving || this.looking || (stateDb.getMeta(BACKING_DIR) === null && !this.storageLost)) return;
+        this.looking = true;
+        try {
+            const missing = storageMissing(stateDb, this.opts.backingDir);
+            const replaced = missing === null && this.supervisor !== null && this.storageUsed !== storageIdentity(this.storageRoot());
+            if ((missing !== null && !this.stuck && !this.storageLost) || replaced) {
+                logger.warn(missing ?? `The disk with the downloaded files, at ${this.backingDir()}, was connected again`);
+                this.storageLost = true;
+                const still = this.supervisor ? await this.releaseMountPoint() : null;
+                if (still) logger.warn(`The drive is still mounted: ${still}`);
+            }
+            if (missing !== null || !this.storageLost || this.moving) return;
+            await this.storageBack();
+        } finally {
+            this.looking = false;
+        }
+    }
+
+    private async storageBack(): Promise<void> {
+        const { engine, logger } = this.opts;
+        logger.info(`The disk with the downloaded files is there: ${this.backingDir()}`);
+        if (this.stuck) {
+            // It wasn't there at the start, which ends only now
+            this.stuck = false;
+            this.moveError = null;
+            this.storageLost = false;
+            await this.settleAtStart(this.beforeLayoutMove);
+            if (this.stuck) return;
+        } else {
+            this.moving = true;
+            try {
+                await engine.holdForMove({ timeoutMs: this.opts.holdTimeoutMs ?? HOLD_TIMEOUT_MS });
+                engine.releaseHold();
+                this.storageLost = false;
+            } finally {
+                this.moving = false;
+            }
+        }
+        await engine.start({ backgroundInitialReconcile: true }); // Watches the folder afresh, and looks at all of it
+        await this.superviseIfVirtual();
+    }
+
+    // The disk that holds the store is gone for good: the store is the default one again, with nothing in it. What was on
+    // the disk is online-only from now on, and nothing is deleted, in Proton Drive or on the disk, should it turn up.
+    // `shown` is the folder the user was told of.
+    async giveUpStorage(shown: string): Promise<void> {
+        if (this.moving) throw new Error(BUSY);
+        const { stateDb, engine, logger } = this.opts;
+        const lost = this.backingDir();
+        if (shown !== lost) throw new Error(`The disk with your downloaded files is another one: ${lost}`);
+        const refusal = () => {
+            if (stateDb.getMeta(BACKING_DIR_MOVING) !== null || this.layoutMovePending()) return 'Files were moving to or from that disk: reconnect it to finish the move';
+            return storageProblem(stateDb) === null ? `The disk with your downloaded files is there: ${lost}` : null;
+        };
+        const refused = refusal();
+        if (refused) throw new Error(refused);
+        this.moving = true;
+        try {
+            await engine.holdForMove({ timeoutMs: this.opts.holdTimeoutMs ?? HOLD_TIMEOUT_MS });
+            const blocked = await this.releaseMountPoint();
+            const late = blocked ?? refusal(); // It may have come back meanwhile
+            if (late) throw new Error(late);
+            engine.forgetLocalFiles();
+            this.forgetStorage();
+            mkdirSync(this.opts.backingDir, { recursive: true, mode: 0o700 });
+            const details = `The disk with the downloaded files, at ${lost}, is given up: what was on it is online-only, and nothing was deleted`;
+            logger.warn(details);
+            stateDb.logActivity({ action: 'sync', localRelPath: '/', details });
+            this.stuck = false;
+            this.moveError = null;
+        } finally {
+            if (!this.stuck) engine.releaseHold();
+            this.moving = false;
+        }
+        await engine.start({ backgroundInitialReconcile: true });
+        await this.superviseIfVirtual();
+    }
+
+    private forgetStorage(): void {
+        this.opts.stateDb.deleteMeta(BACKING_DIR);
+        this.storageLost = false;
     }
 
     // The Settings switch: moves the files to match the choice (with the engine held and the drive unmounted meanwhile)
@@ -226,7 +333,22 @@ export class DriveController {
             this.opts.stateDb.getSettings().syncDir,
             ...(this.movingTo === null ? [] : [this.movingTo]),
             ...(stopped === null ? [] : [stopped.from, stopped.to]),
+            ...this.storageFolders(),
         ];
+    }
+
+    // The folders chosen for the store, which is in the app's own data otherwise
+    private storageFolders(): string[] {
+        const { stateDb, backingDir } = this.opts;
+        let ends: string[] = [];
+        try {
+            const move = pendingStorageMove(stateDb);
+            ends = move ? [move.from, move.to] : [];
+        } catch {
+            // Can't be read: where it is now is still known
+        }
+        const roots = [this.storageRoot(), ...ends].filter((root) => root !== backingDir).map((root) => storageFolder(root, backingDir));
+        return [...new Set(this.storageTo === null ? roots : [...roots, this.storageTo])];
     }
 
     // A new sync folder: missing or empty. In the virtual layout no file moves: the drive is unmounted, the old mount
@@ -320,6 +442,7 @@ export class DriveController {
     private async changeStorage(target: StorageAction): Promise<void> {
         const { engine, stateDb } = this.opts;
         this.moving = true;
+        this.storageTo = typeof target === 'string' ? null : target.dir; // At once: no backup of it can start meanwhile
         try {
             await engine.holdForMove({ timeoutMs: this.opts.holdTimeoutMs ?? HOLD_TIMEOUT_MS });
             const blocked = await this.releaseMountPoint();
@@ -328,8 +451,9 @@ export class DriveController {
                 if (stateDb.getMeta(FILES_HOLD) !== null) throw new Error('Resolve missing files before moving storage');
                 engine.recoverLocalMove();
             }
-            moveStorage(this.opts, target);
+            moveStorage(this.opts, target, LOCAL_RESERVE_BYTES);
             this.stuck = false;
+            this.storageLost = false;
             this.moveError = null;
         } catch (error) {
             if (stateDb.getMeta(BACKING_DIR_MOVING) !== null) {
@@ -346,6 +470,7 @@ export class DriveController {
                 }
             } finally {
                 this.moving = false;
+                this.storageTo = null;
             }
         }
     }
@@ -410,6 +535,8 @@ export class DriveController {
     }
 
     async stop(): Promise<void> {
+        if (this.storageTimer !== null) clearInterval(this.storageTimer);
+        this.storageTimer = null;
         await this.supervisor?.stop();
     }
 
@@ -483,8 +610,9 @@ export class DriveController {
     }
 
     private refuseWhileStopped(): void {
-        const unavailable = this.unavailableAtStart ?? storageProblem(this.opts.stateDb);
+        const unavailable = storageProblem(this.opts.stateDb);
         if (unavailable) throw new Error(unavailable);
+        if (this.storageLost && !this.stuck) throw new Error('The disk with your downloaded files was just connected: try again in a moment');
         if (this.opts.stateDb.getMeta(BACKING_DIR_MOVING) !== null) {
             throw new Error('Moving virtual drive storage stopped. Retry or move files back first.');
         }
@@ -561,6 +689,15 @@ export class DriveController {
                 return;
             }
         }
+        if (target === 'virtual' && stateDb.getMeta(LAYOUT_MOVING) === null && stateDb.getMeta(BACKING_DIR) !== null) {
+            // Every file is in the plain folder: a disk that went since holds nothing, and isn't waited for
+            try {
+                checkStorage(this.storageRoot());
+            } catch {
+                logger.warn(`${this.backingDir()}, where downloaded files were kept, isn't there: they are kept in ${this.opts.backingDir} from now on`);
+                this.forgetStorage();
+            }
+        }
         try {
             this.differentDisk = (await this.move(target)) === 'different-disk';
             this.stuck = false;
@@ -629,6 +766,7 @@ export class DriveController {
             logger.error('Not mounting the drive: the control socket is unavailable');
             return;
         }
+        this.storageUsed = storageIdentity(this.storageRoot());
         this.supervisor = this.opts.makeSupervisor(stateDb.getSettings().syncDir, this.storageRoot());
         await this.supervisor.start();
     }

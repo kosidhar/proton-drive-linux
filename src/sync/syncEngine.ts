@@ -1888,6 +1888,19 @@ export class ProtonDriveSyncEngine {
         return missing;
     }
 
+    // The disk that held the drive's store is given up (#685), with the engine held: the records of what was on it go,
+    // before anything looks for the files in the next store, so nothing of them reads as deleted. They stay in Proton
+    // Drive, online-only, and what is kept on this device comes down again.
+    forgetLocalFiles(): void {
+        this.stateDb.connection.transaction(() => {
+            for (const name of this.stateDb.recordedTopLevelNames()) {
+                this.stateDb.removeItemByPath(name);
+            }
+        })();
+        this.endFilesHold();
+        this.stateDb.deleteMeta(FILES_HOLD);
+    }
+
     // A folder deleted from a backed-up one that stays in Proton Drive for what never was here (a Doc, say) is marked as
     // not kept here (see trashForDeletedLocal). One that is here again loses the mark, so that it is synced whole.
     private keepWhole(uid: string): void {

@@ -64,13 +64,56 @@ proton_app_dir() {
   echo "${data:-$home/.local/share}/proton-drive-ubuntu"
 }
 
+# Where the virtual drive keeps the files when another folder than the app's own was chosen (#685), one folder per line:
+# the one in use, and both ends of a move of them that stopped. Nothing when the app's own is used, or can't be told.
+# Read as the user whose data it is: SQLite may write beside the database, which root would then own.
+chosen_stores() {
+  local -a as_user=()
+  if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ]; then as_user=(runuser -u "$SUDO_USER" --); fi
+  command -v python3 >/dev/null 2>&1 || return 0
+  "${as_user[@]}" python3 -c '
+import json, os, sqlite3, sys, urllib.parse
+db, own = sys.argv[1:]
+# Unless something still has it open, nothing is made beside it
+mode = "mode=ro" if os.path.exists(db + "-wal") else "immutable=1"
+con = sqlite3.connect("file:" + urllib.parse.quote(db) + "?" + mode, uri=True)
+meta = dict(con.execute("SELECT key, value FROM settings WHERE key IN (?, ?, ?, ?)", ("driveLayout", "layoutMoving", "backingDir", "backingDirMoving")))
+con.close()
+roots = []
+if "backingDir" in meta and (meta.get("driveLayout") == "virtual" or "layoutMoving" in meta):
+    roots.append(meta["backingDir"])
+if "backingDirMoving" in meta:
+    move = json.loads(meta["backingDirMoving"])
+    roots += [move["from"], move["to"]]
+shown = [root if root == own else os.path.dirname(root) for root in roots]
+print("\n".join(dict.fromkeys(shown)))
+' "$1" "$2" 2>/dev/null || true
+}
+
 # The virtual drive keeps the files in a hidden store while it is on. An uninstall never deletes or moves them: it
 # says where they are and how to get them back into a plain folder.
 warn_about_store() {
-  local app store db
+  local app store db chosen
   app="$(proton_app_dir)"
   store="$app/files"
   db="$app/ubuntu-sync-state.sqlite"
+  chosen=""
+  [ -f "$db" ] && chosen="$(chosen_stores "$db" "$store")"
+  if [ -n "$chosen" ]; then
+    cat <<WARNING
+
+!!! Your downloaded Proton Drive files are still in the virtual drive's hidden store. Nothing there was deleted:
+$(printf '%s\n' "$chosen" | sed 's/^/      /')
+    The virtual drive was on, so your Proton Drive folder (by default ~/ProtonDrive) showed them only while Proton
+    Drive ran. To get them back into that folder:
+      1. connect the disk they are on, and reinstall Proton Drive, this version or a newer one;
+      2. if it says that a move of downloaded files didn't finish, finish it or move them back;
+      3. switch off "Show online-only files in Files (virtual drive)" in Settings, and wait until the files are back;
+      4. uninstall again.
+    Don't install an older version of Proton Drive until then: it knows nothing of that folder.
+WARNING
+    return 0
+  fi
   [ -d "$store" ] || return 0
   [ -n "$(find "$store" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ] || return 0
   cat <<WARNING

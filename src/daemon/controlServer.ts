@@ -76,6 +76,9 @@ export interface ControlServerOptions {
     fileManager?: FileManagerSource;
     // Mount again (the tray and the app): absent while Proton Drive is a plain folder
     mountAgain?: () => Promise<void>;
+    // Stop waiting for a disk that held the downloaded files, given the folder the user was shown (see
+    // DriveController.giveUpStorage)
+    giveUpStorage?: (dir: string) => Promise<void>;
     // The account's storage in bytes, or null while it isn't known: what the drive reports as its size (#181)
     space?: () => Promise<{ usedSpace: number; maxSpace: number } | null>;
     // Finish, move back or retry a move that stopped (see DriveController.resolveMove); its errors may carry an HTTP
@@ -515,6 +518,24 @@ async function mountRoute(req: Request, mountAgain: ControlServerOptions['mountA
     }
 }
 
+// POST /drive/storage {action: 'give-up', dir}: the disk with the downloaded files is gone for good, and what was on it is
+// online-only from now on (#685). dir is the folder the user was shown (backingDir in /api/status). { ok: true }; 400 for
+// a malformed request; 409 { error, code: 'EEXIST' } when that isn't so any more. Never reachable from the TCP API.
+async function storageRoute(req: Request, giveUpStorage: ControlServerOptions['giveUpStorage']): Promise<Response> {
+    if (req.method !== 'POST') return jsonError('Method not allowed', 405);
+    if (!giveUpStorage) return jsonError('Not found', 404);
+    const body = await jsonBody(req);
+    if (body?.action !== 'give-up' || typeof body.dir !== 'string' || !body.dir) {
+        return Response.json({ error: "action must be 'give-up', and dir the folder", code: 'EINVAL' }, { status: 400 });
+    }
+    try {
+        await giveUpStorage(body.dir);
+        return Response.json({ ok: true });
+    } catch (err) {
+        return Response.json({ error: messageOf(err), code: 'EEXIST' }, { status: 409 });
+    }
+}
+
 // POST /drive/move {action: 'finish' | 'move-back' | 'retry', from?, to?}: acts on a move that stopped, as /api/status
 // vfs.move lists it (a relocation needs its from and to). { ok: true }; 400 for a malformed request; 409 { error, move }
 // when the action can't be taken now (nothing waiting, another move, not possible), with the move waiting now (or null);
@@ -712,6 +733,9 @@ export async function startControlServer(opts: ControlServerOptions): Promise<{ 
             }
             if (url.pathname === '/remote/mkdir') {
                 return remoteMkdirRoute(req, opts.remoteMkdir);
+            }
+            if (url.pathname === '/drive/storage') {
+                return storageRoute(req, opts.giveUpStorage);
             }
             if (url.pathname === '/drive/settings') {
                 return driveSettingsRoute(req, opts.driveSettings);
