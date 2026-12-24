@@ -12,7 +12,7 @@ export type ParsedSettings = { ok: true; value: Partial<SyncSettings> } | { ok: 
 // are left out of the value (parseSettingsRequest refuses them).
 export function parseSettings(body: Record<string, unknown>): ParsedSettings {
     const value: Partial<SyncSettings> = {};
-    const { ignorePatterns, conflictStrategy, notificationsEnabled, blockedApps, startAtLogin, sharedInDrive } = body;
+    const { ignorePatterns, conflictStrategy, notificationsEnabled, blockedApps, startAtLogin, sharedInDrive, keepLargeFiles } = body;
     if (ignorePatterns !== undefined) {
         const problem = problemWithIgnorePatterns(ignorePatterns);
         if (problem) return { ok: false, error: problem };
@@ -42,6 +42,10 @@ export function parseSettings(body: Record<string, unknown>): ParsedSettings {
         if (typeof sharedInDrive !== 'boolean') return { ok: false, error: 'sharedInDrive must be true or false' };
         value.sharedInDrive = sharedInDrive;
     }
+    if (keepLargeFiles !== undefined) {
+        if (typeof keepLargeFiles !== 'boolean') return { ok: false, error: 'keepLargeFiles must be true or false' };
+        value.keepLargeFiles = keepLargeFiles;
+    }
     if (blockedApps !== undefined) {
         const problem = problemWithBlockedApps(blockedApps);
         if (problem) return { ok: false, error: problem };
@@ -65,6 +69,7 @@ const SETTING_KEYS: readonly string[] = [
     'startAtLogin',
     'blockedApps',
     'sharedInDrive',
+    'keepLargeFiles',
     'syncDir',
     'backingDir',
     'virtualDriveWanted',

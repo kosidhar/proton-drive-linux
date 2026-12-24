@@ -1,10 +1,11 @@
 import { afterEach, expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { initDownloadModule } from '@protontech/drive-sdk/internal/download';
 import { createStreams, PART_BYTES, type StreamsDeps } from '../src/daemon/streams';
+import { downloadRevisionToFile } from '../src/sdk/fileOps';
 
 // The streams (#516) with the SDK's own downloaders, only the network and the decrypting stood in for: what they rely on
 // in it is not promised anywhere (that aborting gives a downloader's place back, and how one without block sizes does)
@@ -22,25 +23,36 @@ function setup(blockSize: number | null) {
     if (blockSize) for (let left = SIZE; left > 0; left -= blockSize) sizes.push(Math.min(left, blockSize));
     const log = { debug() {}, info() {}, warn() {}, error() {} };
     const blocks: number[] = []; // the blocks downloaded, in order
+    const slow = { ms: 0 }; // how long each takes
+    const content = (index: number) => {
+        const start = (index - 1) * blockSize!;
+        const bytes = new Uint8Array(sizes[index - 1]!);
+        for (let i = 0; i < bytes.length; i++) bytes[i] = byteAt(start + i);
+        return bytes;
+    };
     const api = {
         async get(url: string) {
             const index = Number(/FromBlockIndex=(\d+)/.exec(url)![1]);
+            if (!url.includes('PageSize=1&')) {
+                const listed = sizes.slice(index - 1).map((_, i) => index + i);
+                const Blocks = listed.map((n) => ({ Index: n, BareURL: `${n}`, Token: 't', Hash: new Bun.CryptoHasher('sha256').update(content(n)).digest('base64') }));
+                return { Revision: { ManifestSignature: 'signed', Thumbnails: [], Blocks } };
+            }
             return { Revision: { Blocks: [{ Index: index, BareURL: `${index}`, Token: 't', Hash: '' }] } };
         },
-        async getBlockStream(url: string) {
+        async getBlockStream(url: string, _token: string, signal?: AbortSignal) {
+            signal?.throwIfAborted();
             const index = Number(url);
             blocks.push(index);
-            const start = (index - 1) * blockSize!;
-            const bytes = new Uint8Array(sizes[index - 1]!);
-            for (let i = 0; i < bytes.length; i++) bytes[i] = byteAt(start + i);
-            return new Response(bytes).body!;
+            await Bun.sleep(slow.ms);
+            return new Response(content(index)).body!;
         },
     };
     const any = (value: unknown) => value as never;
     const module = initDownloadModule(
         any({ getLogger: () => log, recordMetric() {} }),
         any(api),
-        any({ decryptBlock: async (bytes: Uint8Array) => bytes }),
+        any({ decryptBlock: async (bytes: Uint8Array) => bytes, verifyManifest: async () => ({ verified: 1 }) }),
         any({ getPublicKeys: async () => [] }),
         any({ getVolumeMetricContext: async () => 'own_volume' }),
         any({ getNode: async (uid: string) => ({ uid, type: 'file' }), getNodeKeys: async () => ({ key: {}, contentKeyPacketSessionKey: {} }) }),
@@ -74,7 +86,18 @@ function setup(blockSize: number | null) {
         for (let i = 0; i < bytes.length; i += 997) if (bytes[i] !== byteAt(part.start + i)) throw new Error(`wrong byte at ${part.start + i}`);
         expect(bytes.at(-1)).toBe(byteAt(part.start + part.length - 1));
     };
-    return { streams, blocks, freePlaces, check };
+    // The file in full, as one that is kept while it is read comes (#795)
+    const filePath = path.join(dir, 'whole');
+    const whole = (waits: () => boolean, signal?: AbortSignal) =>
+        downloadRevisionToFile({
+            sdk: any({ getFileRevisionDownloader: module.getFileRevisionDownloader }),
+            logger: log,
+            remoteNode: any({ uid: 'vol~node', type: 'file', name: 'film.mkv', activeRevision: { uid: 'vol~node~rev', claimedSize: SIZE } }),
+            filePath,
+            waits,
+            signal,
+        });
+    return { streams, blocks, slow, freePlaces, check, whole, filePath };
 }
 
 const opened = async (d: ReturnType<typeof setup>) => {
@@ -106,4 +129,38 @@ test("gives the SDK's download places back: after reading, and for files that ca
     for (let i = 0; i < 7; i++) expect(await old.streams.open('old.mkv', 'vlc')).toEqual({ whole: true });
     await Bun.sleep(120);
     expect(await old.freePlaces()).toBe(5);
+});
+
+test('a full download told to wait begins no more blocks, and comes whole once let go', async () => {
+    const d = setup(PART_BYTES);
+    d.slow.ms = 60;
+    let waits = true;
+    const coming = d.whole(() => waits);
+    await Bun.sleep(250);
+    expect(d.blocks).toEqual([]);
+    waits = false;
+    while (d.blocks.length < 3) await Bun.sleep(5);
+    waits = true;
+    await Bun.sleep(300);
+    const begun = d.blocks.length;
+    expect(begun).toBeLessThan(21);
+    await Bun.sleep(200);
+    expect(d.blocks.length).toBe(begun);
+    waits = false;
+    expect((await coming).size).toBe(SIZE);
+    const bytes = readFileSync(d.filePath);
+    for (let i = 0; i < SIZE; i += 997) if (bytes[i] !== byteAt(i)) throw new Error(`wrong byte at ${i}`);
+    expect(await d.freePlaces()).toBe(5);
+});
+
+test('a full download ended while it waits goes at once, with its file and its place', async () => {
+    const d = setup(PART_BYTES);
+    const stop = new AbortController();
+    const coming = d.whole(() => true, stop.signal);
+    coming.catch(() => {});
+    await Bun.sleep(150);
+    stop.abort(new Error('chosen otherwise'));
+    await expect(coming).rejects.toThrow('chosen otherwise');
+    expect(existsSync(d.filePath)).toBe(false);
+    expect(await d.freePlaces()).toBe(5);
 });

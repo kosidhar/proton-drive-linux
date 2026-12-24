@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, setSystemTime, spyOn, test } from 'bun:test';
-import { appendFileSync, lstatSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, readdirSync, utimesSync, writeFileSync } from 'node:fs';
 import { chmod, cp, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -13069,6 +13069,237 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
             expect(synced).toBe(false);
             taken[1]!();
             (await waiting)();
+        });
+
+        describe('keepOpened: a large file an app reads in parts comes here meanwhile (#795)', () => {
+            const make = (free: { now: number } = { now: Number.MAX_SAFE_INTEGER }) => {
+                const d = setup();
+                const engine = new ProtonDriveSyncEngine(d.sdk, d.eventsManager, { isLoggedIn: () => true }, stateDb, d.logger, {
+                    ...uploadAtOnce,
+                    ...roomyDisk,
+                    diskFree: async () => free.now,
+                    backingDir: path.join(tempDir, 'files'),
+                    moveToDesktopTrash: async () => false,
+                });
+                d.add('Films/a.mkv', 'aaaa');
+                d.add('Films/b.mkv', 'b');
+                stateDb.updateSettings({ keepLargeFiles: true });
+                // The full download comes only once let go
+                let go = () => {};
+                const gate = new Promise<void>((resolve) => (go = resolve));
+                const real = d.sdk.getFileRevisionDownloader.bind(d.sdk);
+                const paused: boolean[] = [];
+                const late = { stop: false }; // a stop comes after the last of the content, while it is checked
+                (d.sdk as any).getFileRevisionDownloader = async (uid: string, signal?: AbortSignal) => {
+                    const downloader = await real(uid, signal);
+                    return {
+                        downloadToStream: (writable: WritableStream, onProgress?: (bytes: number) => void) => {
+                            const aborted = new Promise<never>((_, reject) => signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true }));
+                            aborted.catch(() => {});
+                            const done = Promise.race(late.stop ? [gate] : [gate, aborted]).then(() => downloader.downloadToStream(writable, onProgress).completion());
+                            done.catch(() => {});
+                            return { completion: () => done, pause: () => void paused.push(true), resume: () => void paused.push(false) };
+                        },
+                    };
+                };
+                const keep = (rel = 'Films/a.mkv', wait = () => false) => engine.keepOpened(rel, { uid: `vol~${rel}`, opener: 'vlc', wait });
+                const here = (rel = 'Films/a.mkv') => existsSync(path.join(tempDir, 'files', rel));
+                const left = () => readdirSync(path.join(tempDir, 'files')).filter((name) => name.startsWith('.proton-drive-tmp'));
+                return { d, engine, keep, here, left, go: () => go(), paused, late };
+            };
+            const until = async (what: () => boolean) => {
+                for (let i = 0; i < 200 && !what(); i++) await Bun.sleep(5);
+                expect(what()).toBe(true);
+            };
+
+            test('it is a downloaded file then, with no word to the user, and stays open in parts until it is here', async () => {
+                const notify = spyOn(notifications, 'sendDesktopNotification').mockImplementation(() => {});
+                try {
+                    const s = make();
+                    await s.engine.reconcileNow();
+                    const kept = s.keep();
+                    await until(() => s.engine.getStatus().activeTransfers.length === 1);
+                    // Opened again meanwhile, it opens at once too
+                    expect(await s.engine.streamable('Films/a.mkv', { opener: 'vlc' })).not.toBeNull();
+                    expect(await s.keep()).toBe(true); // on its way already
+                    s.go();
+                    expect(await kept).toBe(true);
+                    expect(s.here()).toBe(true);
+                    expect(s.engine.availability.stateOf('Films/a.mkv')).toBe('downloaded');
+                    expect(await s.engine.streamable('Films/a.mkv')).toBeNull();
+                    expect(s.d.calls.downloads).toEqual(['Films/a.mkv']);
+                    expect(s.d.calls.trashed).toEqual([]);
+                    expect(s.left()).toEqual([]);
+                    expect(notify).not.toHaveBeenCalled();
+                } finally {
+                    notify.mockRestore();
+                }
+            });
+
+            test('it waits as it is told to, and while syncing is paused', async () => {
+                const s = make();
+                await s.engine.reconcileNow();
+                let busy = true;
+                const kept = s.keep('Films/a.mkv', () => busy);
+                await until(() => s.paused.at(-1) === true);
+                busy = false;
+                await until(() => s.paused.at(-1) === false);
+                stateDb.updateSettings({ paused: true });
+                await until(() => s.paused.at(-1) === true);
+                expect(await s.keep('Films/b.mkv')).toBe(false); // none starts either
+                stateDb.updateSettings({ paused: false });
+                await until(() => s.paused.at(-1) === false);
+                s.go();
+                expect(await kept).toBe(true);
+            });
+
+            test('a copy of it made meanwhile gets that download, which waits for nothing any more', async () => {
+                const s = make();
+                await s.engine.reconcileNow();
+                const kept = s.keep('Films/a.mkv', () => true);
+                await until(() => s.paused.at(-1) === true);
+                const copied = s.engine.hydrate('Films/a.mkv', { opener: 'cp' });
+                await until(() => s.paused.at(-1) === false);
+                s.go();
+                await copied;
+                await kept;
+                expect(s.here()).toBe(true);
+                expect(s.d.calls.downloads).toEqual(['Films/a.mkv']);
+            });
+
+            for (const action of ['free', 'hide', 'pin'] as const) {
+                test(`${action} meanwhile ends it: the later choice counts`, async () => {
+                    const s = make();
+                    await s.engine.reconcileNow();
+                    const kept = s.keep();
+                    await until(() => s.left().length === 1);
+                    if (action === 'pin') s.go();
+                    await s.engine.setAvailability('Films', action);
+                    expect(await kept).toBe(true); // not tried again
+                    s.go();
+                    await Bun.sleep(20);
+                    expect(s.here()).toBe(action === 'pin');
+                    expect(s.left()).toEqual([]);
+                    expect(s.d.calls.trashed).toEqual([]);
+                });
+            }
+
+            test('freed once all of it came, but before it was put here, it isn\'t put here after all', async () => {
+                const s = make();
+                await s.engine.reconcileNow();
+                s.late.stop = true;
+                const kept = s.keep();
+                await until(() => s.left().length === 1);
+                await s.engine.setAvailability('Films/a.mkv', 'free');
+                s.go();
+                expect(await kept).toBe(true);
+                expect([s.here(), s.left()]).toEqual([false, []]);
+                expect(s.engine.availability.stateOf('Films/a.mkv')).toBe('online-only');
+            });
+
+            test('switched off meanwhile, it ends', async () => {
+                const s = make();
+                await s.engine.reconcileNow();
+                const kept = s.keep();
+                await until(() => s.left().length === 1);
+                stateDb.updateSettings({ keepLargeFiles: false });
+                expect(await Promise.race([kept, Bun.sleep(1000).then(() => 'goes on')])).toBe(true);
+                expect([s.here(), s.left()]).toEqual([false, []]);
+            });
+
+            test('but not for an app that waits for all of it', async () => {
+                const s = make();
+                await s.engine.reconcileNow();
+                const kept = s.keep();
+                await until(() => s.left().length === 1);
+                const copied = s.engine.hydrate('Films/a.mkv', { opener: 'cp' });
+                await Bun.sleep(20);
+                stateDb.updateSettings({ keepLargeFiles: false });
+                await Bun.sleep(250);
+                s.go();
+                await Promise.all([copied, kept]);
+                expect(s.d.calls.downloads).toEqual(['Films/a.mkv']);
+            });
+
+            test('a new version that reaches Proton Drive meanwhile comes here after it, and nothing goes up', async () => {
+                const s = make();
+                await s.engine.reconcileNow();
+                const kept = s.keep();
+                await until(() => s.left().length === 1);
+                s.d.add('Films/a.mkv', 'a newer cut');
+                s.go();
+                await kept;
+                await s.engine.reconcileNow();
+                await s.engine.reconcileNow();
+                expect(await readFile(path.join(tempDir, 'files/Films/a.mkv'), 'utf8')).toBe('a newer cut');
+                expect([s.d.calls.uploads, s.d.calls.trashed]).toEqual([[], []]);
+            });
+
+            test('none begins while the files are being moved', async () => {
+                const s = make();
+                await s.engine.reconcileNow();
+                await s.engine.holdForMove({ timeoutMs: 2000 });
+                s.go();
+                await s.keep();
+                expect([s.here(), s.left(), s.d.calls.downloads]).toEqual([false, [], []]);
+                s.engine.releaseHold();
+            });
+
+            test('one that fails is told of only in the log, and may be tried again', async () => {
+                const s = make();
+                await s.engine.reconcileNow();
+                (s.d.sdk as any).getFileRevisionDownloader = async () => {
+                    throw new ConnectionError('offline');
+                };
+                expect(await s.keep()).toBe(false);
+                expect(stateDb.listActivity(50).filter((a) => a.action === 'error')).toEqual([]);
+            });
+
+            test('one renamed or deleted meanwhile isn\'t put here, and its download ends', async () => {
+                const s = make();
+                await s.engine.reconcileNow();
+                const kept = s.keep();
+                await until(() => s.left().length === 1);
+                await s.engine.renameItem('Films/a.mkv', 'Films/c.mkv');
+                expect(await kept).toBe(true);
+                expect(s.left()).toEqual([]);
+                expect([s.here(), s.here('Films/c.mkv')]).toEqual([false, false]);
+            });
+
+            test('stopping the engine, as a move of the files or signing out does, ends it at once', async () => {
+                const s = make();
+                await s.engine.reconcileNow();
+                const kept = s.keep();
+                await until(() => s.left().length === 1);
+                await s.engine.holdForMove({ timeoutMs: 2000 });
+                s.engine.releaseHold();
+                await kept;
+                expect(s.left()).toEqual([]);
+                expect(s.here()).toBe(false);
+            });
+
+            test('without room it isn\'t kept, the 5 GB stay free, and nothing is told of as refused', async () => {
+                const free = { now: LOCAL_RESERVE_BYTES + 3 };
+                const s = make(free);
+                await s.engine.reconcileNow();
+                s.go();
+                expect(await s.keep()).toBe(false); // may be tried again
+                expect(s.here()).toBe(false);
+                expect(s.engine.getStatus().diskFull).toBeNull();
+                free.now = LOCAL_RESERVE_BYTES + 4;
+                expect(await s.keep()).toBe(true);
+                expect(s.here()).toBe(true);
+            });
+
+            test('another item at the path, or a blocked app, keeps nothing', async () => {
+                const s = make();
+                await s.engine.reconcileNow();
+                s.go();
+                expect(await s.engine.keepOpened('Films/a.mkv', { uid: 'vol~Films/b.mkv', opener: 'vlc', wait: () => false })).toBe(true);
+                stateDb.updateSettings({ blockedApps: ['vlc'] });
+                expect(await s.keep()).toBe(true);
+                expect(s.d.calls.downloads).toEqual([]);
+            });
         });
 
         describe('streamable: which files an app may read in parts (#516)', () => {

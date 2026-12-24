@@ -392,6 +392,19 @@ describe('sharedInDrive: the drive shows Shared with me (#638)', () => {
     });
 });
 
+describe('keepLargeFiles: a large file stays here once an app read on in it (#795)', () => {
+    test('it is off unless turned on, is saved, and must be true or false', async () => {
+        const s = setup();
+        expect(s.stateDb.getSettings().keepLargeFiles).toBe(false);
+        expect((await s.save({ keepLargeFiles: true })).status).toBe(200);
+        expect(s.stateDb.getSettings().keepLargeFiles).toBe(true);
+        const bad = await s.save({ keepLargeFiles: 'yes' });
+        expect(bad.status).toBe(400);
+        expect(bad.json.error).toBe('keepLargeFiles must be true or false');
+        expect(s.stateDb.getSettings().keepLargeFiles).toBe(true);
+    });
+});
+
 describe('blockedApps', () => {
     test('a list of app names is stored and reads back; an empty list unblocks everything', async () => {
         const t = setup();

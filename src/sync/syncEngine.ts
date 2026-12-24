@@ -215,8 +215,17 @@ function sizeToDownload(node: NodeEntity): number {
 }
 // hydrationSizes' key for a download of the sync's own: never a path, which can't hold a NUL
 const syncDownloadKey = (relPath: string) => `sync\0${relPath}`;
+// And for a large file kept as an app reads it in parts (see keepOpened)
+const keepKey = (relPath: string) => `keep\0${relPath}`;
 // And for the copy a file that keeps changing uploads from (see copyToUploadFrom)
 const uploadCopyKey = (relPath: string) => `copy\0${relPath}`;
+// A full download of a file an app reads in parts meanwhile (see keepOpened)
+interface Keep {
+    stop: AbortController;
+    begun: boolean; // its content has started coming
+    waitedFor: boolean; // an app wants the whole file: it waits for nothing any more
+    run: Promise<unknown>;
+}
 // Whether a relative path is base itself or inside it
 function isSameOrUnder(relPath: string, base: string): boolean {
     return relPath === base || relPath.startsWith(`${base}/`);
@@ -595,6 +604,9 @@ export class ProtonDriveSyncEngine {
     private replayAfterPass = false;
     // Downloads for the virtual drive under way, by path: a second open of the same file waits for the same one
     private hydrations = new Map<string, Promise<void>>();
+    // Large files that come here in full as an app reads them in parts, by path (see keepOpened). Not among the
+    // hydrations: an app that opens one again reads it in parts again, rather than wait
+    private readonly keeping = new Map<string, Keep>();
     // The size of each file being downloaded for an open, by path, from its room check to the download's end: the next
     // open's check counts them, since the disk as read has only what they have written so far (#301; see roomToDownload)
     private readonly hydrationSizes = new Map<string, number>();
@@ -1438,6 +1450,7 @@ export class ProtonDriveSyncEngine {
 
     async stop(): Promise<void> {
         this.stopped = true;
+        this.stopKeeping('');
         this.forgetAccount(); // signed out, maybe to sign in to another account: looked up again (#35)
         this.watcher.stop();
         for (const settling of this.settlingFiles.values()) {
@@ -1948,6 +1961,7 @@ export class ProtonDriveSyncEngine {
             this.replayRun === null &&
             this.localQueue.size === 0 &&
             this.hydrations.size === 0 &&
+            this.keeping.size === 0 &&
             this.runningLooks.size === 0
         );
     }
@@ -6708,7 +6722,7 @@ export class ProtonDriveSyncEngine {
             const name = relPath.slice(prefix.length).split('/')[0]!;
             out.set(name, worseTransfer(out.get(name) ?? null, as));
         };
-        for (const opening of this.hydrations.keys()) {
+        for (const opening of [...this.hydrations.keys(), ...this.keeping.keys()]) {
             mark(opening);
         }
         for (const transfer of this.activeTransfers.values()) {
@@ -6762,6 +6776,63 @@ export class ProtonDriveSyncEngine {
         this.hydrations.set(rel, run);
         this.stateEvents.touch(rel); // shown as syncing while it opens
         return run;
+    }
+
+    // A large file that an app reads in parts (#516) comes here in full meanwhile, as the user chose in Settings (#795): a
+    // download like that of an open (see hydrateFile), but one nobody waits for. It goes in the sync's line rather than
+    // the apps', begins no further part of the file while `wait` answers true or syncing is paused, and says nothing to
+    // the user. A later choice about the file (Free up space, say), its going elsewhere, or the switch turned off ends
+    // it, and so does stop().
+    // Never rejects: answers false for one that may be tried again later (no room, no connection, paused), true for
+    // one that is settled: here now, on its way already, or not to be had.
+    async keepOpened(relPath: string, opts: { uid: string; opener?: string; wait: () => boolean }): Promise<boolean> {
+        const file = await this.streamable(relPath, { opener: opts.opener }).catch(() => null);
+        if (!file || file.uid !== opts.uid || this.keeping.has(file.rel) || this.hydrations.has(file.rel)) {
+            return true;
+        }
+        if (this.stateDb.getSettings().paused || this.holding()) {
+            return false; // held: a move of the files may have begun while it looked
+        }
+        const { rel, uid } = file;
+        const keep: Keep = { stop: new AbortController(), begun: false, waitedFor: false, run: Promise.resolve() };
+        const waits = () => {
+            try {
+                if (this.hydratableEntry(rel).uid !== uid) throw new DriveOpError('ENOENT', `Not in Proton Drive: ${rel}`);
+            } catch (error: unknown) {
+                keep.stop.abort(error); // Renamed, deleted or hidden: it wouldn't be put in place
+            }
+            if (keep.waitedFor) return false;
+            const { keepLargeFiles, paused } = this.stateDb.getSettings();
+            if (!keepLargeFiles) keep.stop.abort(new DriveOpError('EIO', `No longer kept as it is read: ${rel}`));
+            return paused || opts.wait();
+        };
+        const run = this.observingLocal((since) => this.hydrateFile(rel, since, () => (keep.begun = true), { signal: keep.stop.signal, waits }))
+            .then(async (placed) => {
+                if (placed) await this.forgetFailedThumbnailOf(rel);
+                return true;
+            })
+            .catch((error: unknown) => {
+                if (keep.stop.signal.aborted) return true;
+                this.logger.info(`${rel} isn't kept here for now: ${messageOf(error)}`);
+                return error instanceof DriveOpError && error.code !== 'EIO' && error.code !== 'ENOSPC';
+            })
+            .finally(() => {
+                this.keeping.delete(rel);
+                this.stateEvents.touch(rel);
+            });
+        keep.run = run;
+        this.keeping.set(rel, keep);
+        this.stateEvents.touch(rel);
+        return run;
+    }
+
+    // Ends the downloads of files kept as they are read (see keepOpened), at a path or inside it
+    private stopKeeping(relPath: string): void {
+        for (const [rel, keep] of this.keeping) {
+            if (relPath === '' || isSameOrUnder(rel, relPath)) {
+                keep.stop.abort(new DriveOpError('EIO', `No longer kept as it is read: ${rel}`));
+            }
+        }
     }
 
     // Tells the user that a file an app opened couldn't come from Proton Drive
@@ -6866,6 +6937,15 @@ export class ProtonDriveSyncEngine {
             }, this.slowDownloadNoticeMs);
         };
         try {
+            const keep = this.keeping.get(rel);
+            if (keep?.begun) {
+                // Coming here already, and faster now; should it fail, it is downloaded below
+                downloadStarted();
+                keep.waitedFor = true;
+                await keep.run;
+            } else {
+                keep?.stop.abort(new DriveOpError('EIO', `Downloaded for an app: ${rel}`));
+            }
             if (await this.observingLocal((since) => this.hydrateFile(rel, since, downloadStarted))) {
                 await this.forgetFailedThumbnailOf(rel);
             }
@@ -6890,7 +6970,12 @@ export class ProtonDriveSyncEngine {
     // before anything is asked of Proton Drive, by the size the index has, and again once the node is read if Proton
     // Drive says it is bigger (see roomToDownload). Returns whether it placed the file (false when a local copy is there
     // instead, which is what opens).
-    private async hydrateFile(rel: string, since: number, downloadStarted: () => void): Promise<boolean> {
+    private async hydrateFile(
+        rel: string,
+        since: number,
+        downloadStarted: () => void,
+        keep?: { signal: AbortSignal; waits: () => boolean }, // nobody waits for it (see keepOpened)
+    ): Promise<boolean> {
         const symlinkRel = this.symlinkIn(rel);
         if (symlinkRel !== null) {
             this.noteSkippedSymlink(symlinkRel);
@@ -6903,11 +6988,12 @@ export class ProtonDriveSyncEngine {
         if (!this.auth.isLoggedIn()) {
             throw new DriveOpError('EIO', 'Sign in to Proton Drive to download it');
         }
-        await this.roomToDownload(rel, entry.size);
+        const promised = keep ? keepKey(rel) : rel;
+        await this.roomToDownload(promised, entry.size);
         try {
-            return await this.downloadForOpen(rel, entry, since, downloadStarted);
+            return await this.downloadForOpen(rel, entry, since, downloadStarted, keep);
         } finally {
-            this.hydrationSizes.delete(rel);
+            this.hydrationSizes.delete(promised);
         }
     }
 
@@ -6923,15 +7009,15 @@ export class ProtonDriveSyncEngine {
     // before the check: that is logged, once until a reading works again. Nothing runs between the reading and the
     // count, so two opens at once can't both squeeze into the room of one. What else is written meanwhile isn't counted
     // here (the drive helper's guard doesn't know of these downloads either): watchRoom stops the download then (#771).
-    // A download of the sync's own (#342) is refused the same way, under its syncDownloadKey; its caller has it wait, and
-    // says so (see onceThereIsRoom).
+    // A download no app waits for is refused the same way, under a key of its own (syncDownloadKey, keepKey), with
+    // nothing said: its caller has it wait (see onceThereIsRoom, #342, and keepOpened).
     private async roomToDownload(rel: string, size: number, counted = 0): Promise<void> {
         const available = size === 0 ? null : await this.diskFreeIfRead();
         if (this.leavesReserve(available, size, counted)) {
             this.hydrationSizes.set(rel, size); // At once: nothing may run between the reading and the count
             return;
         }
-        if (!rel.startsWith(syncDownloadKey(''))) {
+        if (!rel.includes('\0')) {
             this.driveRefused(size, available!);
             this.logRoomRefusal(`download ${rel} for an app to open it`, size, available!);
         }
@@ -7088,7 +7174,13 @@ export class ProtonDriveSyncEngine {
     }
 
     // hydrateFile's download, once there is room for it
-    private async downloadForOpen(rel: string, entry: RemoteIndexEntry, since: number, downloadStarted: () => void): Promise<boolean> {
+    private async downloadForOpen(
+        rel: string,
+        entry: RemoteIndexEntry,
+        since: number,
+        downloadStarted: () => void,
+        keep?: { signal: AbortSignal; waits: () => boolean },
+    ): Promise<boolean> {
         let node: NodeEntity;
         try {
             node = await this.sdk.getNode(entry.uid);
@@ -7107,13 +7199,14 @@ export class ProtonDriveSyncEngine {
         // Proton Drive's own size, which the index may not have had: a file whose size it doesn't claim (0 in the
         // index), or a newer version, bigger. Without a claimed size, the stored size (encrypted, so never less) stands in.
         const size = node.activeRevision?.claimedSize ?? node.activeRevision?.storageSize ?? 0;
-        const counted = this.hydrationSizes.get(rel) ?? 0;
+        const promised = keep ? keepKey(rel) : rel;
+        const counted = this.hydrationSizes.get(promised) ?? 0;
         if (size > counted) {
-            await this.roomToDownload(rel, size, counted);
+            await this.roomToDownload(promised, size, counted);
         }
         const room = this.watchRoom();
         const staging = this.localPath(`${HYDRATE_STAGING_PREFIX}${randomUUID()}`);
-        const transferId = `dl:${rel}`;
+        const transferId = `${keep ? 'keep' : 'dl'}:${rel}`;
         this.hydrateStaging.add(staging);
         this.activeTransfers.set(transferId, {
             id: transferId,
@@ -7131,11 +7224,15 @@ export class ProtonDriveSyncEngine {
                     logger: this.logger,
                     remoteNode: node,
                     filePath: staging,
-                    forApp: true,
+                    forApp: !keep,
                     onStart: downloadStarted,
-                    signal: room.signal,
+                    signal: keep ? AbortSignal.any([room.signal, keep.signal]) : room.signal,
+                    waits: keep?.waits,
                     onProgress: (bytes, total) => {
                         room.onProgress(bytes);
+                        if (keep && this.hydrationSizes.has(promised)) {
+                            this.hydrationSizes.set(promised, Math.max(0, size - bytes)); // It takes long: the rest is on the disk
+                        }
                         const transfer = this.activeTransfers.get(transferId);
                         if (transfer) {
                             transfer.bytesTransferred = bytes;
@@ -7144,14 +7241,17 @@ export class ProtonDriveSyncEngine {
                     },
                 });
             } catch (error: unknown) {
+                if (keep?.signal.aborted) {
+                    throw error;
+                }
                 if (error instanceof NoRoomError) {
-                    this.noteStoppedForRoom(error, `finish downloading ${rel} for an app to open it`, size);
+                    if (!keep) this.noteStoppedForRoom(error, `finish downloading ${rel} for an app to open it`, size);
                     throw error; // "No space left on device", as for one refused before it began
                 }
-                this.stateDb.logActivity({ action: 'error', localRelPath: rel, details: `Download failed: ${messageOf(error)}` });
+                if (!keep) this.stateDb.logActivity({ action: 'error', localRelPath: rel, details: `Download failed: ${messageOf(error)}` });
                 throw new DriveOpError('EIO', messageOf(error), { cause: error });
             }
-            return await this.inAvailabilityRun(() => this.placeHydrated(rel, node, staging, downloaded, since));
+            return await this.inAvailabilityRun(() => this.placeHydrated(rel, node, staging, downloaded, since, keep?.signal));
         } finally {
             this.activeTransfers.delete(transferId);
             await unlink(staging).catch(() => {});
@@ -7186,9 +7286,11 @@ export class ProtonDriveSyncEngine {
         staging: string,
         downloaded: { sha1: string; mtimeMs: number },
         since: number,
+        stop?: AbortSignal,
     ): Promise<boolean> {
         this.recoverLocalMove();
         const stillThere = () => {
+            stop?.throwIfAborted(); // Freed, say, after the last of it came (checking a large file takes a while)
             const unavailable = storageProblem(this.stateDb);
             if (unavailable) throw new DriveOpError('EIO', unavailable);
             if (this.hydratableEntry(rel).uid !== node.uid) {
@@ -9673,6 +9775,7 @@ export class ProtonDriveSyncEngine {
         if (relPath === '' && (action === 'hide' || action === 'unhide')) {
             throw new Error(`Can't ${action} the whole of Proton Drive: only pin and free apply to it`);
         }
+        this.stopKeeping(relPath); // What is chosen now counts, and a pin downloads it itself
         const asked = this.askAvailability(this.index.getByPath(relPath)?.uid);
         const pinned: { stillAsked: (() => boolean) | null } = { stillAsked: null };
         const result = await this.inAvailabilityRun(async () => {

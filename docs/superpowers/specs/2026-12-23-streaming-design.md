@@ -17,7 +17,24 @@ afterwards. **Always keep on this device** still downloads it for good, checked 
    by block as it decrypts (a damaged block gives a read error). So file managers and copying tools (`nautilus`, `nemo`,
    `dolphin`, KDE's file worker, `cp`, `mv`, `rsync`, `tar`, `zip`…) keep today's full download. Everything else streams.
 3. **A streamed file isn't kept.** Today, opening a file leaves it downloaded. A large one now leaves nothing but a cache,
-   so watching the same film again needs a connection again.
+   so watching the same film again needs a connection again. Since #795 a switch, off at first, keeps it: see "Keeping
+   what is used".
+
+## Keeping what is used (#795)
+
+With **Keep large files after opening them** on, a file that streams also downloads in full, and is a downloaded file then.
+
+- **When:** once an app has used it for 10 seconds (the time between our answer and its next question, so a slow
+  connection doesn't count), or has read 16 parts, 64 MB, of it. The daemon never hears a file being closed, and a
+  thumbnailer or a player's library scan reads a few parts and is gone.
+- **It is an ordinary full download** (`engine.keepOpened`), checked against the signature, and not put together from the
+  cached parts, which can't be. So what was watched comes down twice.
+- **Playing comes first.** It begins no block while a part is fetched for an app. When an app that reads in order finds
+  the next part not there yet, it stands back for a minute, then two, and so on, until nothing was read for 30 seconds.
+- **The file goes on opening in parts** until it is here. A copying tool gets the download under way, which then waits for
+  nothing.
+- **It ends, leaving nothing,** when the file is freed, hidden, renamed or deleted, the switch is turned off, or the user
+  signs out. With no room or no connection it is tried again after 5 minutes, if the file is still being read.
 
 ## Approaches considered
 

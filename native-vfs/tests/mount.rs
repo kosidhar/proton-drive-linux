@@ -1199,6 +1199,28 @@ fn a_program_that_copies_files_gets_the_whole_checked_download() {
 }
 
 #[test]
+fn a_file_playing_in_parts_can_be_copied_meanwhile_and_plays_on() {
+    if !enabled() {
+        return;
+    }
+    let content = film(3 * PART as usize, 0);
+    let h = streaming_harness(&content);
+    let playing = std::fs::File::open(h.path("film.mkv")).unwrap();
+    let mut bytes = [0u8; 4000];
+    playing.read_exact_at(&mut bytes, 0).unwrap();
+    assert!(bytes == content[..4000]);
+
+    let copy = h.root.join("copy");
+    assert!(run(Command::new("cp").arg(h.path("film.mkv")).arg(&copy)).status.success());
+    assert_eq!(std::fs::read(&copy).unwrap(), FIXTURE, "what the download placed");
+    assert_eq!(h.daemon().hydrate_calls(), 1);
+    assert!(h.backing.join("film.mkv").exists(), "and it stays on this computer");
+
+    playing.read_exact_at(&mut bytes, 2 * PART).unwrap();
+    assert!(bytes == content[2 * PART as usize..][..4000], "a part nobody had read yet");
+}
+
+#[test]
 fn a_part_that_cant_be_had_is_a_read_error_and_the_rest_still_reads() {
     if !enabled() {
         return;

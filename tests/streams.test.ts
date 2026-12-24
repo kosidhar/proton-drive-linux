@@ -248,6 +248,143 @@ describe('streaming a large online-only file (#516)', () => {
     });
 });
 
+describe('keeping a large file an app goes on reading (#795)', () => {
+    type Asked = { rel: string; uid: string; opener: string | undefined; wait: () => boolean };
+    function keeping(answer: () => Promise<boolean> = () => new Promise(() => {}), on = true) {
+        const asked: Asked[] = [];
+        const clock = { now: 1_000_000 };
+        const s = setup({
+            now: () => clock.now,
+            keep: {
+                wanted: () => on,
+                start: (rel, opts) => {
+                    asked.push({ rel, ...opts });
+                    return answer();
+                },
+            },
+        });
+        // Reads the parts one after another, the app taking `each` ms over every one
+        const play = async (stream: string, parts: number[], each: number) => {
+            for (const [i, n] of parts.entries()) {
+                await s.read(stream, n * PART_BYTES);
+                // Read in order, it gets the next two parts ahead while the app is busy with this one
+                const next = i > 0 && parts[i - 1] === n - 1 ? [n + 1, n + 2].filter((m) => m < 26) : [];
+                await settled(() => next.every((m) => s.cached().some((name) => name.endsWith(`-${m}`))));
+                clock.now += each;
+            }
+        };
+        return { ...s, asked, clock, play };
+    }
+
+    test('a look at a file, such as a thumbnail, keeps nothing, however slow the connection', async () => {
+        const s = keeping();
+        const film = await s.open();
+        s.state.hold = Bun.sleep(1).then(() => void (s.clock.now += 40_000)); // the app waits, and that isn't use
+        await s.play(film, [0, 25, 12], 100);
+        expect(s.asked).toEqual([]);
+        // Nor another look an hour later, by the same program
+        s.clock.now += 3_600_000;
+        await s.play(await s.open(), [0, 25, 12], 100);
+        expect(s.asked).toEqual([]);
+    });
+
+    test('one read for 10 seconds is kept, once', async () => {
+        const s = keeping();
+        await s.play(await s.open(), [0, 1, 2], 4000);
+        expect(s.asked).toEqual([]);
+        await s.play(await s.open(), [3, 4, 5, 6], 4000); // opened again at once, as players do
+        expect(s.asked.map(({ rel, uid, opener }) => ({ rel, uid, opener }))).toEqual([{ rel: 'film.mkv', uid: 'uid-film.mkv', opener: 'vlc' }]);
+    });
+
+    test('so is one read through at once, after 64 MB of it', async () => {
+        const s = keeping();
+        const film = await s.open();
+        await s.play(film, Array.from({ length: 15 }, (_, n) => n), 0);
+        await s.play(film, [3, 4, 5], 0); // those again are no more of it
+        expect(s.asked).toEqual([]);
+        await s.play(film, [15, 16], 0);
+        expect(s.asked).toHaveLength(1);
+    });
+
+    test('nothing is kept while the switch is off', async () => {
+        const s = keeping(undefined, false);
+        await s.play(await s.open(), [0, 1, 2, 3, 4, 5], 9000);
+        expect(s.asked).toEqual([]);
+    });
+
+    test('one that failed is tried again as the app reads on, after a while; one that is settled is not', async () => {
+        let settle = false;
+        const s = keeping(async () => settle);
+        const film = await s.open();
+        await s.play(film, [0, 1, 2], 11_000);
+        expect(s.asked).toHaveLength(1);
+        await s.play(film, [3, 4], 11_000);
+        expect(s.asked).toHaveLength(1);
+        settle = true;
+        s.clock.now += 5 * 60_000;
+        await s.play(film, [5], 11_000);
+        expect(s.asked).toHaveLength(2);
+        s.clock.now += 60 * 60_000;
+        await s.play(film, [6, 7, 8], 11_000);
+        expect(s.asked).toHaveLength(2);
+    });
+
+    test('the full download waits while a part is fetched, and goes on after', async () => {
+        const s = keeping();
+        const film = await s.open();
+        await s.play(film, [0, 1, 2], 11_000);
+        await settled(() => s.asked.length === 1 && !s.asked[0]!.wait());
+        let go = () => {};
+        s.state.hold = new Promise((resolve) => (go = resolve));
+        const seek = s.read(film, 20 * PART_BYTES);
+        await settled(() => s.asked[0]!.wait());
+        go();
+        await seek;
+        await settled(() => !s.asked[0]!.wait());
+    });
+
+    test('it stands back once playing catches up with what was fetched ahead, longer each time, until reading stops', async () => {
+        const s = keeping();
+        const film = await s.open();
+        await s.play(film, [0, 1, 2, 3, 4], 11_000);
+        const { wait } = s.asked[0]!;
+        await settled(() => !wait());
+        const isAhead = (n: number) => s.cached().some((name) => name.endsWith(`-${n}`));
+        // n and the part after it are here already; the third is still on its way when the app comes to it
+        const catchUp = async (n: number) => {
+            let go = () => {};
+            s.state.hold = new Promise((resolve) => (go = resolve));
+            await s.read(film, n * PART_BYTES);
+            await s.read(film, (n + 1) * PART_BYTES);
+            const late = s.read(film, (n + 2) * PART_BYTES);
+            await Bun.sleep(10);
+            go();
+            await late;
+            await settled(() => isAhead(n + 3) && isAhead(n + 4));
+        };
+        await catchUp(5);
+        await Bun.sleep(10);
+        expect(wait()).toBe(true);
+        // Read on, without a hitch: it goes on after a minute
+        await s.play(film, [8, 9, 10], 20_500);
+        await settled(() => !wait());
+        await catchUp(11);
+        await s.play(film, [14, 15, 16], 20_500);
+        await Bun.sleep(10);
+        expect(wait()).toBe(true); // two minutes this time
+        s.clock.now += 30_000; // paused, or closed
+        expect(wait()).toBe(false);
+    });
+
+    test('a seek is no catching up', async () => {
+        const s = keeping();
+        const film = await s.open();
+        await s.play(film, [0, 1, 2, 3, 4], 11_000);
+        await s.play(film, [15, 16, 17], 1000);
+        await settled(() => !s.asked[0]!.wait());
+    });
+});
+
 describe('what is opened whole instead (#516)', () => {
     const whole = { whole: true as const };
 

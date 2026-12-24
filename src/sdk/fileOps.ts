@@ -622,6 +622,9 @@ export function isSameFileAs(
     return now.dev === before.dev && now.ino === before.ino && now.size === before.size && now.mtimeMs === before.mtimeMs;
 }
 
+// How often a download that may have to wait is told whether to (see downloadRevisionToFile's waits)
+const WAITS_LOOK_MS = 100;
+
 // Downloads a revision of a file into exactly `filePath`, a new file it creates, and checks it against the SHA1 the
 // revision claims (when verified), without putting it anywhere: the caller places it. `onStart` is called once the
 // content has started coming. Returns its SHA1 (the claimed one when there is one, as the records keep it), its size,
@@ -639,8 +642,11 @@ export async function downloadRevisionToFile(options: {
     onProgress?: (downloadedBytes: number, totalBytes: number) => void;
     // Stops the download: its reason is what is thrown
     signal?: AbortSignal;
+    // Asked several times a second: while it answers true, no further part of the file is begun (up to 10 are under way
+    // at once, and those still come)
+    waits?: () => boolean;
 }): Promise<{ sha1: string; size: number; mtimeMs: number }> {
-    const { sdk, logger, remoteNode, filePath, forApp = false, onStart, onProgress, signal } = options;
+    const { sdk, logger, remoteNode, filePath, forApp = false, onStart, onProgress, signal, waits } = options;
     if (isUnsupportedRemoteNode(remoteNode)) {
         throw new Error(`${quotedName(getName(remoteNode))} is a Proton Docs or Sheets document, which only opens on the web`);
     }
@@ -673,14 +679,21 @@ export async function downloadRevisionToFile(options: {
     };
 
     let givePlaceBack: (() => void) | undefined;
+    let looking: ReturnType<typeof setInterval> | undefined;
     try {
         givePlaceBack = await downloadPlaces(sdk).take({ forApp, size: revision.claimedSize ?? revision.storageSize ?? 0 }, signal);
         const downloader = await sdk.getFileRevisionDownloader(revision.uid, signal);
         const controller = downloader.downloadToStream(writableStream, (downloadedBytes) => {
             onProgress?.(downloadedBytes, expectedSize);
         });
+        if (waits) {
+            const look = () => (waits() ? controller.pause() : controller.resume());
+            look();
+            looking = setInterval(look, WAITS_LOOK_MS);
+        }
         onStart?.();
         await controller.completion();
+        clearInterval(looking);
         givePlaceBack();
         await writer.end();
 
@@ -704,6 +717,7 @@ export async function downloadRevisionToFile(options: {
         await unlink(filePath).catch(() => {});
         throw signal?.aborted ? signal.reason : error;
     } finally {
+        clearInterval(looking);
         givePlaceBack?.();
     }
 }
