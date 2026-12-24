@@ -106,6 +106,8 @@ export class DriveController {
     private beforeLayoutMove: (() => Promise<void>) | undefined;
     private differentDisk = false;
     private driveStarted = false;
+    private quitting = false; // stop() was called: nothing is started any more
+    private releasing: Promise<unknown> = Promise.resolve(); // the unmount under way: the next one waits for it
     private socketUp = false; // whether the helper can reach this daemon
 
     constructor(private readonly opts: DriveControllerOptions) {}
@@ -237,7 +239,7 @@ export class DriveController {
                 const still = this.supervisor ? await this.releaseMountPoint() : null;
                 if (still) logger.warn(`The drive is still mounted: ${still}`);
             }
-            if (missing !== null || !this.storageLost || this.moving) return;
+            if (missing !== null || !this.storageLost || this.moving || this.quitting) return;
             await this.storageBack();
         } finally {
             this.looking = false;
@@ -264,13 +266,13 @@ export class DriveController {
                 this.moving = false;
             }
         }
-        if (!this.driveStarted) return; // Quitting meanwhile
         await this.bringUp();
     }
 
     // The engine watches the folder afresh and looks at all of it, and the drive is mounted. No move starts meanwhile: the
     // drive would be mounted under it.
     private async bringUp(): Promise<void> {
+        if (this.quitting) return;
         this.moving = true;
         try {
             await this.opts.engine.start({ backgroundInitialReconcile: true });
@@ -482,8 +484,10 @@ export class DriveController {
             try {
                 if (!this.stuck) {
                     engine.releaseHold();
-                    await engine.start({ backgroundInitialReconcile: true });
-                    await this.superviseIfVirtual();
+                    if (!this.quitting) {
+                        await engine.start({ backgroundInitialReconcile: true });
+                        await this.superviseIfVirtual();
+                    }
                 }
             } finally {
                 this.moving = false;
@@ -552,9 +556,11 @@ export class DriveController {
     }
 
     async stop(): Promise<void> {
+        this.quitting = true;
         this.driveStarted = false;
         if (this.storageTimer !== null) clearInterval(this.storageTimer);
         this.storageTimer = null;
+        await this.releasing;
         await this.supervisor?.stop();
     }
 
@@ -766,10 +772,14 @@ export class DriveController {
 
     // Unmounts the drive at the sync folder, this session's or one an earlier session left; answers why something is
     // still mounted there, or null
-    private async releaseMountPoint(): Promise<string | null> {
-        const supervisor = this.supervisor ?? this.opts.makeSupervisor(this.opts.stateDb.getSettings().syncDir, this.storageRoot());
-        this.supervisor = null;
-        return supervisor.release();
+    private releaseMountPoint(): Promise<string | null> {
+        const released = this.releasing.then(() => {
+            const supervisor = this.supervisor ?? this.opts.makeSupervisor(this.opts.stateDb.getSettings().syncDir, this.storageRoot());
+            this.supervisor = null;
+            return supervisor.release();
+        });
+        this.releasing = released.catch(() => null);
+        return released;
     }
 
     private async superviseIfVirtual(): Promise<void> {

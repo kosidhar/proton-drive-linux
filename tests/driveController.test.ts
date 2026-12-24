@@ -1665,6 +1665,43 @@ describe('A storage disk that comes back', () => {
         expect(s.drive.calls.trashed).toEqual([]);
     });
 
+    test('a lost disk is given up, and Proton Drive quits, only after the unmount under way', async () => {
+        for (const act of ['give up', 'quit'] as const) {
+            const s = await onAnotherDisk();
+            let unmounted = () => {};
+            s.supervisors.at(-1)!.stopGate = new Promise((resolve) => (unmounted = resolve));
+            const count = s.supervisors.length;
+            s.unplug();
+            const look = s.controller.lookAtStorage();
+            let done = false;
+            const acting = (act === 'quit' ? s.controller.stop() : s.controller.giveUpStorage(s.to)).then(() => (done = true));
+            await Bun.sleep(20);
+            expect(done).toBeFalse();
+            expect(s.supervisors).toHaveLength(count); // no second one to unmount it as well
+            unmounted();
+            await Promise.all([look, acting]);
+            expect(s.controller.status().mounted).toBe(act === 'give up');
+        }
+    });
+
+    test('quitting while storage moves or is given up leaves the sync stopped', async () => {
+        for (const act of ['move', 'give up'] as const) {
+            const s = await onAnotherDisk();
+            const count = s.supervisors.length;
+            if (act === 'give up') s.unplug();
+            const hold = s.engine.holdForMove.bind(s.engine);
+            s.engine.holdForMove = async (opts) => {
+                await hold(opts);
+                await s.controller.stop();
+            };
+            let started = 0;
+            s.engine.start = async () => void started++;
+            await (act === 'move' ? s.controller.relocateBacking(path.join(s.root, 'third')) : s.controller.giveUpStorage(s.to));
+            expect(started).toBe(0);
+            expect(s.supervisors.slice(count).every((x) => !x.events.includes('start'))).toBeTrue();
+        }
+    });
+
     test('a move that stopped with its disk gone goes on once the disk is back', async () => {
         const s = setup();
         let fail = true;
