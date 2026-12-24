@@ -343,6 +343,23 @@ describe('keeping a large file an app goes on reading (#795)', () => {
         await settled(() => !s.asked[0]!.wait());
     });
 
+    test('it waits on for as long as an app waits for a part, on a slow connection', async () => {
+        const s = keeping();
+        const film = await s.open();
+        await s.play(film, [0, 1, 2], 11_000);
+        const { wait } = s.asked[0]!;
+        await settled(() => !wait());
+        let go = () => {};
+        s.state.hold = new Promise((resolve) => (go = resolve));
+        const seek = s.read(film, 20 * PART_BYTES);
+        seek.catch(() => {}); // should this fail below, it ends in the middle of another test
+        await settled(() => wait());
+        s.clock.now += 45_000; // no other read meanwhile: the app is stuck on this one
+        expect(wait()).toBe(true);
+        go();
+        await seek;
+    });
+
     test('it stands back once playing catches up with what was fetched ahead, longer each time, until reading stops', async () => {
         const s = keeping();
         const film = await s.open();

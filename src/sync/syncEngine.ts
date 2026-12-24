@@ -6786,14 +6786,11 @@ export class ProtonDriveSyncEngine {
     // Never rejects: answers false for one that may be tried again later (no room, no connection, paused), true for
     // one that is settled: here now, on its way already, or not to be had.
     async keepOpened(relPath: string, opts: { uid: string; opener?: string; wait: () => boolean }): Promise<boolean> {
-        const file = await this.streamable(relPath, { opener: opts.opener }).catch(() => null);
-        if (!file || file.uid !== opts.uid || this.keeping.has(file.rel) || this.hydrations.has(file.rel)) {
+        const rel = normalizeDrivePath(relPath);
+        const { uid } = opts;
+        if (this.keeping.has(rel)) {
             return true;
         }
-        if (this.stateDb.getSettings().paused || this.holding()) {
-            return false; // held: a move of the files may have begun while it looked
-        }
-        const { rel, uid } = file;
         const keep: Keep = { stop: new AbortController(), begun: false, waitedFor: false, run: Promise.resolve() };
         const waits = () => {
             try {
@@ -6806,11 +6803,17 @@ export class ProtonDriveSyncEngine {
             if (!keepLargeFiles) keep.stop.abort(new DriveOpError('EIO', `No longer kept as it is read: ${rel}`));
             return paused || opts.wait();
         };
-        const run = this.observingLocal((since) => this.hydrateFile(rel, since, () => (keep.begun = true), { signal: keep.stop.signal, waits }))
-            .then(async (placed) => {
-                if (placed) await this.forgetFailedThumbnailOf(rel);
-                return true;
-            })
+        const download = async (): Promise<boolean> => {
+            const file = await this.streamable(rel, { opener: opts.opener }).catch(() => null);
+            if (file?.uid !== uid || keep.stop.signal.aborted) return true;
+            if (this.stateDb.getSettings().paused) return false;
+            const { signal } = keep.stop;
+            if (await this.observingLocal((since) => this.hydrateFile(rel, since, () => (keep.begun = true), { signal, waits }))) {
+                await this.forgetFailedThumbnailOf(rel);
+            }
+            return true;
+        };
+        const run = download()
             .catch((error: unknown) => {
                 if (keep.stop.signal.aborted) return true;
                 this.logger.info(`${rel} isn't kept here for now: ${messageOf(error)}`);
@@ -6821,7 +6824,7 @@ export class ProtonDriveSyncEngine {
                 this.stateEvents.touch(rel);
             });
         keep.run = run;
-        this.keeping.set(rel, keep);
+        this.keeping.set(rel, keep); // at once, so that whatever is to end it finds it
         this.stateEvents.touch(rel);
         return run;
     }
@@ -6939,13 +6942,12 @@ export class ProtonDriveSyncEngine {
         try {
             const keep = this.keeping.get(rel);
             if (keep?.begun) {
-                // Coming here already, and faster now; should it fail, it is downloaded below
-                downloadStarted();
+                downloadStarted(); // Coming here already, and faster now
                 keep.waitedFor = true;
-                await keep.run;
             } else {
                 keep?.stop.abort(new DriveOpError('EIO', `Downloaded for an app: ${rel}`));
             }
+            await keep?.run; // Over, it holds no room either. Should it not be here then, it is downloaded now
             if (await this.observingLocal((since) => this.hydrateFile(rel, since, downloadStarted))) {
                 await this.forgetFailedThumbnailOf(rel);
             }
@@ -9775,7 +9777,6 @@ export class ProtonDriveSyncEngine {
         if (relPath === '' && (action === 'hide' || action === 'unhide')) {
             throw new Error(`Can't ${action} the whole of Proton Drive: only pin and free apply to it`);
         }
-        this.stopKeeping(relPath); // What is chosen now counts, and a pin downloads it itself
         const asked = this.askAvailability(this.index.getByPath(relPath)?.uid);
         const pinned: { stillAsked: (() => boolean) | null } = { stillAsked: null };
         const result = await this.inAvailabilityRun(async () => {
@@ -9789,6 +9790,7 @@ export class ProtonDriveSyncEngine {
             if (!current()) {
                 return this.availabilityResult(relPath); // Asked again since: the later ask decides
             }
+            this.stopKeeping(relPath); // What is chosen now counts, and a pin downloads it itself
             switch (action) {
                 case 'pin':
                     this.stateDb.connection.transaction(() => {

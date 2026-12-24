@@ -13197,6 +13197,60 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
                 expect(s.engine.availability.stateOf('Films/a.mkv')).toBe('online-only');
             });
 
+            test('begun while Free up space waits its turn, it ends with that', async () => {
+                const s = make();
+                await s.engine.reconcileNow();
+                let turn = () => {};
+                void (s.engine as any).inAvailabilityRun(() => new Promise<void>((resolve) => (turn = resolve)));
+                const freed = s.engine.setAvailability('Films', 'free');
+                await Bun.sleep(20);
+                const kept = s.keep();
+                await until(() => s.left().length === 1);
+                turn();
+                await freed;
+                s.go();
+                expect(await kept).toBe(true);
+                expect([s.here(), s.left()]).toEqual([false, []]);
+            });
+
+            test('a copy asked for before its content began to come has the room to itself', async () => {
+                const s = make({ now: LOCAL_RESERVE_BYTES + 6 }); // for one of 4 bytes, not two
+                await s.engine.reconcileNow();
+                const getNode = s.d.sdk.getNode.bind(s.d.sdk);
+                (s.d.sdk as any).getNode = async (uid: string) => {
+                    await Bun.sleep(40);
+                    return getNode(uid);
+                };
+                s.go();
+                const kept = s.keep();
+                await Bun.sleep(15);
+                await s.engine.hydrate('Films/a.mkv', { opener: 'cp' });
+                expect(await kept).toBe(true);
+                expect([s.here(), s.d.calls.downloads]).toEqual([true, ['Films/a.mkv']]);
+            });
+
+            test('one that waits, syncing paused, holds up no move of the files', async () => {
+                const s = make();
+                await s.engine.reconcileNow();
+                const kept = s.keep('Films/a.mkv', () => true);
+                await until(() => s.paused.at(-1) === true);
+                stateDb.updateSettings({ paused: true });
+                await s.engine.holdForMove({ timeoutMs: 2000 });
+                s.engine.releaseHold();
+                expect(await kept).toBe(true);
+            });
+
+            test('stopped just as it is asked for, it never begins', async () => {
+                const s = make();
+                await s.engine.reconcileNow();
+                s.go();
+                const kept = s.keep();
+                const stopped = s.engine.stop(); // before it has so much as looked at the file
+                expect(await kept).toBe(true);
+                await stopped;
+                expect([s.here(), s.left(), s.d.calls.downloads]).toEqual([false, [], []]);
+            });
+
             test('switched off meanwhile, it ends', async () => {
                 const s = make();
                 await s.engine.reconcileNow();

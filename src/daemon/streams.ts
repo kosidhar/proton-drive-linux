@@ -157,7 +157,7 @@ export function createStreams(deps: StreamsDeps): Streams {
     let epoch = 0;
     const now = deps.now ?? Date.now;
     let kept = 0; // full downloads under way
-    let lastRead = 0;
+    let lastRead = 0; // when an app last asked for a part, or got it
     let standBackUntil = 0;
     let standBackMs = STAND_BACK_MS;
 
@@ -396,12 +396,12 @@ export function createStreams(deps: StreamsDeps): Streams {
 
     // Whether the full downloads are to begin nothing more for now: what an app reads comes first
     function keepWaits(): boolean {
+        if (fetching.size > 0) return true;
         if (now() - lastRead >= KEEP_QUIET_MS) {
             standBackUntil = 0;
             standBackMs = STAND_BACK_MS;
-            return false;
         }
-        return fetching.size > 0 || now() < standBackUntil;
+        return now() < standBackUntil;
     }
 
     function keepIfUsed({ rel, uid, opener, use }: Stream): void {
@@ -473,8 +473,8 @@ export function createStreams(deps: StreamsDeps): Streams {
                 stream.settled = stream.inOrder ? stream.settled + 1 : 0;
             }
             const { use } = stream;
-            lastRead = now();
-            if (use.reading === 0 && use.answeredAt !== null) use.ownMs += lastRead - use.answeredAt;
+            const asked = (lastRead = now());
+            if (use.reading === 0 && use.answeredAt !== null) use.ownMs += asked - use.answeredAt;
             use.reading++;
             const born = epoch;
             const name = `${stream.key}-${n}`;
@@ -483,8 +483,8 @@ export function createStreams(deps: StreamsDeps): Streams {
             try {
                 while (!(await isCached(name, length))) {
                     if (born !== epoch) throw gone();
-                    if (kept > 0 && stream.settled > SETTLED_PARTS && lastRead >= standBackUntil) {
-                        standBackUntil = lastRead + standBackMs;
+                    if (kept > 0 && stream.settled > SETTLED_PARTS && asked >= standBackUntil) {
+                        standBackUntil = asked + standBackMs;
                         standBackMs *= 2;
                     }
                     // Part of another open's reading ahead that was called off: asked for again
@@ -496,7 +496,7 @@ export function createStreams(deps: StreamsDeps): Streams {
                 throw new DriveOpError('EIO', "Proton Drive couldn't download this part of the file", { cause: error });
             } finally {
                 use.reading--;
-                use.answeredAt = now();
+                use.answeredAt = lastRead = now();
             }
             if (born !== epoch) throw gone();
             use.parts.add(n);
