@@ -79,7 +79,11 @@ pub fn status_summary(status: &DaemonStatus, daemon_online: bool, connecting: bo
     if backups::waiting_for_room(status).is_some() {
         return summary("Waiting for disk space", Some("Everything else is up to date".to_string()), Tone::Attention);
     }
-    let detail = status.last_sync_at.map(|at| format!("Last synced {}", ago(now_ms - at)));
+    let detail = match backups::keeps_changing(status) {
+        Some((1, _)) => Some("Everything except 1 file that keeps changing".to_string()),
+        Some((n, _)) => Some(format!("Everything except {n} files that keep changing")),
+        None => status.last_sync_at.map(|at| format!("Last synced {}", ago(now_ms - at))),
+    };
     summary("Up to date", detail, Tone::Ok)
 }
 
@@ -98,6 +102,14 @@ fn disk_notice(status: &DaemonStatus) -> Option<String> {
         (None, Some(waits)) => Some(format!("{waits} Proton Drive keeps 5\u{a0}GB free on your computer's disk.")),
         (full, None) => full,
     }
+}
+
+/// What Home says of files an app keeps writing to as they upload (#702), if any.
+fn changing_notice(status: &DaemonStatus) -> Option<String> {
+    Some(match backups::keeps_changing(status)? {
+        (1, name) => format!("{name} keeps changing while it uploads, so it uploads less often. Its latest version uploads once it stops changing."),
+        (n, _) => format!("{n} files keep changing while they upload, so they upload less often. Their latest versions upload once they stop changing."),
+    })
 }
 
 /// What moves, or that nothing does yet.
@@ -902,6 +914,7 @@ impl ProtonDriveNativeApp {
                 Frame::NONE.inner_margin(crate::SCROLL_GUTTER).show(ui, |ui| {
                     self.render_status_block(ui);
                     self.render_disk_full_notice(ui);
+                    self.render_changing_notice(ui);
                     self.render_notice(ui);
                     if !self.attention.is_empty() {
                         ui.add_space(14.0);
@@ -964,6 +977,22 @@ impl ProtonDriveNativeApp {
         if free {
             self.open_free_up_space(String::new());
         }
+    }
+
+    /// Files that keep changing as they upload (#702): nothing for the user to do, so in no warning's colours. The daemon
+    /// stops saying so once they have settled and uploaded.
+    fn render_changing_notice(&mut self, ui: &mut egui::Ui) {
+        let Some(text) = changing_notice(&self.status) else { return };
+        ui.add_space(10.0);
+        Frame::NONE
+            .fill(BG_CARD_ALT())
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE()))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.add(egui::Label::new(RichText::new(text).size(12.5).color(TEXT_PRIMARY())).wrap());
+            });
     }
 
     /// The status in a sentence, with Pause and Sync now, or Sign in while signed out. In a narrow card (a small window,

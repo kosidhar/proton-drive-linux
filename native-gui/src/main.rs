@@ -414,6 +414,9 @@ struct DaemonStatus {
     /// The downloads of the sync that wait for room on the computer's disk (#342); older daemons send none
     #[serde(default)]
     waiting_for_room: Option<WaitingForRoom>,
+    /// The files that upload less often, as they change as they upload (#702); older daemons send none
+    #[serde(default)]
+    keeps_changing: Option<KeepsChanging>,
     /// Where the daemon keeps the session: "keyring" or "file" (#537); absent from older daemons, and null signed out
     #[serde(default)]
     session_storage: Option<String>,
@@ -444,6 +447,13 @@ struct DiskFull {
 struct WaitingForRoom {
     items: u64,
     bytes: u64,
+}
+
+/// `keepsChanging` in /api/status, and in each of its `backups`: how many files, and the path of one of them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+struct KeepsChanging {
+    items: u64,
+    name: String,
 }
 
 /// What is missing while the daemon holds because the files are missing from the folder (`filesMissing` in
@@ -8679,6 +8689,25 @@ mod tests {
             s.disk_full = Some(DiskFull { refused_at: 1_700_000_000_000 });
         });
         assert!(h.text_at(&format!("{DISK_FULL_NOTICE} 3 files (3.0 GB) are waiting to download until there's room.")).is_some());
+    }
+
+    #[test]
+    fn a_file_that_keeps_changing_is_told_of_as_no_problem() {
+        let changing = |items, name: &str| Some(KeepsChanging { items, name: name.into() });
+        let h = home_with(|s| s.keeps_changing = changing(1, "Work/app.db"));
+        assert!(h.text_at("app.db keeps changing while it uploads, so it uploads less often. Its latest version uploads once it stops changing.").is_some());
+        assert!(h.text_at("Up to date").is_some());
+        assert!(h.text_at("Everything except 1 file that keeps changing").is_some());
+
+        // With the backed-up folders'
+        let h = home_with(|s| {
+            s.keeps_changing = changing(1, "app.db");
+            s.backups = Some(vec![backups::BackupFolder { path: "/home/u/Documents".into(), state: "idle".into(), keeps_changing: changing(2, "b.log"), ..Default::default() }]);
+        });
+        assert!(h.text_at("3 files keep changing while they upload, so they upload less often. Their latest versions upload once they stop changing.").is_some());
+        assert!(h.text_at("Everything except 3 files that keep changing").is_some());
+
+        assert!(home_with(|_| {}).text_at("Everything except").is_none());
     }
 
     #[test]

@@ -17,6 +17,10 @@ pre-release.
 - **Opening a big file no longer fills your disk past the 5 GB Proton Drive keeps free** when something else, such as a
   large copy into the drive, takes the room while it downloads: the download stops, and the app is told there is no space
   left. The same goes for a copy saved from the version history, and for files shared with you (#771).
+- **Files an app keeps writing to, such as a database or a log, now reach Proton Drive.** One written to while it uploaded
+  was uploaded in full and thrown away, over and over, every few seconds or minutes. It now uploads from a copy, as it was
+  at one moment, and less and less often while it keeps changing, up to once an hour; its latest version uploads once it
+  stops. Home says so, and it no longer counts as a failure (#702).
 
 ## [0.3.0] - 2026-12-23
 

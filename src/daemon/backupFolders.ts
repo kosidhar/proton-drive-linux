@@ -65,6 +65,7 @@ export interface BackupStatus {
     heldNames: number; // copies kept here, not uploaded, after a rename in Proton Drive to a name that can't be one here
     filesMissing: FilesMissingStatus | null;
     waitingForRoom: { items: number; bytes: number } | null; // downloads that wait for room on this computer's disk
+    keepsChanging: { items: number; name: string } | null; // files that upload less often, as they change as they upload
 }
 
 // What the user can do about the files missing from a backed-up folder, besides waiting for them. It never has
@@ -219,7 +220,7 @@ export class BackupFolders {
             const running = this.running.get(folder.id);
             if (!running) {
                 const lastError = this.failed.get(folder.id) ?? 'Not running';
-                return { ...base, state: 'error', lastError, lastSyncAt: null, activeTransfers: [], items: 0, failedItems: 0, heldNames: 0, filesMissing: null, waitingForRoom: null };
+                return { ...base, state: 'error', lastError, lastSyncAt: null, activeTransfers: [], items: 0, failedItems: 0, heldNames: 0, filesMissing: null, waitingForRoom: null, keepsChanging: null };
             }
             const status = running.engine.getStatus();
             return {
@@ -233,6 +234,7 @@ export class BackupFolders {
                 heldNames: status.stats.nameHolds,
                 filesMissing: status.filesMissing,
                 waitingForRoom: status.waitingForRoom,
+                keepsChanging: status.keepsChanging,
             };
         });
     }
