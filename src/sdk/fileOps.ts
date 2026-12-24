@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { type BigIntStats, constants as fsConstants, lstatSync } from 'node:fs';
+import { type BigIntStats, constants as fsConstants, lstatSync, type Stats } from 'node:fs';
 import { type FileHandle, lstat, mkdir, open, rename, unlink, utimes } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -168,17 +168,59 @@ async function sha1Of(file: OpenFile, size: number): Promise<string> {
     return hasher.digest('hex');
 }
 
-// The file's bytes for the SDK, ending in an error rather than their end if the file changed since `before`: the SDK
-// reads to the end before it commits, so nothing read then is committed (#325). The SDK's own check that what it read
-// is what was hashed misses a write both reads saw alike, as one an app stopped halfway through.
-function readUnchanged(
+// How many times a file is copied to upload from (see copyUnchanged) before it is taken as changing too fast for that
+const COPY_TRIES = 3;
+
+// A copy of the open file as it was at one moment, for an upload to read while an app goes on writing to the file (#702):
+// what it was then, or null if it can't be made (no room, a folder that can't be written to). Copying takes a moment
+// where uploading takes minutes, so a file written to every few seconds mostly stays as it is for that long; one that
+// never does throws, with nothing sent. The copy is made at toPath and loses its name at once: only this open file has
+// it, so nothing finds it, and it is gone with it whatever happens.
+async function copyUnchanged(file: OpenFile, toPath: string, logger: Logger): Promise<{ copy: OpenFile; before: BigIntStats; st: Stats } | null> {
+    let copy: OpenFile | null = null;
+    try {
+        const handle = await open(toPath, fsConstants.O_RDWR | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o600);
+        copy = { handle, closed: false, reading: Promise.resolve() };
+        await unlink(toPath);
+        for (let attempt = 1; attempt <= COPY_TRIES; attempt++) {
+            const before = await file.handle.stat({ bigint: true });
+            const st = await file.handle.stat();
+            await handle.truncate(0);
+            let position = 0;
+            for await (const chunk of chunksOf(file, Number(before.size))) {
+                for (let written = 0; written < chunk.length; ) {
+                    const { bytesWritten } = await handle.write(chunk, written, chunk.length - written, position);
+                    written += bytesWritten;
+                    position += bytesWritten;
+                }
+            }
+            if (BigInt(position) === before.size && !(await changedSince(file, before))) {
+                return { copy, before, st };
+            }
+        }
+    } catch (error: unknown) {
+        if (copy) {
+            await closeFile(copy);
+        }
+        logger.warn(`Couldn't copy a file that keeps changing to upload it from there: ${error instanceof Error ? error.message : String(error)}`);
+        return null;
+    }
+    await closeFile(copy);
+    throw new FileChangedWhileUploadingError();
+}
+
+// The file's bytes for the SDK, ending in an error rather than their end if `refusal` has one: that the file changed
+// since it was hashed, say. The SDK reads to the end before it commits, so nothing read then is committed (#325). The
+// SDK's own check that what it read is what was hashed misses a write both reads saw alike, as one an app stopped
+// halfway through.
+function readUnlessRefused(
     file: OpenFile,
-    before: BigIntStats,
-    onChanged: () => void,
+    size: number,
+    refusal: () => Promise<unknown>,
     beforeCommit: () => void,
     onRefused: (error: unknown) => void,
 ): ReadableStream<Uint8Array> {
-    const chunks = chunksOf(file, Number(before.size));
+    const chunks = chunksOf(file, size);
     return new ReadableStream<Uint8Array>({
         async pull(controller) {
             const { done, value } = await chunks.next();
@@ -186,12 +228,11 @@ function readUnchanged(
                 controller.enqueue(value);
                 return;
             }
-            if (await changedSince(file, before)) {
-                onChanged();
-                controller.error(new FileChangedWhileUploadingError());
-                return;
-            }
             try {
+                const why = await refusal();
+                if (why) {
+                    throw why;
+                }
                 beforeCommit();
             } catch (error: unknown) {
                 onRefused(error);
@@ -215,6 +256,8 @@ export interface UploadResult {
     mtimeMs: number;
     // For a new revision: the version Proton Drive answered it had just before, as far as it could be asked (#567)
     replaced?: { sha1: string | null; mtimeMs: number; size: number };
+    // For an upload from a copy: whether the file was written to since it was copied (#702)
+    changedSince?: boolean;
 }
 
 type UploadOptions = {
@@ -231,6 +274,9 @@ type UploadOptions = {
     // Asked once the file is read to its end, before the SDK can commit it: throws to have nothing committed, the upload
     // failing with what it threw (#331)
     beforeCommit?: () => void;
+    // Where to copy the file to first, a path nothing is at, to upload it from there: for a file that keeps changing as it
+    // uploads (#702; see copyUnchanged). Where no copy can be made, the file itself is read, as without this
+    copyTo?: string;
 };
 
 export async function uploadLocalFileToDrive(options: UploadOptions): Promise<UploadResult> {
@@ -250,20 +296,42 @@ export async function uploadLocalFileToDrive(options: UploadOptions): Promise<Up
     const handle = await open(localPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
     const file: OpenFile = { handle, closed: false, reading: Promise.resolve() };
     try {
-        return await uploadOpenFile(file, options);
+        const copied = options.copyTo && (await file.handle.stat()).isFile() ? await copyUnchanged(file, options.copyTo, options.logger) : null;
+        if (!copied) {
+            return await uploadOpenFile(file, options);
+        }
+        const { copy, before, st } = copied;
+        try {
+            const result = await uploadOpenFile(copy, options, { before, st });
+            return { ...result, changedSince: await changedSince(file, before) };
+        } finally {
+            await closeFile(copy);
+        }
     } finally {
         await closeFile(file);
     }
 }
 
-async function uploadOpenFile(file: OpenFile, options: UploadOptions): Promise<UploadResult> {
+// The error of a file that is gone from its path, or null while something is there
+function goneFrom(localPath: string): Promise<NodeJS.ErrnoException | null> {
+    return lstat(localPath).then(
+        () => null,
+        (e: NodeJS.ErrnoException) => (e.code === 'ENOENT' ? e : null),
+    );
+}
+
+// Uploads what `file` holds: the file itself, or a copy made of it, with what the file was as it was copied
+async function uploadOpenFile(file: OpenFile, options: UploadOptions, copied?: { before: BigIntStats; st: Stats }): Promise<UploadResult> {
     const { sdk, logger, parentNode, localPath, collisionMode = 'new-revision', onProgress, beforeCommit = () => {} } = options;
     // As it is before anything reads it (#325)
-    const before = await file.handle.stat({ bigint: true });
-    const st = await file.handle.stat();
+    const before = copied?.before ?? (await file.handle.stat({ bigint: true }));
+    const st = copied?.st ?? (await file.handle.stat());
     if (!st.isFile()) {
         throw new Error(`Not a regular file: ${localPath}`);
     }
+    // Nothing changes a copy; but as with the file itself, one deleted or moved as it uploads isn't put in Proton Drive
+    const changed = async () => !copied && (await changedSince(file, before));
+    const refusal = async () => (copied ? await goneFrom(localPath) : (await changed()) ? new FileChangedWhileUploadingError() : null);
     const expectedSha1 = await sha1Of(file, Number(before.size));
     const mediaType = detectMediaType(localPath);
     const mtimeMs = st.mtimeMs || Date.now();
@@ -304,7 +372,6 @@ async function uploadOpenFile(file: OpenFile, options: UploadOptions): Promise<U
     };
 
     while (true) {
-        let changed = false;
         let refused: { error: unknown } | null = null;
         try {
             const uploader = revisionTargetNodeUid
@@ -312,10 +379,10 @@ async function uploadOpenFile(file: OpenFile, options: UploadOptions): Promise<U
                 : await sdk.getFileUploader(parentNode, targetName, metadata);
 
             const controller = await uploader.uploadFromStream(
-                readUnchanged(
+                readUnlessRefused(
                     file,
-                    before,
-                    () => (changed = true),
+                    Number(before.size),
+                    refusal,
                     beforeCommit,
                     (error) => (refused = { error }),
                 ),
@@ -343,22 +410,17 @@ async function uploadOpenFile(file: OpenFile, options: UploadOptions): Promise<U
                 ...(revisionTargetNodeUid && replaced ? { replaced } : {}),
             };
         } catch (error: unknown) {
-            // Refused before the commit by beforeCommit, as it threw, whatever the SDK made of it (#331)
-            if (refused !== null) {
-                throw (refused as { error: unknown }).error;
+            // Refused before the commit, by what the file is now or by beforeCommit, as it threw, whatever the SDK made of
+            // it (#331)
+            const why = refused === null ? null : (refused as { error: unknown }).error;
+            if (why !== null && !(why instanceof FileChangedWhileUploadingError)) {
+                throw why;
             }
             // Refused by the SDK as not what was hashed (#325): written to meanwhile, if the file says so
-            if (changed || (error instanceof IntegrityError && (await changedSince(file, before)))) {
+            if (why !== null || (error instanceof IntegrityError && (await changed()))) {
                 // Gone from its path meanwhile, deleted or moved: said so, as a file gone before it was read is, for the
                 // caller to judge as it always has
-                const gone = await lstat(localPath).then(
-                    () => null,
-                    (e: NodeJS.ErrnoException) => (e.code === 'ENOENT' ? e : null),
-                );
-                if (gone) {
-                    throw gone;
-                }
-                throw error instanceof FileChangedWhileUploadingError ? error : new FileChangedWhileUploadingError({ cause: error });
+                throw (await goneFrom(localPath)) ?? why ?? new FileChangedWhileUploadingError({ cause: error });
             }
             if (!(error instanceof NodeWithSameNameExistsValidationError)) {
                 throw error;

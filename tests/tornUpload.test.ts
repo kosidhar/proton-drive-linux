@@ -193,7 +193,7 @@ describe('a sync pass meeting a file written to while it uploads (#325)', () => 
         await rm(tempDir, { recursive: true, force: true });
     });
 
-    test('keeps the cloud copy whole, says what happened, and uploads the finished file next time', async () => {
+    test('keeps the cloud copy whole, takes it for no failure, and uploads the finished file next time', async () => {
         const drive = makeMockDrive();
         const engine = new ProtonDriveSyncEngine(drive.sdk, drive.eventsManager, { isLoggedIn: () => true }, stateDb, drive.logger, uploadAtOnce);
         engines.push(engine);
@@ -213,8 +213,8 @@ describe('a sync pass meeting a file written to while it uploads (#325)', () => 
         await engine.reconcileNow();
         expect(drive.nodes.get(node)?.content).toBe(OLD); // Nothing mixed was committed
         expect(stateDb.getItemByPath('Docs/a.txt')?.localSha1).not.toBe(createHash('sha1').update(NEW.slice(0, 32) + 'C'.repeat(32)).digest('hex'));
-        const said = stateDb.listActivity(20);
-        expect(JSON.stringify(said)).toContain('changed while it was uploading');
+        expect(stateDb.listActivity(20).filter((entry) => entry.action === 'error')).toEqual([]);
+        expect(engine.getStatus()).toMatchObject({ state: 'idle', lastError: null, keepsChanging: null });
 
         // The app finishes writing: the next pass, with no wait, uploads the whole new file
         await writeFile(local, NEW);
@@ -225,7 +225,7 @@ describe('a sync pass meeting a file written to while it uploads (#325)', () => 
         expect(stateDb.getItemByPath('Docs/a.txt')?.syncStatus).toBe('synced');
     });
 
-    test('one written to through upload after upload waits before it is tried again', async () => {
+    test('one written to through the next upload too gets there from a copy, as it was then (#702)', async () => {
         const drive = makeMockDrive();
         const engine = new ProtonDriveSyncEngine(drive.sdk, drive.eventsManager, { isLoggedIn: () => true }, stateDb, drive.logger, uploadAtOnce);
         engines.push(engine);
@@ -240,13 +240,14 @@ describe('a sync pass meeting a file written to while it uploads (#325)', () => 
             writeSync(fd, NEW.slice(0, 32), 0);
             closeSync(fd);
         };
-        for (const _ of [1, 2]) {
-            drive.duringUploadRead(rewrite);
-            await engine.reconcileNow();
-        }
-        drive.calls.uploads.length = 0;
+        drive.duringUploadRead(rewrite);
         await engine.reconcileNow();
-        expect(drive.calls.uploads).toEqual([]); // Waits, as any item failing again and again does
         expect(drive.nodes.get(drive.uid('Docs/a.txt'))?.content).toBe(OLD);
+        const between = await readFile(local, 'utf8');
+        drive.duringUploadRead(() => writeFileSync(local, NEW));
+        await engine.reconcileNow();
+        expect(drive.nodes.get(drive.uid('Docs/a.txt'))?.content).toBe(between);
+        await engine.reconcileNow();
+        expect(drive.nodes.get(drive.uid('Docs/a.txt'))?.content).toBe(NEW); // And what it became, after that
     });
 });

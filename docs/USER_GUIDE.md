@@ -138,6 +138,15 @@ These stay on this computer, whatever your settings, and any already in Proton D
 `.git`, `node_modules` and backup files ending in `~` don't sync either, unless you take them off the list in
 **Settings › Files to ignore**.
 
+## Files that keep changing
+
+A changed file uploads a few seconds after an app finishes writing it. One that an app writes to all the time, such as a
+database, a log or a recording, would change while it uploads, so it uploads less and less often, up to once an hour, and
+from a copy made in a moment when nothing was being written. Home says which file it is. Its latest version uploads once it
+has stopped changing for a few minutes.
+
+A file over 1 GB, or one there is no room to copy, waits until it has stopped changing.
+
 ## When this computer's disk is nearly full
 
 Proton Drive always leaves 5 GB free on the disk its files are on:

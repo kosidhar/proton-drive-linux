@@ -72,5 +72,6 @@ function printFolders(folders: BackupStatus[]): void {
         console.log(`${forTerminal(folder.path)}: ${STATES[folder.state] ?? folder.state}, ${folder.items} file(s)`);
         if (folder.lastError) console.log(`  ${forTerminal(folder.lastError)}`);
         if (folder.waitingForRoom) console.log(`  ${folder.waitingForRoom.items} file(s) waiting to download until this computer's disk has room`);
+        if (folder.keepsChanging) console.log(`  ${folder.keepsChanging.items} file(s) changing as they upload, so uploading less often until they stop`);
     }
 }

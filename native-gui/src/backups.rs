@@ -11,7 +11,7 @@ use crate::chrome::OPEN_IN_FILES;
 use crate::home::{self, Tone};
 use crate::{
     action_button, action_button_named, card_frame, control_request_at, icons, settings, shown_folder, ActiveTransfer, ButtonKind,
-    DaemonStatus, FilesMissing, NavTab, PendingConfirm, ProtonDriveNativeApp, WorkerCommand, BG_INPUT, DANGER_TEXT, TEXT_MUTED,
+    DaemonStatus, FilesMissing, KeepsChanging, NavTab, PendingConfirm, ProtonDriveNativeApp, WorkerCommand, BG_INPUT, DANGER_TEXT, TEXT_MUTED,
     TEXT_PRIMARY, WaitingForRoom,
 };
 
@@ -28,6 +28,7 @@ pub struct BackupFolder {
     pub held_names: u64,
     pub files_missing: Option<FilesMissing>,
     pub waiting_for_room: Option<WaitingForRoom>,
+    pub keeps_changing: Option<KeepsChanging>,
 }
 
 /// What the app keeps of an add, a remove, a rename or a choice about missing files: one at a time.
@@ -90,6 +91,13 @@ pub fn all_transfers(status: &DaemonStatus) -> Vec<ActiveTransfer> {
         all.extend(folder.active_transfers.iter().map(|t| ActiveTransfer { rel_path: format!("{name}/{}", t.rel_path), ..t.clone() }));
     }
     all
+}
+
+/// The files that upload less often as they keep changing, a backed-up folder's included: how many, and one's name.
+pub fn keeps_changing(status: &DaemonStatus) -> Option<(u64, &str)> {
+    let mut all = status.keeps_changing.iter().chain(folders(status).iter().filter_map(|f| f.keeps_changing.as_ref()));
+    let first = all.next()?;
+    Some((first.items + all.map(|k| k.items).sum::<u64>(), folder_name(&first.name)))
 }
 
 /// The downloads that wait for room on the computer's disk, a backed-up folder's included.

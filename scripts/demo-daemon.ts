@@ -74,6 +74,7 @@ export function demoStatus(now: number, state: DemoState = 'idle') {
             heldNames: 0,
             filesMissing: null,
             waitingForRoom: null,
+            keepsChanging: null,
         })),
         lastSyncAt: now - 2 * MIN,
         diskFull: null,
