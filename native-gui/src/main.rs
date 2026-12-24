@@ -3679,14 +3679,14 @@ impl ProtonDriveNativeApp {
             // No kind before a reachable daemon has answered: no virtual drive yet is not a plain folder
             let kind = (vfs.is_some() || (self.daemon_online && !self.initial_connecting)).then(|| home::drive_kind(vfs));
             let blocked = self.move_blocked();
-            let folder_row = |ui: &mut egui::Ui, key: &str, dir: &str, label: &str, hint: Option<&str>, button: &str, name: &str| {
+            let folder_row = |ui: &mut egui::Ui, key: &str, dir: &str, label: &str, hint: Option<&str>, info: Option<&str>, button: &str, name: &str| {
                 let note = if self.is_pending(key) {
                     Some(settings::RowNote { text: "Moving…".into(), tone: settings::NoteTone::Working })
                 } else {
                     self.setting_note(key)
                 };
                 let mut clicked = false;
-                settings::setting_row_noted(ui, label, hint, None, note.as_ref(), |ui| {
+                settings::setting_row_noted(ui, label, hint, info, note.as_ref(), |ui| {
                     let button = ui
                         .add_enabled_ui(!blocked, |ui| {
                             action_button_named(ui, ButtonKind::Secondary, Some(icons::FOLDER_OPEN), button, name, 32.0)
@@ -3703,11 +3703,12 @@ impl ProtonDriveNativeApp {
                 });
                 clicked
             };
-            move_folder = folder_row(ui, "syncDir", &self.status.sync_dir, "Location", kind, "Move…", "Move Proton Drive folder…");
+            move_folder = folder_row(ui, "syncDir", &self.status.sync_dir, "Location", kind, None, "Move…", "Move Proton Drive folder…");
             let Some(vfs) = vfs else { return };
             if let Some(dir) = non_empty(&self.status.backing_dir).filter(|_| vfs.mode == "virtual") {
                 ui.add_space(settings::ROW_GAP);
-                if folder_row(ui, "backingDir", dir, "Downloaded files", None, "Change…", "Change downloaded files location…") {
+                let info = "Files you opened or keep on this device, in a folder of their own. Change… moves them to another folder or disk; the drive stays where it is in Files.";
+                if folder_row(ui, "backingDir", dir, "Downloaded files", None, Some(info), "Change…", "Change downloaded files location…") {
                     self.pending_confirm = Some(PendingConfirm::MoveStorage { to: String::new(), picker_failed: false });
                 }
             }
@@ -14965,6 +14966,8 @@ mod tests {
     #[test]
     fn the_other_long_explanations_are_behind_info_too() {
         let mut h = settings_tall(Some(vfs("virtual", true, None)), Some(true));
+        h.app.status.backing_dir = Some("/mnt/disk/offline".into());
+        h.frames(2);
         for (label, explained) in [
             (
                 "Apps blocked from downloading",
@@ -14973,6 +14976,10 @@ mod tests {
             (
                 "Hidden from this computer",
                 "Hidden items stay in Proton Drive, but aren't kept on this computer or shown in Files. To hide something, right-click it in Files.",
+            ),
+            (
+                "Downloaded files",
+                "Files you opened or keep on this device, in a folder of their own. Change… moves them to another folder or disk; the drive stays where it is in Files.",
             ),
             ("Start Proton Drive when I log in", "Syncs and mounts the drive at login, with the tray icon, without opening this window"),
             ("When a file changes in both places", CONFLICT_INFO),

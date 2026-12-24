@@ -11,7 +11,7 @@ pre-release.
 - **Keep downloaded files on another disk:** **Settings › Drive › Downloaded files › Change…** moves the virtual drive's
   downloads and the files kept on this device to another folder or disk, while the drive stays where it is in Files. The
   drive goes away with the disk, and comes back by itself with it; nothing is taken for deleted meanwhile. exFAT, FAT and
-  NTFS disks can't hold every file name, and are refused. Thanks to @matiasfreitas for the idea and the first version (#685).
+  NTFS disks can't hold every file name, and are refused. Thanks to @matiasfreitas for the idea and the first version (#685, #793).
 
 ### Changed
 
