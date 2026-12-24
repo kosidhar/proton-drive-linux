@@ -590,6 +590,7 @@ export async function startSyncDaemon(options: {
         getBackups: () => backups.list(),
         getComputer: () => backups.computer(),
         getVfsStatus: () => drive.status(),
+        defaultBackingDir,
         getBackingDir: () => (drive.status().mode === 'virtual' ? drive.backingDir() : undefined),
         getVirtualDriveWanted: () => virtualDriveWanted(stateDb),
         getAccount: async () => {

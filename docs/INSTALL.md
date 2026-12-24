@@ -197,7 +197,8 @@ two.
 
 ## Uninstalling, or going back to an older version
 
-While the virtual drive is on, your downloaded files live in a hidden folder, not in `~/ProtonDrive` itself. An
+While the virtual drive is on, your downloaded files live in a hidden folder, not in `~/ProtonDrive` itself, on another
+disk if you [chose one](USER_GUIDE.md#moving-downloaded-files-to-another-disk) (connect it first). An
 uninstall leaves them there. An older version, which knows nothing of that folder, would take the empty
 `~/ProtonDrive` for files you deleted, and move them to the Proton Drive trash. So:
 

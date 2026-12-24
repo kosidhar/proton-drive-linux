@@ -164,10 +164,11 @@ export class DriveController {
                 if (unavailable) throw new Error(unavailable);
                 await finishRelocation({ stateDb, logger, seams: this.opts.moveSeams });
             } catch (error: unknown) {
-                logger.error(`Could not finish moving the Proton Drive folder: ${messageOf(error)}`);
                 this.moveError = messageOf(error);
                 this.stuck = true;
                 this.storageLost = storageMissing(stateDb, this.opts.backingDir) !== null;
+                if (this.storageLost) logger.warn(this.moveError);
+                else logger.error(`Could not finish moving the Proton Drive folder: ${this.moveError}`);
                 return;
             }
             const pending = stateDb.getMeta(LAYOUT_MOVING);
@@ -221,11 +222,15 @@ export class DriveController {
     // reason waits for the user (see resolveMove).
     async lookAtStorage(): Promise<void> {
         const { stateDb, logger } = this.opts;
-        if (this.moving || this.looking || (stateDb.getMeta(BACKING_DIR) === null && !this.storageLost)) return;
+        if (!this.driveStarted || this.moving || this.looking || (stateDb.getMeta(BACKING_DIR) === null && !this.storageLost)) return;
         this.looking = true;
         try {
             const missing = storageMissing(stateDb, this.opts.backingDir);
-            const replaced = missing === null && this.supervisor !== null && this.storageUsed !== storageIdentity(this.storageRoot());
+            // Mounted again since the helper started, or gone when the helper was to start again, and back by now
+            const replaced =
+                missing === null &&
+                this.supervisor !== null &&
+                (this.storageUsed !== storageIdentity(this.storageRoot()) || this.supervisor.status().reason === 'storage-unavailable');
             if ((missing !== null && !this.stuck && !this.storageLost) || replaced) {
                 logger.warn(missing ?? `The disk with the downloaded files, at ${this.backingDir()}, was connected again`);
                 this.storageLost = true;
@@ -259,6 +264,7 @@ export class DriveController {
                 this.moving = false;
             }
         }
+        if (!this.driveStarted) return; // Quitting meanwhile
         await engine.start({ backgroundInitialReconcile: true }); // Watches the folder afresh, and looks at all of it
         await this.superviseIfVirtual();
     }
@@ -535,6 +541,7 @@ export class DriveController {
     }
 
     async stop(): Promise<void> {
+        this.driveStarted = false;
         if (this.storageTimer !== null) clearInterval(this.storageTimer);
         this.storageTimer = null;
         await this.supervisor?.stop();

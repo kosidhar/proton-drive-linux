@@ -407,6 +407,9 @@ struct DaemonStatus {
     /// Where the virtual drive keeps downloads. Older daemons can't move these files separately.
     #[serde(default)]
     backing_dir: Option<String>,
+    /// Where it does unless another folder was chosen
+    #[serde(default)]
+    default_backing_dir: Option<String>,
     /// When the last sync pass finished, epoch milliseconds; absent before the first one
     #[serde(default)]
     last_sync_at: Option<i64>,
@@ -565,7 +568,7 @@ fn drive_status_line(v: &VfsStatus, sync_dir: &str) -> String {
         Some("different-disk") => "Plain folder: the Proton Drive folder is on another disk than the app's data".into(),
         Some("moving") => "Moving files…".into(),
         Some("storage-unavailable") => non_empty(&v.error)
-            .unwrap_or("Reconnect the storage disk and restart Proton Drive.")
+            .unwrap_or("The disk with your downloaded files isn't there. Reconnect it, and the drive comes back by itself.")
             .into(),
         Some("move-failed") => {
             let error = non_empty(&v.error)
@@ -921,6 +924,9 @@ const LOGIN_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const LOGOUT_READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// Saving settings, the virtual drive switch, Mount again and an action on a stopped move can move every file.
 const DRIVE_READ_TIMEOUT: Duration = Duration::from_secs(600);
+/// A folder move copies every file when it goes to another disk, a slow one maybe. A daemon that went away meanwhile
+/// ends the wait at once: its socket closes.
+const MOVE_READ_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
 /// Resolving a conflict may upload or download the file.
 const RESOLVE_READ_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -1006,7 +1012,7 @@ fn sign_out_at(socket: &std::path::Path) -> Result<(), String> {
 
 /// POST /drive/settings with only the changed fields (or just virtualDriveWanted, for the switch).
 fn save_settings_at(socket: &std::path::Path, changes: &serde_json::Value) -> Result<SettingsReply, String> {
-    save_settings_with_timeout(socket, changes, DRIVE_READ_TIMEOUT)
+    save_settings_with_timeout(socket, changes, MOVE_READ_TIMEOUT)
 }
 
 /// A setting changed in Settings > Sync is saved at once, and since #426 a newer value of it waits for the answer. A
@@ -1018,7 +1024,7 @@ const SETTINGS_NO_ANSWER: &str = "Proton Drive didn't answer";
 
 /// How long the save of `changes` may wait for the daemon: long for a folder move, short for the rest.
 fn settings_save_timeout(changes: &serde_json::Value) -> Duration {
-    if changes.get("syncDir").is_some() || changes.get("backingDir").is_some() { DRIVE_READ_TIMEOUT } else { SETTINGS_SAVE_TIMEOUT }
+    if changes.get("syncDir").is_some() || changes.get("backingDir").is_some() { MOVE_READ_TIMEOUT } else { SETTINGS_SAVE_TIMEOUT }
 }
 
 fn save_settings_with_timeout(
@@ -1037,10 +1043,16 @@ fn mount_again_at(socket: &std::path::Path) -> Result<(), String> {
     control_request_at(socket, "POST", "/vfs/mount", Some(&serde_json::json!({})), DRIVE_READ_TIMEOUT).map(|_| ())
 }
 
+/// POST /drive/storage: stop waiting for the disk that held the downloaded files (#685), named by the folder shown.
+fn give_up_storage_at(socket: &std::path::Path, dir: &str) -> Result<(), String> {
+    let body = serde_json::json!({ "action": "give-up", "dir": dir });
+    control_request_at(socket, "POST", "/drive/storage", Some(&body), DRIVE_READ_TIMEOUT).map(|_| ())
+}
+
 /// POST /drive/move {action, from, to}: finish, move back or retry the move that stopped, named by where it goes.
 fn drive_move_at(socket: &std::path::Path, action: &str, from: &str, to: &str) -> Result<(), String> {
     let body = serde_json::json!({ "action": action, "from": from, "to": to });
-    control_request_at(socket, "POST", "/drive/move", Some(&body), DRIVE_READ_TIMEOUT).map(|_| ())
+    control_request_at(socket, "POST", "/drive/move", Some(&body), MOVE_READ_TIMEOUT).map(|_| ())
 }
 
 /// POST /conflicts/resolve {id, choice}.
@@ -1147,6 +1159,8 @@ enum PendingConfirm {
     MoveFolder { to: String },
     /// Choose where downloads live without changing the mount point.
     MoveStorage { to: String, picker_failed: bool },
+    /// Stop waiting for the disk that held the downloaded files, in `dir`
+    GiveUpStorage { dir: String },
 }
 
 /// What the whole drive's Free up space knows of the Always keep marks (#296), which decides what its dialog says and
@@ -1323,6 +1337,15 @@ fn confirm_copy(confirm: &PendingConfirm, virtual_drive: bool) -> ConfirmCopy {
             rel_path: String::new(),
             action: "move-storage",
         },
+        PendingConfirm::GiveUpStorage { .. } => ConfirmCopy {
+            title: "Stop using this disk?".into(),
+            body: "Use this if you won't get the disk back. Your files stay in Proton Drive, and download again to this computer when you need them.".into(),
+            detail: "Changes on that disk that hadn't uploaded yet are not in Proton Drive. Nothing on the disk is deleted.",
+            button: "Stop using it",
+            cancel: "Cancel",
+            rel_path: String::new(),
+            action: "give-up-storage",
+        },
         PendingConfirm::StopSharing { question, .. } => ConfirmCopy {
             title: "Stop sharing?".to_string(),
             body: question.clone(),
@@ -1406,6 +1429,8 @@ enum WorkerCommand {
     /// POST /drive/settings with the whole new list of blocked apps (Block or Unblock in Settings)
     SetBlockedApps(Vec<String>),
     MountAgain,
+    /// Stop waiting for the disk that held the downloaded files
+    GiveUpStorage { dir: String },
     /// An action on a move that stopped, naming the move by where it goes
     DriveMove { action: String, from: String, to: String },
     LoadConflicts,
@@ -1551,9 +1576,17 @@ fn fake_drive_status(name: &str, move_kind: Option<&str>, sync_dir: &str, home: 
         "moving" => ("plain", false, Some("moving"), true),
         "move-failed" => ("plain", false, Some("move-failed"), true),
         "different-disk" => ("plain", false, Some("different-disk"), true),
+        "storage-unavailable" => ("virtual", false, Some("storage-unavailable"), true),
         _ => return None,
     };
-    let error = (reason == Some("move-failed")).then(|| "No space left on device".to_string());
+    let error = match reason {
+        Some("move-failed") => Some("No space left on device".to_string()),
+        Some("storage-unavailable") => Some(
+            "Your downloaded files are in /media/backup/Drive storage, on a disk that isn't there. Reconnect it, and the drive comes back by itself."
+                .to_string(),
+        ),
+        _ => None,
+    };
     let drive_move = match move_kind {
         None => None,
         Some("relocation") => Some(DriveMove {
@@ -2450,6 +2483,14 @@ impl ProtonDriveNativeApp {
                         // A Share window opened before the daemon answered finds its item now
                         self.resolve_share();
                     }
+                    // It answers nothing while it copies files to another disk (#789): the request that asked for that is
+                    // still out, and ends when the move does, or the daemon
+                    Err(_) if self.drive_working || self.is_pending("syncDir") || self.is_pending("backingDir") => {
+                        if let Some(vfs) = self.status.vfs.as_mut() {
+                            vfs.mounted = false;
+                            vfs.reason = Some("moving".into());
+                        }
+                    }
                     Err(_) => {
                         self.daemon_online = false;
                         self.initial_connecting = false;
@@ -3174,8 +3215,12 @@ impl ProtonDriveNativeApp {
 
         let modal_w = 436.0;
         // Leave room for the check box or storage folder input.
-        let choice = matches!(confirm, PendingConfirm::FreeAll { marks: Marks::Below { .. }, .. } | PendingConfirm::MoveStorage { .. });
-        let modal_h = if choice { 270.0 } else { 236.0 };
+        let choice = matches!(confirm, PendingConfirm::FreeAll { marks: Marks::Below { .. }, .. });
+        let modal_h = match confirm {
+            PendingConfirm::MoveStorage { .. } => 330.0,
+            _ if choice => 270.0,
+            _ => 236.0,
+        };
         let modal_pos = egui::pos2(
             screen_rect.center().x - modal_w * 0.5,
             screen_rect.center().y - modal_h * 0.5,
@@ -3209,7 +3254,8 @@ impl ProtonDriveNativeApp {
                         ui.label(RichText::new(body).size(13.0).color(TEXT_PRIMARY()));
                         if let PendingConfirm::MoveStorage { to, picker_failed } = &mut confirm {
                             ui.add_space(10.0);
-                            storage_input(ui, to, picker_failed);
+                            let usual = self.status.default_backing_dir.as_deref().filter(|dir| self.status.backing_dir.as_deref() != Some(dir));
+                            storage_input(ui, to, picker_failed, usual);
                             self.pending_confirm = Some(confirm.clone());
                         }
                         if let PendingConfirm::FreeAll { marks: Marks::Below { also_free: ticked }, .. } = &mut confirm {
@@ -3285,6 +3331,9 @@ impl ProtonDriveNativeApp {
                                     }
                                     PendingConfirm::MoveFolder { to } => {
                                         self.apply_setting("syncDir", serde_json::Value::from(to.as_str()));
+                                    }
+                                    PendingConfirm::GiveUpStorage { dir } => {
+                                        self.send_drive_command(WorkerCommand::GiveUpStorage { dir: dir.clone() });
                                     }
                                     PendingConfirm::MoveStorage { to, .. } => {
                                         self.apply_setting("backingDir", serde_json::Value::from(to.as_str()));
@@ -4071,12 +4120,13 @@ fn pick_folder(title: &str) -> std::io::Result<Option<String>> {
 }
 
 /// Manual entry also works on desktops without zenity.
-fn storage_input(ui: &mut egui::Ui, to: &mut String, picker_failed: &mut bool) {
+/// `usual` is the app's own folder, while another one is in use: a button fills it in.
+fn storage_input(ui: &mut egui::Ui, to: &mut String, picker_failed: &mut bool, usual: Option<&str>) {
     ui.horizontal(|ui| {
         let width = ui.available_width() - button_width(ui, "Browse…") - ui.spacing().item_spacing.x;
         let field = ui.add_sized(
             [width, 32.0],
-            egui::TextEdit::singleline(to).hint_text("Absolute folder path").vertical_align(Align::Center),
+            egui::TextEdit::singleline(to).hint_text("Full path of the folder").vertical_align(Align::Center),
         );
         ui.ctx().accesskit_node_builder(field.id, |node| node.set_label("New folder for downloaded files"));
         if action_button(ui, ButtonKind::Secondary, None, "Browse…", 32.0).clicked() {
@@ -4087,6 +4137,12 @@ fn storage_input(ui: &mut egui::Ui, to: &mut String, picker_failed: &mut bool) {
             }
         }
     });
+    if let Some(usual) = usual {
+        ui.add_space(4.0);
+        if action_button(ui, ButtonKind::Secondary, None, "Use the usual folder", 28.0).clicked() {
+            *to = usual.to_string();
+        }
+    }
     if *picker_failed {
         ui.label(RichText::new("Couldn't open the folder picker. Enter the full path above.").size(12.5).color(WARNING_TEXT()));
     }
@@ -5289,6 +5345,9 @@ fn worker_loop(rx: Receiver<WorkerCommand>, tx: Sender<WorkerEvent>, ctx: egui::
                 let change = serde_json::json!({ "blockedApps": apps });
                 WorkerEvent::BlockedAppsSaved(save_settings_at(&control_socket_path(), &change))
             }),
+            WorkerCommand::GiveUpStorage { dir } => {
+                off_thread(&tx, &ctx, move || WorkerEvent::DriveDone(give_up_storage_at(&control_socket_path(), &dir)))
+            }
             WorkerCommand::MountAgain => off_thread(&tx, &ctx, || WorkerEvent::DriveDone(mount_again_at(&control_socket_path()))),
             WorkerCommand::DriveMove { action, from, to } => off_thread(&tx, &ctx, move || {
                 WorkerEvent::DriveDone(drive_move_at(&control_socket_path(), &action, &from, &to))
@@ -5492,6 +5551,7 @@ OPTIONS:
   --drive-move <KIND>   with --screenshot: add a move that stopped (relocation | layout)
   --drive-error <TEXT>  with --screenshot: show TEXT as the refusal of a drive request
   --confirm-drive-off   with --screenshot: show the confirmation for switching the virtual drive off
+  --confirm-storage     with --screenshot: show the question where downloaded files are to be kept
   --files-missing       with --screenshot: show the daemon holding with the files missing from the folder
   --confirm-files-missing  with --screenshot: also show the confirmation for deleting them from Proton Drive too
   --login-error <TEXT>  with --screenshot: show TEXT as a failed sign-in
@@ -5550,6 +5610,7 @@ fn main() -> eframe::Result {
     let mut cli_drive_move: Option<String> = None;
     let mut cli_drive_error: Option<String> = None;
     let mut cli_confirm_drive_off = false;
+    let mut cli_confirm_storage = false;
     let mut cli_files_missing = false;
     let mut cli_confirm_files_missing = false;
     let mut cli_login_error: Option<String> = None;
@@ -5601,6 +5662,9 @@ fn main() -> eframe::Result {
             }
             "--confirm-drive-off" => {
                 cli_confirm_drive_off = true;
+            }
+            "--confirm-storage" => {
+                cli_confirm_storage = true;
             }
             "--files-missing" => {
                 cli_files_missing = true;
@@ -5955,6 +6019,8 @@ fn main() -> eframe::Result {
                     if let Some(n) = cli_fake_pinned {
                         app.pinned_summary_loaded(Ok((n, false)));
                     }
+                } else if cli_confirm_storage {
+                    app.pending_confirm = Some(PendingConfirm::MoveStorage { to: String::new(), picker_failed: false });
                 } else if cli_confirm_drive_off {
                     app.pending_confirm = Some(PendingConfirm::VirtualDriveOff);
                 }
@@ -6907,6 +6973,7 @@ mod tests {
                     WorkerCommand::SetVirtualDrive(on) => Some(format!("virtual drive {on}")),
                     WorkerCommand::SetBlockedApps(apps) => Some(format!("blocked apps {}", apps.join(","))),
                     WorkerCommand::MountAgain => Some("mount again".to_string()),
+                    WorkerCommand::GiveUpStorage { dir } => Some(format!("give up {dir}")),
                     WorkerCommand::DriveMove { action, from, to } => Some(format!("{action} {from} -> {to}")),
                     WorkerCommand::ResolveFilesMissing { choice, root, names } => {
                         Some(format!("files missing: {} {root} {}", choice.action(), names.join(", ")))
@@ -14142,7 +14209,7 @@ mod tests {
 
     #[test]
     fn only_a_folder_move_waits_long_for_its_save() {
-        assert_eq!(settings_save_timeout(&serde_json::json!({ "syncDir": "/x" })), DRIVE_READ_TIMEOUT);
+        assert_eq!(settings_save_timeout(&serde_json::json!({ "syncDir": "/x" })), MOVE_READ_TIMEOUT);
         for key in ["notificationsEnabled", "conflictStrategy", "ignorePatterns", "reconcileIntervalSec", "paused"] {
             assert_eq!(settings_save_timeout(&serde_json::json!({ key: 1 })), SETTINGS_SAVE_TIMEOUT, "{key}");
         }
@@ -14254,12 +14321,12 @@ mod tests {
 
     #[test]
     fn virtual_storage_moves_have_time_to_copy_the_files() {
-        assert_eq!(settings_save_timeout(&serde_json::json!({ "backingDir": "/mnt/disk/offline" })), DRIVE_READ_TIMEOUT);
+        assert_eq!(settings_save_timeout(&serde_json::json!({ "backingDir": "/mnt/disk/offline" })), MOVE_READ_TIMEOUT);
     }
 
     #[test]
     fn virtual_storage_unavailable_shows_the_daemons_reconnect_instructions() {
-        let message = "Reconnect the original disk and restart Proton Drive.";
+        let message = "Reconnect the original disk.";
         let unavailable = VfsStatus {
             error: Some(message.into()),
             ..vfs("virtual", false, Some("storage-unavailable"))
@@ -14271,6 +14338,33 @@ mod tests {
         h.click(h.text_at(SWITCH).unwrap());
         assert!(h.app.pending_confirm.is_none());
         assert!(h.text_at(message).is_some());
+    }
+
+    #[test]
+    fn a_storage_disk_that_is_gone_is_told_of_once_and_given_up_only_after_a_yes() {
+        let message = "Your downloaded files are in /mnt/disk, on a disk that isn't there.";
+        let mut h = home_with(|s| {
+            s.vfs = Some(VfsStatus { error: Some(message.into()), ..vfs("virtual", false, Some("storage-unavailable")) });
+            s.last_error = Some(message.into()); // the sync's own word for it
+            s.backing_dir = Some("/mnt/disk".into());
+        });
+        assert_eq!(h.text_at_all(message).len(), 1);
+        h.click(h.text_at("Stop using this disk…").expect("a way out"));
+        assert!(h.text_at("Stop using this disk?").is_some());
+        h.click(h.text_at("Cancel").unwrap());
+        assert_eq!(h.sent(), Vec::<String>::new());
+        h.click(h.text_at("Stop using this disk…").unwrap());
+        h.click(h.text_at("Stop using it").unwrap());
+        assert_eq!(h.sent(), vec!["give up /mnt/disk".to_string()]);
+        // Not while a move to or from it waits: that is finished once it is back
+        let h = home_with(|s| {
+            s.vfs = Some(VfsStatus {
+                drive_move: Some(drive_move("storage", Some(message), &["move-back", "retry"])),
+                ..vfs("virtual", false, Some("move-failed"))
+            });
+            s.backing_dir = Some("/mnt/disk".into());
+        });
+        assert!(h.text_at("Stop using this disk…").is_none());
     }
 
     #[test]
@@ -14288,7 +14382,7 @@ mod tests {
         assert_eq!(h.sent(), Vec::<String>::new());
 
         h.click(h.text_at("Change…").unwrap());
-        h.click(h.text_at("Absolute folder path").unwrap());
+        h.click(h.text_at("Full path of the folder").unwrap());
         h.frame(vec![egui::Event::Text("/mnt/disk/My files".into())]);
         h.frames(2);
         assert_eq!(h.sent(), Vec::<String>::new(), "nothing moves before confirmation");
@@ -14307,8 +14401,21 @@ mod tests {
         assert!(h.text_at("/home/u/ProtonDrive").is_some());
         assert!(h.text_at("Saved").is_some());
 
+        // Back to the app's own folder, without typing it; not offered while it is the one in use
+        assert!(h.text_at("Use the usual folder").is_none());
+        h.app.status.default_backing_dir = Some("/home/u/.local/share/proton-drive-ubuntu/files".into());
         h.click(h.text_at("Change…").unwrap());
-        h.click(h.text_at("Absolute folder path").unwrap());
+        h.click(h.text_at("Use the usual folder").expect("a way back"));
+        h.click(h.text_at("Move").unwrap());
+        assert_eq!(h.sent(), vec![r#"save {"backingDir":"/home/u/.local/share/proton-drive-ubuntu/files"}"#.to_string()]);
+        h.event(WorkerEvent::SettingsSaved {
+            seq: h.app.settings_seq,
+            keys: vec!["backingDir".into()],
+            result: Ok(storage("/mnt/disk/My files")),
+        });
+
+        h.click(h.text_at("Change…").unwrap());
+        h.click(h.text_at("Full path of the folder").unwrap());
         h.frame(vec![egui::Event::Text("/mnt/disk/full".into())]);
         h.frames(2);
         h.click(h.text_at("Move").unwrap());
@@ -14320,6 +14427,29 @@ mod tests {
         });
         assert!(h.text_at("Choose an empty folder").is_some());
         assert!(h.text_at("/mnt/disk/My files").is_some());
+    }
+
+    #[test]
+    fn a_service_silent_while_it_moves_files_is_not_called_unreachable() {
+        const GONE: &str = "Can't reach Proton Drive's background service";
+        let silent = |h: &mut Harness| {
+            h.event(WorkerEvent::StatusAndActivity { status: Box::new(Err("timed out".into())), activity: Vec::new() });
+            h.app.tab = NavTab::Home;
+            h.frames(2);
+        };
+        let mut h = settings_tall(Some(vfs("virtual", true, None)), Some(true));
+        h.app.apply_setting("backingDir", serde_json::Value::from("/mnt/disk/My files"));
+        silent(&mut h);
+        assert!(h.text_at(GONE).is_none());
+        assert!(h.text_at("Moving files…").is_some());
+        // The move's own request ends once the service is gone for real, and the next look says so
+        h.event(WorkerEvent::SettingsSaved {
+            seq: h.app.settings_seq,
+            keys: vec!["backingDir".into()],
+            result: Err("Connection reset by peer".into()),
+        });
+        silent(&mut h);
+        assert!(h.text_at(GONE).is_some());
     }
 
     #[test]

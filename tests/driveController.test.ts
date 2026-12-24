@@ -1595,6 +1595,30 @@ describe('A storage disk that comes back', () => {
         expect(s.controller.status().mounted).toBeTrue();
     });
 
+    test('a helper that found the disk gone by itself is started again, though the folder is the same one', async () => {
+        const s = await onAnotherDisk();
+        const helper = s.supervisors.at(-1)!;
+        helper.mounted = false; // it crashed as the disk went, and the disk was back before a look
+        helper.status = () => ({ mode: 'virtual', mounted: false, reason: 'storage-unavailable', error: 'gone' });
+        await s.controller.lookAtStorage();
+        expect(s.supervisors.at(-1)).not.toBe(helper);
+        expect(s.controller.status()).toMatchObject({ mounted: true, reason: null });
+    });
+
+    test('nothing is started again once Proton Drive is quitting', async () => {
+        const s = await onAnotherDisk();
+        s.unplug();
+        await s.controller.lookAtStorage();
+        const count = s.supervisors.length;
+        s.plugIn();
+        const look = s.controller.lookAtStorage();
+        await s.controller.stop();
+        await s.engine.stop();
+        await look;
+        await s.controller.lookAtStorage();
+        expect(s.supervisors).toHaveLength(count);
+    });
+
     test('a move that stopped with its disk gone goes on once the disk is back', async () => {
         const s = setup();
         let fail = true;

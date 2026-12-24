@@ -49,6 +49,7 @@ function occurrences(pattern: RegExp, allowed: (file: string, line: string) => b
 
 // proton-drive-ubuntu is only ever the data folder. Each entry says why.
 const DATA_FOLDER_ALLOWED: Array<[file: string, line: RegExp, why: string]> = [
+    ['scripts/demo-daemon.ts', /defaultBackingDir: '\/home\/user\/\.local\/share\/proton-drive-ubuntu\/files'/, 'the data folder, in made-up data'],
     ['src/sdk/config.ts', /^const APP_DIR_NAME = 'proton-drive-ubuntu';/, 'the data folder name'],
     ['native-gui/src/main.rs', /\.local\/share\/proton-drive-ubuntu/, 'the data folder, in the layout move and its test'],
     ['packaging/linux/install.sh', /^# \/proton-drive-ubuntu; under sudo, the invoking user's$/, 'proton_app_dir: the data folder (comment)'],

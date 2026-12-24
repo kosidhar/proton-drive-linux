@@ -15,7 +15,7 @@ afterEach(() => {
 function uninstall(prepare: (home: string, app: string, db: SyncStateDatabase) => void): { home: string; app: string; said: string } {
     const home = mkdtempSync(path.join(os.tmpdir(), 'pd-uninstall-'));
     homes.push(home);
-    const app = path.join(home, 'data', 'proton-drive-ubuntu');
+    const app = path.join(home, 'app data');
     mkdirSync(path.join(app, 'files'), { recursive: true });
     const db = new SyncStateDatabase(path.join(app, 'ubuntu-sync-state.sqlite'));
     prepare(home, app, db);

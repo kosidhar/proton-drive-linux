@@ -296,7 +296,9 @@ def problem_count(status: dict) -> int:
     count += int(stats.get("nameHolds") or 0)
     if int(stats.get("errorItems") or 0) > 0:
         count += 1
-    if not status.get("filesMissing") and not status.get("accountMismatch") and str(status.get("lastError") or "").strip():
+    # A storage disk that isn't there is the drive's problem above, and why nothing syncs (#685)
+    disk_gone = isinstance(vfs, dict) and vfs.get("reason") == "storage-unavailable"
+    if not status.get("filesMissing") and not status.get("accountMismatch") and not disk_gone and str(status.get("lastError") or "").strip():
         count += 1
     if not status.get("accountMismatch"):
         count += sum(_backup_problems(folder) for folder in _backups(status))

@@ -139,12 +139,12 @@ function checkPair(opts: StorageOptions, move: StorageMove): void {
 }
 
 // Two items whose names differ only in case, or one with a name such as "a: b?", are nothing special in Proton Drive. On
-// exFAT and FAT one would take the other's place, or couldn't be there at all.
+// exFAT and FAT one would take the other's place, or couldn't be there at all; Linux's NTFS takes no colon.
 function refuseDiskWithoutNames(root: string, seams: MoveSeams): void {
     const folds = (seams.destinationFoldsCase ?? (() => foldsCase(root)))();
     if (!folds && (seams.keepsNames ?? (() => keepsNames(root)))()) return;
     throw new Error(
-        `The disk ${path.dirname(root)} is on can't hold every file name Proton Drive can, as is so for exFAT and FAT. Choose a folder on a disk formatted as ext4, Btrfs or XFS.`,
+        `${path.dirname(root)} is on a disk that can't hold every file name Proton Drive can. Most exFAT, FAT and NTFS disks can't. Choose a folder on a disk formatted as ext4, Btrfs or XFS.`,
     );
 }
 

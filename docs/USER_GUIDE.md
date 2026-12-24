@@ -268,22 +268,35 @@ explains why.
 
 ## Moving downloaded files to another disk
 
-Use **Settings → Drive → Downloaded files → Change…** with the virtual drive on. This keeps your drive at the
-same location in Files, such as `~/ProtonDrive`.
+**Settings → Drive → Downloaded files → Change…** keeps the files you've downloaded in another folder, on another disk if
+you like. Your drive stays where it is in Files, such as `~/ProtonDrive`. You need the virtual drive on.
 
-1. Connect the disk, make sure it has room for your downloads and close any open files in the drive.
-2. Click **Browse…** to select an empty folder you own, or enter its full path. You can also enter a new folder
-   under an existing directory, such as `/mnt/data/Drive storage`. Choose a folder outside the drive.
-3. Click **Move**. Sync pauses and the drive unmounts while your downloads and files kept offline move.
-   When copying between disks, Proton Drive checks each copy before removing the original. If the move stops,
-   Home lets you retry or move the files back.
+1. Connect the disk, and close any open files in the drive.
+2. Click **Browse…** and choose an empty folder you own, or type its full path. It can be a new folder in one that
+   exists, such as `/mnt/data/Drive storage`. It can't be inside the drive or a backed-up folder.
+3. Click **Move**. Sync pauses and the drive goes away while the files move. Going to another disk, each copy is checked
+   before the original is removed, which takes a while for many files. If the move stops, Home lets you try again or move
+   the files back.
 
-Keep the disk connected while using Proton Drive. Open and edit files through the drive in Files. Leave the hidden
-folder and its matching `.id` file together in the storage location. If the disk is unavailable, reconnect it at
-the same path and restart Proton Drive. To return to the default location, choose the original storage folder.
+**Which disks work.** One formatted as ext4, Btrfs or XFS, as Linux disks usually are. exFAT, FAT and NTFS disks, as most
+USB sticks and Windows disks are, are refused: Proton Drive can hold names they can't, such as `Notes: May.txt`, or
+`Report.txt` beside `report.txt`. The disk must have room for the files, with 5 GB left free.
 
-Online-only files stay online-only. The sync database and the separate **Shared with me** cache stay in the app's
-data directory.
+**Keep the disk connected** while Proton Drive runs, and quit Proton Drive before you eject it. If it goes away, or isn't
+there when Proton Drive starts, the drive goes away too and nothing syncs. Connect it again and the drive comes back by
+itself. Nothing missing in the meantime is taken for deleted.
+
+**If you won't get the disk back,** choose **Stop using this disk…** on Home. Your files stay in Proton Drive and download
+again to this computer when you need them. Only changes that hadn't uploaded yet are lost with the disk.
+
+Your files are in a hidden folder there, `.protondrive-…`, with a small `.id` file beside it. Leave both alone, and open and
+change files through the drive.
+
+To go back to the usual place on this computer, use **Change…** again and click **Use the usual folder**. Do this, or switch
+the virtual drive off, **before going back to version 0.3.0 or older**: those don't know of the other folder, and would say
+that your files are missing.
+
+Online-only files stay online-only. The app's own data and copies of files shared with you stay where they were.
 
 ## Moving the sync folder
 
