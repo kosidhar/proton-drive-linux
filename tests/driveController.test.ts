@@ -1619,6 +1619,52 @@ describe('A storage disk that comes back', () => {
         expect(s.supervisors).toHaveLength(count);
     });
 
+    test('no folder move starts while the drive is coming back', async () => {
+        const s = await onAnotherDisk();
+        s.unplug();
+        await s.controller.lookAtStorage();
+        s.plugIn();
+        const start = s.engine.start.bind(s.engine);
+        let refused: unknown = null;
+        s.engine.start = async (opts) => {
+            if (refused === null) refused = await s.controller.relocate(path.join(s.root, 'Elsewhere')).then(() => 'moved', (error) => error.message);
+            return start(opts);
+        };
+        await s.controller.lookAtStorage();
+        expect(refused).toMatch(/busy/);
+        expect(s.controller.status()).toMatchObject({ mounted: true, reason: null });
+    });
+
+    test('no folder move starts while a lost disk is being given up', async () => {
+        const s = await onAnotherDisk();
+        s.unplug();
+        await s.controller.lookAtStorage();
+        const start = s.engine.start.bind(s.engine);
+        let refused: unknown = null;
+        s.engine.start = async (opts) => {
+            if (refused === null) refused = await s.controller.relocate(path.join(s.root, 'Elsewhere')).then(() => 'moved', (error) => error.message);
+            return start(opts);
+        };
+        await s.controller.giveUpStorage(s.to);
+        expect(refused).toMatch(/busy/);
+        expect(s.controller.status()).toMatchObject({ mounted: true, reason: null });
+    });
+
+    test('a disk back while it is being given up is used again, though no look had missed it', async () => {
+        const s = await onAnotherDisk();
+        s.unplug();
+        const hold = s.engine.holdForMove.bind(s.engine);
+        s.engine.holdForMove = async (opts) => {
+            await hold(opts);
+            if (!existsSync(s.to)) s.plugIn();
+        };
+        await expect(s.controller.giveUpStorage(s.to)).rejects.toThrow(/is there/);
+        await s.controller.lookAtStorage();
+        expect(s.controller.status()).toMatchObject({ mounted: true, reason: null });
+        expect(s.supervisors.at(-1)!.backing).toBe(s.store);
+        expect(s.drive.calls.trashed).toEqual([]);
+    });
+
     test('a move that stopped with its disk gone goes on once the disk is back', async () => {
         const s = setup();
         let fail = true;

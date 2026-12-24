@@ -265,8 +265,19 @@ export class DriveController {
             }
         }
         if (!this.driveStarted) return; // Quitting meanwhile
-        await engine.start({ backgroundInitialReconcile: true }); // Watches the folder afresh, and looks at all of it
-        await this.superviseIfVirtual();
+        await this.bringUp();
+    }
+
+    // The engine watches the folder afresh and looks at all of it, and the drive is mounted. No move starts meanwhile: the
+    // drive would be mounted under it.
+    private async bringUp(): Promise<void> {
+        this.moving = true;
+        try {
+            await this.opts.engine.start({ backgroundInitialReconcile: true });
+            await this.superviseIfVirtual();
+        } finally {
+            this.moving = false;
+        }
     }
 
     // The disk that holds the store is gone for good: the store is the default one again, with nothing in it. What was on
@@ -283,6 +294,7 @@ export class DriveController {
         };
         const refused = refusal();
         if (refused) throw new Error(refused);
+        this.storageLost = true; // Should it come back before the end, the next look brings the drive up
         this.moving = true;
         try {
             await engine.holdForMove({ timeoutMs: this.opts.holdTimeoutMs ?? HOLD_TIMEOUT_MS });
@@ -301,8 +313,7 @@ export class DriveController {
             if (!this.stuck) engine.releaseHold();
             this.moving = false;
         }
-        await engine.start({ backgroundInitialReconcile: true });
-        await this.superviseIfVirtual();
+        await this.bringUp();
     }
 
     private forgetStorage(): void {

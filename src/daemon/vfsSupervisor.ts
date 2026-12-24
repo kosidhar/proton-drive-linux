@@ -190,7 +190,7 @@ export function notMountableReason(status: VfsStatus): string {
         case 'moving':
             return 'Proton Drive is busy moving files';
         case 'storage-unavailable':
-            return status.error ?? 'Reconnect the storage disk and restart Proton Drive';
+            return status.error ?? 'Reconnect the disk with your downloaded files';
         case 'move-failed':
             return `Moving the files failed: ${status.error ?? 'unknown error'}${status.move ? ` (what can be done: ${status.move.actions.join(', ')})` : ''}`;
         default:
