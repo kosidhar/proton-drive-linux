@@ -156,6 +156,20 @@ The [open issues](https://github.com/kosidhar/proton-drive-linux/issues) list th
 | [Contributing](CONTRIBUTING.md) | Building from source, the checks, and the project's rules |
 | [Security](SECURITY.md) | Reporting a security problem privately |
 
+## Contributors
+
+Thank you to everyone who has added code to the app:
+
+- [@maximilienleclei](https://github.com/maximilienleclei) made syncing faster: new files download several at once
+  ([#562](https://github.com/kosidhar/proton-drive-linux/pull/562)), folder listings are fetched ahead ([#563](https://github.com/kosidhar/proton-drive-linux/pull/563)),
+  and big folders no longer slow a sync down ([#570](https://github.com/kosidhar/proton-drive-linux/pull/570)).
+- [@mekwall](https://github.com/mekwall) fixed the Arch package, whose background service couldn't start
+  ([#628](https://github.com/kosidhar/proton-drive-linux/pull/628)).
+- [@matiasfreitas](https://github.com/matiasfreitas) had the idea of keeping downloaded files on another disk, and wrote
+  its first version ([#790](https://github.com/kosidhar/proton-drive-linux/pull/790)).
+
+Want to help? See [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## License
 
 MIT, see [LICENSE](LICENSE). Third-party parts are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
