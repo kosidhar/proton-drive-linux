@@ -60,7 +60,7 @@ function make(
         urlFails?: boolean;
         downloads?: string;
         free?: number;
-        fetchFile?: (node: any, toPath: string) => Promise<void>;
+        fetchFile?: (node: any, toPath: string, revision?: any, room?: any) => Promise<void>;
         logError?: (line: string) => void;
     } = {},
 ) {
@@ -483,6 +483,28 @@ describe('shared with me: download', () => {
         const { service } = make({ downloads: dir, nodes: [file('n1', 'a.txt')] });
         expect((await service.download('n1')).path).toBe(path.join(dir, 'a.txt'));
         expect(existsSync(path.join(dir, 'a.txt'))).toBe(true);
+    });
+
+    test('stopped when the disk fills up under it, and nothing is left (#771)', async () => {
+        const dir = tmp();
+        const opts = {
+            downloads: dir,
+            free: LOCAL_RESERVE_BYTES * 2,
+            nodes: [file('n1', 'big.bin', { activeRevision: { claimedSize: 200_000_000 } })],
+            fetchFile: async (_n: any, toPath: string, _revision: any, watch: any) => {
+                await writeFile(toPath, 'half');
+                opts.free = LOCAL_RESERVE_BYTES - 1;
+                watch.onProgress(70_000_000);
+                await Bun.sleep(5);
+                watch.signal.throwIfAborted();
+            },
+        };
+        const { service, logs } = make(opts);
+        const err = await service.download('n1').catch((e) => e);
+        expect(err).toBeInstanceOf(ShareError);
+        expect(err.message).toBe("There isn't enough free space on this computer to download this file");
+        expect(await readdir(dir)).toEqual([]);
+        expect(logs).toEqual([]);
     });
 
     test('refused when it would leave less than LOCAL_RESERVE_BYTES free, and nothing is written', async () => {

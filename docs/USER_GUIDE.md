@@ -148,7 +148,8 @@ Proton Drive always leaves 5 GB free on the disk its files are on:
 - **Saving to the drive, and opening online-only files,** is refused with "No space left on device".
 - **To make room,** choose **Free up space…** on Home, or on a file or folder.
 
-If the disk fills up during a download, that download stops, leaves nothing behind, and is tried again after half an hour.
+If the disk fills up during a download, that download stops and leaves nothing behind. One that Proton Drive started by
+itself is tried again after half an hour; an app that was opening the file is told "No space left on device".
 
 ## Large files
 

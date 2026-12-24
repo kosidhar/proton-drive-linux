@@ -9,7 +9,7 @@ import { startControlServer } from '../src/daemon/controlServer';
 import { createVersionService, type VersionService, versionPlaces } from '../src/daemon/versions';
 import { PIN_ROOT_ON_FIRST_SYNC } from '../src/sync/availabilityMigration';
 import { formatVersionCopyName } from '../src/sync/conflictResolver';
-import { ProtonDriveSyncEngine } from '../src/sync/syncEngine';
+import { LOCAL_RESERVE_BYTES, ProtonDriveSyncEngine } from '../src/sync/syncEngine';
 import { SyncStateDatabase } from '../src/sync/syncStateDb';
 import { roomyDisk, uploadAtOnce } from './helpers/engineOptions';
 import { makeMockDrive } from './helpers/mockDrive';
@@ -365,6 +365,20 @@ describe.each(['plain', 'virtual'] as const)('version history, %s layout', (layo
         free = 1_000;
         asked = [];
         await expect(versions.copy(at('Docs/a.txt'), await idOf(1))).rejects.toThrow("Not enough room on this computer's disk");
+        // Room as it began, but not to its end (#771)
+        const real = (drive.sdk as any).getFileRevisionDownloader;
+        (drive.sdk as any).getFileRevisionDownloader = async (_uid: string, signal?: AbortSignal) => ({
+            downloadToStream: (_to: WritableStream, onProgress?: (bytes: number) => void) => {
+                free = LOCAL_RESERVE_BYTES - 1;
+                onProgress?.(70_000_000);
+                const stopped = new Promise<never>((_, reject) => signal?.addEventListener('abort', () => reject(new Error('Operation aborted'))));
+                return { completion: () => Promise.race([stopped, Bun.sleep(500)]) };
+            },
+        });
+        free = 1e12;
+        await expect(versions.copy(at('Docs/a.txt'), await idOf(1))).rejects.toThrow("Not enough room on this computer's disk");
+        expect(engine.getStatus().diskFull).not.toBeNull();
+        (drive.sdk as any).getFileRevisionDownloader = real;
         expect(new Set(asked)).toEqual(new Set([store]));
         free = 5_000_000_000 + 5; // Just enough, twice: the first no longer counts once it is saved
         for (let i = 0; i < 2; i += 1) await versions.copy(at('Docs/a.txt'), await idOf(1));

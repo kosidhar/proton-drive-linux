@@ -7,9 +7,10 @@ import { NodeType } from '@protontech/drive-sdk';
 
 import { dirs, DOC, file, folder, fakeProton, makeDrive, removeDirs, shared, slow, T, waits, withCache } from './helpers/sharedFixtures';
 
-import { cacheFileName, createSharedDrive, forgetSharedCache, refreshingShared, sharedCacheDir, sharedRootName, sweepAndTell, withDrivePaths, type SharedDriveDeps } from '../src/daemon/sharedDrive';
+import { cacheFileName, createSharedDrive, forgetSharedCache, refreshingShared, sharedCacheDir, sharedRootName, sweepAndTell, sharedFileFetcher, withDrivePaths, type SharedDriveDeps } from '../src/daemon/sharedDrive';
 import type { SharedWithMeService } from '../src/daemon/sharedWithMe';
 import { LOCAL_RESERVE_BYTES } from '../src/sync/syncEngine';
+import { makeMockDrive } from './helpers/mockDrive';
 
 // The read-only Shared with me folder of the virtual drive (#629): what others share with the owner, listed live
 
@@ -307,6 +308,41 @@ describe('the Shared with me folder: opening files (#629)', () => {
         const { drive, counter } = withCache({ freeBytes: async () => LOCAL_RESERVE_BYTES + 5 });
         await expect(drive.hydrate('Team/Plans/q1.txt')).rejects.toMatchObject({ code: 'ENOSPC' });
         expect(counter.fetches).toBe(0);
+    });
+
+    test('a download the disk fills up under stops with no space left, and leaves nothing (#771)', async () => {
+        let free = LOCAL_RESERVE_BYTES + 1e9;
+        const { drive, cacheDir } = withCache({
+            freeBytes: async () => free,
+            fetchFile: async (_node, toPath, _revision, watch) => {
+                await writeFile(toPath, 'half');
+                watch!.onProgress(70_000_000); // Room still
+                await Bun.sleep(5);
+                watch!.signal.throwIfAborted();
+                free = LOCAL_RESERVE_BYTES - 1;
+                watch!.onProgress(140_000_000);
+                await Bun.sleep(5);
+                watch!.signal.throwIfAborted();
+            },
+        });
+        await expect(drive.hydrate('Team/Plans/q1.txt')).rejects.toMatchObject({ code: 'ENOSPC', message: "Not enough room on this computer's disk" });
+        expect(readdirSync(cacheDir)).toEqual([]);
+    });
+
+    test("a shared file's download says how far it is, and stops when told to (#771)", async () => {
+        const d = makeMockDrive();
+        const node = d.add('a.txt', 'content');
+        const dir = mkdtempSync(join(tmpdir(), 'shared-fetch-'));
+        dirs.push(dir);
+        const fetch = sharedFileFetcher(d.sdk, d.logger);
+        const seen: number[] = [];
+        const going = { signal: new AbortController().signal, onProgress: (bytes: number) => void seen.push(bytes) };
+        await fetch(node, join(dir, 'a.txt'), undefined, going);
+        expect(readFileSync(join(dir, 'a.txt'), 'utf8')).toBe('content');
+        expect(seen.length).toBeGreaterThan(0);
+        const why = new Error('no room');
+        await expect(fetch(node, join(dir, 'b.txt'), undefined, { ...going, signal: AbortSignal.abort(why) })).rejects.toBe(why);
+        expect(readdirSync(dir)).toEqual(['a.txt']);
     });
 
     test('a failed download leaves no file, temp or cached', async () => {

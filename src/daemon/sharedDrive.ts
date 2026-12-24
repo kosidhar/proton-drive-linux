@@ -5,11 +5,14 @@ import path from 'node:path';
 
 import { NodeType, type Logger, type NodeEntity, type ProtonDriveClient, type Revision } from '@protontech/drive-sdk';
 
+import { downloadDriveNodeToLocal } from '../sdk/fileOps';
 import { remoteNameProblem, syncableName } from '../sdk/node';
 import { loadSharedWithMe } from '../sdk/paths';
 import { docRecordOf, placeholderContent, placeholderName } from '../sync/docNodes';
 import { DriveOpError, type VfsEntry } from '../sync/driveOps';
+import { type RoomWatch, watchRoom } from '../sync/roomWatch';
 import { LOCAL_RESERVE_BYTES, type FolderStates, type ItemState } from '../sync/syncEngine';
+import { ShareError } from './shareService';
 import { downloadNames, TEMP_PREFIX, type SharedWithMeService } from './sharedWithMe';
 
 // The virtual drive's read-only Shared with me folder (#629): what others share with the owner, as the Shared with me
@@ -112,14 +115,31 @@ export interface SharedEntry extends VfsEntry {
 // The owner's role on a shared item: null when it can't be worked out, which is read-only (#635)
 export type Role = 'viewer' | 'editor' | 'admin';
 
+// How a file shared with the owner is downloaded, for its opening and for the Shared with me page's Download
+export function sharedFileFetcher(sdk: ProtonDriveClient, logger: Logger): SharedDriveDeps['fetchFile'] {
+    return async (node, toPath, revision, room) => {
+        const result = await downloadDriveNodeToLocal({
+            sdk,
+            logger,
+            remoteNode: node,
+            localPath: toPath,
+            revision,
+            forApp: true,
+            signal: room?.signal,
+            onProgress: room?.onProgress,
+        });
+        if (result.status !== 'downloaded') throw new ShareError('This file can only be opened on drive.proton.me');
+    };
+}
+
 export interface SharedDriveDeps {
     sdk: Pick<ProtonDriveClient, 'iterateSharedWithMeNodeUids' | 'iterateNodes' | 'iterateFolderChildren'>;
     now(): number;
     // Where opened files are downloaded: never inside the backing store or the sync folder
     cacheDir: string;
-    // Downloads the file to toPath, a path nothing is at
-    // Downloads the file to toPath, a path nothing is at: the given version, else the node's active one
-    fetchFile(node: NodeEntity, toPath: string, revision?: Revision): Promise<void>;
+    // Downloads the file to toPath, a path nothing is at: the given version, else the node's active one. `room` is told
+    // how far it is, and stops it
+    fetchFile(node: NodeEntity, toPath: string, revision?: Revision, room?: RoomWatch): Promise<void>;
     // The file's active version as Proton has it now, not the SDK's own copy, which may be old (#655); null when it
     // can't be had (the listing's is used then)
     currentRevision?: (nodeUid: string) => Promise<Revision | null>;
@@ -383,7 +403,8 @@ export function createSharedDrive(deps: SharedDriveDeps): SharedDrive {
         const temp = path.join(cacheDir, `${CACHE_TEMP_PREFIX}${randomUUID()}`);
         deps.downloadStarted(opener);
         try {
-            await deps.fetchFile(node, temp, revision);
+            const room = watchRoom(() => deps.freeBytes(cacheDir), LOCAL_RESERVE_BYTES, () => new DriveOpError('ENOSPC', "Not enough room on this computer's disk"));
+            await deps.fetchFile(node, temp, revision, room);
             await rename(temp, target);
             await dropIfStale();
             // A download is the first use: it came with the item's time in Proton, which may be years ago

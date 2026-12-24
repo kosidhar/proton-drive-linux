@@ -12,6 +12,12 @@ pre-release.
   what is wrong when one needs you, **Open in Files**, **Remove…**, **Add a folder…** and this computer's name. It was a card
   in Settings, which now has a button to the page, as each folder on Home does (#780).
 
+### Fixed
+
+- **Opening a big file no longer fills your disk past the 5 GB Proton Drive keeps free** when something else, such as a
+  large copy into the drive, takes the room while it downloads: the download stops, and the app is told there is no space
+  left. The same goes for a copy saved from the version history, and for files shared with you (#771).
+
 ## [0.3.0] - 2026-12-23
 
 ### Added

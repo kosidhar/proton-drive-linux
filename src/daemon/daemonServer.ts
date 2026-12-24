@@ -9,7 +9,6 @@ import {
     DEFAULT_APP_VERSION,
     DEFAULT_CLIENT_UID_PREFIX,
     DEFAULT_SDK_VERSION,
-    downloadDriveNodeToLocal,
     uploadLocalFileToDrive,
     getClaimedSize,
     getName,
@@ -25,7 +24,7 @@ import { DriveOpError } from '../sync/driveOps';
 import { backingDirFor, virtualDriveWanted } from '../sync/driveMode';
 import { drivePathOrNull, ProtonDriveSyncEngine } from '../sync/syncEngine';
 import { SyncStateDatabase } from '../sync/syncStateDb';
-import { NodeWithSameNameExistsValidationError, RevisionState, type Logger, type NodeEntity, type Revision } from '@protontech/drive-sdk';
+import { NodeWithSameNameExistsValidationError, RevisionState, type Logger, type Revision } from '@protontech/drive-sdk';
 import { BackupFolders } from './backupFolders';
 import { defaultControlSocketPath, startControlServer } from './controlServer';
 import { controlServerOptions } from './controlWiring';
@@ -34,11 +33,11 @@ import { DriveController } from './driveController';
 import { pauseRoute } from './pauseRoute';
 import { withAvailability } from './remoteListing';
 import { isTrustedLocalRequest } from './requestGuard';
-import { createSharedDrive, refreshingShared, sharedCacheDir, sharedRootName, sharedWorkDir, sweepAndTell, withDrivePaths } from './sharedDrive';
+import { createSharedDrive, refreshingShared, sharedCacheDir, sharedRootName, sharedFileFetcher, sharedWorkDir, sweepAndTell, withDrivePaths } from './sharedDrive';
 import { createStreams, streamCacheDir } from './streams';
 import { createSharedEdits, currentNode, withPendingEdits } from './sharedEdits';
 import { createSharedWithMeService, redactingLogger } from './sharedWithMe';
-import { createShareService, ShareError } from './shareService';
+import { createShareService } from './shareService';
 import { createVersionService, versionPlaces } from './versions';
 import { refuseOnTcp } from './tcpRefusals';
 import { createStatusRoute } from './statusRoute';
@@ -182,10 +181,7 @@ export async function startSyncDaemon(options: {
         const fs = await statfs(dir);
         return Number(fs.bavail) * Number(fs.bsize);
     };
-    const fetchSharedFile = async (node: NodeEntity, toPath: string, revision?: Revision) => {
-        const result = await downloadDriveNodeToLocal({ sdk: runtime.sdk, logger: redactingLogger(runtime.logger), remoteNode: node, localPath: toPath, revision, forApp: true });
-        if (result.status !== 'downloaded') throw new ShareError('This file can only be opened on drive.proton.me');
-    };
+    const fetchSharedFile = sharedFileFetcher(runtime.sdk, redactingLogger(runtime.logger));
     // The shares' trees the daemon follows, so the SDK hears of sharers' changes (#655)
     const sharedScopes = new Set<string>();
     const sharedDrive = createSharedDrive({

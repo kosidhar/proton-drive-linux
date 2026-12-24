@@ -3,10 +3,11 @@ import { constants } from 'node:fs';
 import { copyFile, link, lstat, mkdir, readdir, rm, unlink } from 'node:fs/promises';
 import path from 'node:path';
 
-import { MemberRole, NodeType, type Logger, type NodeEntity, type ProtonDriveClient } from '@protontech/drive-sdk';
+import { MemberRole, NodeType, type Logger, type NodeEntity, type ProtonDriveClient, type Revision } from '@protontech/drive-sdk';
 import { isProtonDocument, isProtonSheet } from '@protontech/drive-sdk/internal/nodes/mediaTypes';
 
 import { loadSharedWithMe } from '../sdk/paths';
+import { type RoomWatch, watchRoom } from '../sync/roomWatch';
 import { LOCAL_RESERVE_BYTES } from '../sync/syncEngine';
 import { plainError, ShareError } from './shareService';
 
@@ -72,8 +73,8 @@ export interface SharedWithMeDeps {
     // The folder a download goes to: the user's Downloads (the service creates it when it is missing)
     downloadsDir(): Promise<string>;
     freeBytes(dir: string): Promise<number>;
-    // Downloads the file to toPath, a path nothing is at
-    fetchFile(node: NodeEntity, toPath: string): Promise<void>;
+    // Downloads the file to toPath, a path nothing is at. `room` is told how far it is, and stops it
+    fetchFile(node: NodeEntity, toPath: string, revision?: Revision, room?: RoomWatch): Promise<void>;
     // The daemon's log, for the code of a local failure (never a name or a path)
     logError?(line: string): void;
 }
@@ -139,6 +140,7 @@ export function localFailure(e: unknown, what = "Couldn't save to your Downloads
     return why === undefined || code === undefined ? null : { code, error: new ShareError(`${what}: ${why}`) };
 }
 
+const noRoom = () => new ShareError("There isn't enough free space on this computer to download this file");
 const FALLBACK_NAME = 'Shared file';
 // Room for " (n)" and the temp prefix inside the 255 bytes a file name may have
 const MAX_NAME_BYTES = 150;
@@ -412,7 +414,7 @@ export function createSharedWithMeService(deps: SharedWithMeDeps): SharedWithMeS
                 // begun, a little too much is counted, never too little
                 const free = await deps.freeBytes(dir);
                 if (!Number.isFinite(free) || size > free - LOCAL_RESERVE_BYTES - bytesToCome) {
-                    throw new ShareError("There isn't enough free space on this computer to download this file");
+                    throw noRoom();
                 }
             } catch (e) {
                 if (e instanceof ShareError) throw e;
@@ -432,7 +434,7 @@ export function createSharedWithMeService(deps: SharedWithMeDeps): SharedWithMeS
             downloading.add(temp);
             try {
                 try {
-                    await deps.fetchFile(node, temp);
+                    await deps.fetchFile(node, temp, undefined, watchRoom(() => deps.freeBytes(dir), LOCAL_RESERVE_BYTES, noRoom));
                     placed = await linkIntoDownloads(dir, temp, name ?? FALLBACK_NAME);
                 } catch (e) {
                     await rm(temp, { force: true }).catch(() => {});

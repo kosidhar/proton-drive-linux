@@ -304,6 +304,66 @@ describe('room for the downloads of the sync (#342)', () => {
         expect(waiting()).toBeNull();
     });
 
+    // #771: a big copy into the drive can take the room an open was given, as can any other app. A film that isn't here
+    // yet, opened with room for it: `slow` holds its download
+    const opening = async () => {
+        const node = d.add('film.mov', 'the film');
+        d.nodes.set(node.uid, { ...node, activeRevision: { ...node.activeRevision!, claimedSize: 200 * MB } });
+        await engine.reconcileNow();
+        expect(await names()).toEqual([]); // No room to keep it here yet
+        disk.free = LOCAL_RESERVE_BYTES + 300 * MB;
+        const slow = held();
+        const open = engine.hydrate('film.mov').then(() => 'opened', (error) => error);
+        await until(() => slow.progress.length === 1);
+        return { slow, open };
+    };
+
+    test('an open the disk fills up under ends with no space left, and leaves nothing (#771)', async () => {
+        const { slow, open } = await opening();
+        slow.progress[0]!(70 * MB); // Room still
+        await Bun.sleep(10);
+        expect(engine.getStatus()).toMatchObject({ diskFull: null });
+        disk.free = LOCAL_RESERVE_BYTES - 1; // The copy filled it
+        slow.progress[0]!(140 * MB);
+        expect(await open).toMatchObject({ code: 'ENOSPC', message: "Not enough room on this computer's disk" });
+        expect(await names()).toEqual([]);
+        expect(engine.roomPromised(statSync(files).dev)).toBe(0);
+        // As an open refused before it began: Home says the disk is almost full, and nothing failed
+        expect(engine.getStatus()).toMatchObject({ diskFull: { refusedAt: now }, lastError: null, activeTransfers: [] });
+        expect(errors()).toEqual([]);
+
+        slow.end();
+        disk.free = LOCAL_RESERVE_BYTES + 300 * MB;
+        await engine.hydrate('film.mov'); // Once there is room, it opens
+        expect(await content('film.mov')).toBe('the film');
+    });
+
+    test('an open goes on while the disk keeps the reserve, or cannot be read (#771)', async () => {
+        const { slow, open } = await opening();
+        disk.free = LOCAL_RESERVE_BYTES;
+        slow.progress[0]!(70 * MB);
+        await Bun.sleep(10);
+        disk.free = null;
+        slow.progress[0]!(140 * MB);
+        await Bun.sleep(10);
+        slow.release();
+        expect(await open).toBe('opened');
+        expect(engine.getStatus()).toMatchObject({ diskFull: null });
+    });
+
+    test('an open that ends as the disk fills up is no refusal (#771)', async () => {
+        const { slow, open } = await opening();
+        let answer!: (bytes: number) => void;
+        (engine as any).options.diskFree = () => new Promise<number>((resolve) => (answer = resolve));
+        slow.progress[0]!(140 * MB);
+        slow.release();
+        expect(await open).toBe('opened');
+        answer(LOCAL_RESERVE_BYTES - 1);
+        await Bun.sleep(10);
+        expect(await content('film.mov')).toBe('the film');
+        expect(engine.getStatus()).toMatchObject({ diskFull: null });
+    });
+
     test('a kept file put back after it was cut short waits, on a disk still nearly full (#329)', async () => {
         d.add('a.txt', 'v'.repeat(500));
         await engine.reconcileNow();
