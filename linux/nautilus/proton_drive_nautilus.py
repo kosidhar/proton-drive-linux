@@ -82,6 +82,12 @@ class GioFolderIcons:
         except GLib.Error:
             pass  # no metadata store (gvfsd-metadata not running): the folder keeps the usual icon
 
+    def show(self, path):
+        """Has Files read a folder again, with the icon stored since it did: the folder is given the owner it has. That
+        changes nothing, but the kernel tells the windows that show it."""
+        st = os.lstat(path)
+        os.chown(path, st.st_uid, st.st_gid, follow_symlinks=False)
+
 
 def read_only(state):
     """Whether a state from /fm/states is of something shared with the user (#648)."""
@@ -711,6 +717,9 @@ class ProtonDriveFiles:
         if os.path.basename(path) == shared:
             if current != SHARED_FOLDER_ICON:
                 self.folder_icons.set(path, SHARED_FOLDER_ICON)
+                # Files read what is stored before it asked here, and would show it only at the next refresh (#801). Off
+                # its thread, as the drive answers it; refused, by an older helper say, the refresh it is.
+                self.run(lambda: self.folder_icons.show(path), lambda _result, _error: None)
         elif current == SHARED_FOLDER_ICON:
             self.folder_icons.set(path, None)
 

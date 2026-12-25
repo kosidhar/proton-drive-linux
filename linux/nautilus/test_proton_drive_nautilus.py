@@ -510,6 +510,14 @@ class FakeIcons:
 
     def __init__(self, icons):
         self.icons = icons
+        self.shown = []  # what Files was told to read again, with the icon it had then
+
+    def show(self, path):
+        self.shown.append((path, self.icons.get(path)))
+        if self.refuses:
+            raise PermissionError(path)
+
+    refuses = False
 
     def get(self, path):
         return self.icons.get(path)
@@ -552,11 +560,34 @@ class SharedFolderIconTest(unittest.TestCase):
             self.show(h, f"{ROOT}/Shared with me", f"{ROOT}/Mine")
             self.assertEqual(icons, {f"{ROOT}/Shared with me": "folder-publicshare"}, look)
 
+    def test_files_reads_the_folder_again_once_its_icon_is_stored(self):
+        # #801: Files read what is stored for the folder before it asked the extension
+        shared = f"{ROOT}/Shared with me"
+        h = Harness(self.states("Shared with me"))
+        for _ in range(3):
+            self.show(h, shared, f"{ROOT}/Mine")
+        self.assertEqual(h.files.folder_icons.shown, [(shared, "folder-publicshare")])  # once: Files has it now
+        self.assertNotIn(threading.current_thread(), h.threads)
+
+        # An icon that was there when Files read the folder needs nothing
+        h = Harness(self.states("Shared with me"), icons={shared: "folder-publicshare"})
+        self.show(h, shared)
+        self.assertEqual(h.files.folder_icons.shown, [])
+
+    def test_a_drive_that_refuses_it_leaves_the_icon_for_the_next_look(self):
+        icons = {}
+        h = Harness(self.states("Shared with me"), icons=icons)
+        h.files.folder_icons.refuses = True
+        self.show(h, f"{ROOT}/Shared with me")
+        self.assertEqual(icons, {f"{ROOT}/Shared with me": "folder-publicshare"})
+        self.assertEqual(h.notes, [])
+
     def test_with_the_folder_hidden_nothing_keeps_its_icon(self):
         icons = {f"{ROOT}/Shared with me": "folder-publicshare"}
         h = Harness(self.states(None), icons=icons)
         self.show(h, f"{ROOT}/Shared with me", f"{ROOT}/Mine")
         self.assertEqual(icons, {})
+        self.assertEqual(h.files.folder_icons.shown, [])  # one of the user's own folders: nothing is done to it
 
 
 class MenuTest(unittest.TestCase):

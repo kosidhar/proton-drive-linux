@@ -2643,14 +2643,16 @@ impl Filesystem for DriveFs {
             return s.reply_after_change(ino, None, &change, reply);
         };
         if s.is_shared_path(&rel) {
+            // The owner it has, given again, changes nothing: the Files extension has Files look at an item again so (#801)
+            let unchanged = mode.is_none() && size.is_none() && atime.is_none() && mtime.is_none();
             // A size (truncate) of a file the owner may change goes through a working copy; times have nothing to keep,
             // and are answered as they are (#635)
-            if !s.shared_editing() || mode.is_some() {
+            if !unchanged && (!s.shared_editing() || mode.is_some()) {
                 return reply.error(Errno::EROFS);
             }
             // Its listing may wait on Proton: never on the kernel's threads (#629)
             return s.on_worker("shared setattr", move |s| {
-                if !s.shared_writable(&rel) {
+                if !unchanged && !s.shared_writable(&rel) {
                     return reply.error(Errno::EROFS);
                 }
                 let Some(size) = size else {
