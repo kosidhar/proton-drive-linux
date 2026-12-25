@@ -454,6 +454,11 @@ def is_within(path: str, top: str) -> bool:
     return path == top or path.startswith(top.rstrip("/") + "/")
 
 
+def folder_entry(states):
+    """What is used of a /fm/states reply, whether it has just come or was kept."""
+    return {"self": states.get("self"), "children": states.get("children") or {}, "sharedFolder": states.get("sharedFolder")}
+
+
 class FolderCache:
     """The states of a folder's items, by its absolute path, least recently used first out."""
 
@@ -472,7 +477,7 @@ class FolderCache:
         return entry
 
     def put(self, folder, states, now):
-        self.entries[folder] = {"self": states.get("self"), "children": states.get("children") or {}, "fetched_at": now}
+        self.entries[folder] = {**folder_entry(states), "fetched_at": now}
         self.entries.move_to_end(folder)
         while len(self.entries) > self.limit:
             self.entries.popitem(last=False)
@@ -667,7 +672,7 @@ class ProtonDriveFiles:
                 for file in files:
                     self.invalidate(file)
                 return
-            entry = {"self": result.get("self"), "children": result.get("children") or {}, "sharedFolder": result.get("sharedFolder")}
+            entry = folder_entry(result)
             if generation == self.generation:
                 self.cache.put(folder, result, self.clock())
             for file in files:
