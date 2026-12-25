@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -2210,7 +2210,10 @@ impl Inotify {
     }
 
     fn watch(&mut self, dir: &Path) {
-        let mask = libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO;
+        self.watch_for(dir, libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO);
+    }
+
+    fn watch_for(&mut self, dir: &Path, mask: u32) {
         let wd = unsafe { libc::inotify_add_watch(self.fd, c_path(dir).as_ptr(), mask) };
         assert!(wd >= 0, "inotify_add_watch {dir:?}: {}", std::io::Error::last_os_error());
         self.watches.push((wd, dir.to_path_buf()));
@@ -2827,6 +2830,35 @@ fn watchers_of_the_shared_folder_hear_a_new_share_and_nothing_can_be_made_there(
     assert_eq!(refused(std::fs::remove_file(dir.join("Notes.protondoc"))), Some(libc::EROFS));
     assert_eq!(refused(std::fs::remove_file(dir.join("a.txt"))), Some(libc::EROFS));
     assert_eq!(refused(std::fs::remove_dir(dir.join("Team"))), Some(libc::EROFS));
+    assert!(!h.backing.join("Shared with me").exists(), "nothing shared reaches the backing store");
+}
+
+// #801: the Files extension has Files read the folder's icon again by giving the folder the owner it has: that changes
+// nothing, so it is allowed, and the kernel tells the windows that show the drive. A change of anything else is refused.
+#[test]
+fn the_shared_folder_keeps_its_owner_when_told_to_and_windows_hear_of_it() {
+    if !enabled() {
+        return;
+    }
+    let mut h = Harness::new();
+    let mut top = folder("Shared with me");
+    top["shared"] = json!(true);
+    h.start_daemon(HashMap::from([("", vec![top]), ("Shared with me", vec![])]));
+    h.mount();
+    let dir = h.mountpoint.join("Shared with me");
+    let before = std::fs::metadata(&dir).unwrap();
+    let mut watch = Inotify::new();
+    watch.watch_for(&h.mountpoint, libc::IN_ATTRIB);
+
+    std::os::unix::fs::chown(&dir, Some(before.uid()), Some(before.gid())).unwrap();
+    assert!(watch.hears(&h.mountpoint, libc::IN_ATTRIB, "Shared with me", Duration::from_secs(5)), "{:?}", watch.heard);
+    let after = std::fs::metadata(&dir).unwrap();
+    assert_eq!((after.uid(), after.gid(), after.mode()), (before.uid(), before.gid(), before.mode()));
+
+    let refused = |result: std::io::Result<()>| result.unwrap_err().raw_os_error();
+    assert_eq!(refused(std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))), Some(libc::EROFS));
+    let now = std::fs::FileTimes::new().set_modified(std::time::SystemTime::now());
+    assert_eq!(refused(std::fs::File::open(&dir).and_then(|d| d.set_times(now))), Some(libc::EROFS));
     assert!(!h.backing.join("Shared with me").exists(), "nothing shared reaches the backing store");
 }
 
