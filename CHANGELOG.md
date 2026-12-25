@@ -25,6 +25,7 @@ pre-release.
 
 ### Fixed
 
+- **Shared with me keeps its icon in Files** when the drive is refreshed. It turned into a plain folder (#798).
 - **Opening a big file no longer fills your disk past the 5 GB Proton Drive keeps free** when something else, such as a
   large copy into the drive, takes the room while it downloads: the download stops, and the app is told there is no space
   left. The same goes for a copy saved from the version history, and for files shared with you (#771).

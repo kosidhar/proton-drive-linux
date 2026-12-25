@@ -545,6 +545,13 @@ class SharedFolderIconTest(unittest.TestCase):
             f"{ROOT}/Mine/x": "folder-publicshare",  # below the top: never touched
         })
 
+    def test_the_icon_stays_when_the_drive_is_refreshed(self):
+        icons = {}
+        h = Harness(self.states("Shared with me"), icons=icons)
+        for look in range(3):  # the first asks the daemon, the others use its reply as kept
+            self.show(h, f"{ROOT}/Shared with me", f"{ROOT}/Mine")
+            self.assertEqual(icons, {f"{ROOT}/Shared with me": "folder-publicshare"}, look)
+
     def test_with_the_folder_hidden_nothing_keeps_its_icon(self):
         icons = {f"{ROOT}/Shared with me": "folder-publicshare"}
         h = Harness(self.states(None), icons=icons)
