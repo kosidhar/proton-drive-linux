@@ -177,7 +177,7 @@ describe('a file that keeps changing as it uploads (#702)', () => {
         }
         expect(seen.uploads).toBeLessThanOrEqual(6);
         expect(engine.getStatus().lastError).toBeNull();
-    });
+    }, 30_000); // 360 passes: 1.5 s, but more than bun's 5 s on a busy computer (#797)
 
     test('freeing up space never takes what it became since the copy that uploaded', async () => {
         await engine.stop();
