@@ -120,7 +120,7 @@ function setup(over: Partial<StreamsDeps> = {}) {
         const bytes = readFileSync(part.path);
         expect(bytes.length).toBe(part.length);
         expect(part.start).toBe(Math.floor(offset / PART_BYTES) * PART_BYTES);
-        expect(bytes.every((b) => b === byteAt(offset, version))).toBe(true);
+        expect(bytes.equals(Buffer.alloc(bytes.length, byteAt(offset, version)))).toBe(true);
         return part;
     };
     return { ...proton, streams, open, read, counted, disk, cacheDir, cached, dir };
