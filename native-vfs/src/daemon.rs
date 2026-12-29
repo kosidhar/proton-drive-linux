@@ -85,6 +85,16 @@ impl DaemonError {
     }
 }
 
+/// What came of asking the daemon what the cloud has in a folder.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Listed {
+    Entries(Vec<Entry>),
+    /// It answered that it can't say (signed out, not a folder, …)
+    Refused,
+    /// It gave no answer: too busy, stuck or gone. That says nothing of what is in the folder (#803)
+    Silent,
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -120,7 +130,7 @@ impl DaemonClient {
     }
 
     #[cfg(test)]
-    fn with_children_timeout(mut self, timeout: Duration) -> Self {
+    pub fn with_children_timeout(mut self, timeout: Duration) -> Self {
         self.children_timeout = timeout;
         self.shared_children_timeout = timeout;
         self
@@ -152,16 +162,24 @@ impl DaemonClient {
         self.children_or_none(rel, false).unwrap_or_default()
     }
 
-    /// The cloud's entries, or None when the daemon can't say: the backing store's entries still show. Once the
-    /// daemon is found stuck, listings skip it for a few seconds, so a hung daemon doesn't cost every lookup the
-    /// whole timeout (a daemon that is gone fails at once, and is asked again next time). A listing in the Shared with
-    /// me folder (`shared`) waits longer, and its slowness may be Proton's: it never makes the others skip the daemon.
-    pub fn children_or_none(&self, rel: &str, shared: bool) -> Option<Vec<Entry>> {
+    #[cfg(test)]
+    fn children_or_none(&self, rel: &str, shared: bool) -> Option<Vec<Entry>> {
+        match self.listed(rel, shared) {
+            Listed::Entries(entries) => Some(entries),
+            Listed::Refused | Listed::Silent => None,
+        }
+    }
+
+    /// The cloud's entries, or why there are none: the backing store's entries still show. Once the daemon is found
+    /// stuck, listings skip it for a few seconds, so a hung daemon doesn't cost every lookup the whole timeout (a daemon
+    /// that is gone fails at once, and is asked again next time). A listing in the Shared with me folder (`shared`)
+    /// waits longer, and its slowness may be Proton's: it never makes the others skip the daemon.
+    pub fn listed(&self, rel: &str, shared: bool) -> Listed {
         if lock(&self.listing_backoff_until).is_some_and(|until| Instant::now() < until) {
-            return None;
+            return Listed::Silent;
         }
         match self.children_within(rel, self.listing_timeout(shared)) {
-            Ok(entries) => Some(entries),
+            Ok(entries) => Listed::Entries(entries),
             Err(err) => {
                 if err.stuck && !shared {
                     *lock(&self.listing_backoff_until) = Some(Instant::now() + LISTING_BACKOFF);
@@ -169,9 +187,9 @@ impl DaemonClient {
                 let mut last = lock(&self.last_logged);
                 if last.is_none_or(|at| at.elapsed() >= LOG_EVERY) {
                     *last = Some(Instant::now());
-                    log!("protondrive-vfs: can't list {rel:?} from the daemon, showing local files only: {}", err.message);
+                    log!("protondrive-vfs: can't list {rel:?} from the daemon, showing what is known here: {}", err.message);
                 }
-                None
+                if err.status.is_some() { Listed::Refused } else { Listed::Silent }
             }
         }
     }
