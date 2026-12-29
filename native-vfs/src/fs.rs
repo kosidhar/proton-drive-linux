@@ -21,7 +21,7 @@ use fuser::{
     ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
 
-use crate::daemon::{DaemonClient, DaemonError, Removal, Space, NOTICE_TIMEOUT};
+use crate::daemon::{DaemonClient, DaemonError, Listed, Removal, Space, NOTICE_TIMEOUT};
 use crate::events::{self, DriveEvent};
 use crate::inodes::{Inodes, ROOT_INO};
 use crate::listing::{self, Entry, Kind, VOLUME_INFO_CONTENT, VOLUME_INFO_NAME};
@@ -87,6 +87,7 @@ impl DriveFs {
             daemon,
             inodes: Mutex::new(Inodes::new()),
             listings: Mutex::new(HashMap::new()),
+            remembered: Mutex::new(Remembered::default()),
             listing_epoch: AtomicU64::new(0),
             fetching: Mutex::new(HashSet::new()),
             fetched: Condvar::new(),
@@ -217,6 +218,8 @@ struct State {
     daemon: DaemonClient,
     inodes: Mutex<Inodes>,
     listings: Mutex<HashMap<PathBuf, CachedListing>>,
+    /// What the daemon last said is in each folder, shown while it gives no answer (#803)
+    remembered: Mutex<Remembered>,
     /// Moves on with every change through the drive: a listing read while one happened isn't kept
     listing_epoch: AtomicU64,
     /// Folders whose listing is being fetched, and the signal that one fetch is done
@@ -402,6 +405,78 @@ struct CachedListing {
 struct Listing {
     entries: Vec<Entry>,
     by_name: HashMap<OsString, usize>,
+}
+
+/// How many entries `Remembered` holds in all, some 100 bytes each.
+const REMEMBERED_ENTRIES: usize = 50_000;
+
+/// What the daemon last said the cloud has in each folder, for while it gives no answer (#803). Without it, a daemon too
+/// busy for a few seconds took everything online-only out of the drive, and apps heard "no such file": deleted.
+#[derive(Default)]
+struct Remembered {
+    /// Each with when it was said, in answers so far
+    folders: HashMap<PathBuf, (u64, Vec<Entry>)>,
+    answers: u64,
+    entries: usize,
+}
+
+impl Remembered {
+    fn get(&self, folder: &Path) -> Option<Vec<Entry>> {
+        self.folders.get(folder).map(|(_, entries)| entries.clone())
+    }
+
+    /// The daemon answered. What was in a folder that is no longer there goes too; past `limit` entries, so do the
+    /// folders heard of longest ago, never this one.
+    fn say(&mut self, folder: &Path, entries: Vec<Entry>, limit: usize) {
+        let gone: Vec<PathBuf> = self.folders.get(folder).map_or(Vec::new(), |(_, before)| {
+            let still: HashSet<&OsStr> = entries.iter().filter(|e| e.kind == Kind::Folder).map(|e| e.name.as_os_str()).collect();
+            let folders = before.iter().filter(|e| e.kind == Kind::Folder && !still.contains(e.name.as_os_str()));
+            folders.map(|e| folder.join(&e.name)).collect()
+        });
+        if !gone.is_empty() {
+            self.drop_folders(|f, _| gone.iter().any(|g| f.starts_with(g)));
+        }
+        self.answers += 1;
+        self.entries += entries.len();
+        if let Some((_, before)) = self.folders.insert(folder.to_path_buf(), (self.answers, entries)) {
+            self.entries -= before.len();
+        }
+        if self.entries > limit {
+            let mut oldest: Vec<(u64, usize)> = self.folders.values().map(|(at, entries)| (*at, entries.len())).collect();
+            oldest.sort_unstable();
+            // To three quarters, so it isn't done again at each answer
+            let (mut left, mut before) = (self.entries, 0);
+            for (at, len) in oldest {
+                if left <= limit / 4 * 3 || at == self.answers {
+                    break;
+                }
+                left -= len;
+                before = at;
+            }
+            self.drop_folders(|_, at| at <= before);
+        }
+    }
+
+    /// The daemon refused to list the folder (signed out, say): what it said before of it, and all under it, goes.
+    fn refuse(&mut self, folder: &Path) {
+        self.drop_folders(|f, _| f.starts_with(folder));
+    }
+
+    /// `path` was renamed or deleted through the drive: it goes from its folder, and so does all under it.
+    fn forget(&mut self, path: &Path) {
+        self.drop_folders(|f, _| f.starts_with(path));
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { return };
+        if let Some((_, entries)) = self.folders.get_mut(parent) {
+            let before = entries.len();
+            entries.retain(|e| e.name != name);
+            self.entries -= before - entries.len();
+        }
+    }
+
+    fn drop_folders(&mut self, gone: impl Fn(&Path, u64) -> bool) {
+        self.folders.retain(|folder, (at, _)| !gone(folder, *at));
+        self.entries = self.folders.values().map(|(_, entries)| entries.len()).sum();
+    }
 }
 
 impl Listing {
@@ -1149,7 +1224,19 @@ impl State {
         let shared = self.is_shared_path(rel);
         let local = if shared { Vec::new() } else { listing::read_local(&self.backing.join(rel)) };
         // A path that isn't UTF-8 can't be asked about, and the cloud has nothing under it anyway
-        let remote = rel.to_str().and_then(|r| self.daemon.children_or_none(r, shared));
+        let remote = match rel.to_str().map(|r| self.daemon.listed(r, shared)) {
+            Some(Listed::Entries(entries)) => {
+                self.remember(rel, &entries, epoch);
+                Some(entries)
+            }
+            Some(Listed::Refused) => {
+                lock(&self.remembered).refuse(rel);
+                None
+            }
+            // No answer says nothing of what is there: what it last said still shows (#803)
+            Some(Listed::Silent) => lock(&self.remembered).get(rel),
+            None => None,
+        };
         if let (true, Some(remote)) = (is_root(rel), &remote) {
             self.note_shared_root(&local, remote);
         }
@@ -1173,6 +1260,15 @@ impl State {
         merged
     }
 
+    /// Keeps what the daemon answered for a folder, unless something changed through the drive since `epoch`: it may
+    /// have been read before that. Checked under the lock, which forget_listings takes after it counts a change.
+    fn remember(&self, rel: &Path, entries: &[Entry], epoch: u64) {
+        let mut remembered = lock(&self.remembered);
+        if self.listing_epoch.load(Ordering::SeqCst) == epoch {
+            remembered.say(rel, entries.to_vec(), REMEMBERED_ENTRIES);
+        }
+    }
+
     /// The folder's last listing, however old, without fetching one.
     fn cached_listing(&self, rel: &Path) -> Option<Arc<Listing>> {
         lock(&self.listings).get(rel).map(|c| c.listing.clone())
@@ -1193,6 +1289,10 @@ impl State {
         self.listing_epoch.fetch_add(1, Ordering::SeqCst);
         lock(&self.listings)
             .retain(|folder, _| !paths.iter().any(|p| folder.starts_with(p) || p.parent() == Some(folder.as_path())));
+        let mut remembered = lock(&self.remembered);
+        for path in paths {
+            remembered.forget(path);
+        }
     }
 
     /// Whether the folder's cached listing has an online-only entry under that name (no fetch: the kernel's lookup
@@ -2107,6 +2207,7 @@ impl State {
             Some(r) => self.daemon.children_within(r, self.listing_timeout(rel))?,
             None => Vec::new(),
         };
+        self.remember(rel, &remote, epoch);
         if is_root(rel) {
             self.note_shared_root(&local, &remote);
         }
@@ -4015,6 +4116,197 @@ mod tests {
         let found: Vec<bool> = lookups.into_iter().map(|t| t.join().unwrap()).collect();
         assert_eq!(found, [true; 4]);
         assert_eq!(g.listings.load(Ordering::SeqCst), 1);
+    }
+
+    // #803: a daemon that answers listings from a map, refuses them, or takes them and says nothing
+    #[derive(Clone, Copy, PartialEq)]
+    enum Says {
+        Answers,
+        Refuses,
+        Nothing,
+    }
+
+    struct Moody {
+        drive: DriveFs,
+        root: PathBuf,
+        says: Arc<Mutex<Says>>,
+        folders: Arc<Mutex<HashMap<String, String>>>,
+    }
+
+    impl Moody {
+        fn new(name: &str) -> Moody {
+            let root = std::env::temp_dir().join(format!("protondrive-vfs-moody-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let (backing, socket) = (root.join("backing"), root.join("d.sock"));
+            std::fs::create_dir_all(&backing).unwrap();
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let says = Arc::new(Mutex::new(Says::Answers));
+            let folders = Arc::new(Mutex::new(HashMap::<String, String>::new()));
+            let (mood, listed) = (says.clone(), folders.clone());
+            std::thread::spawn(move || {
+                let mut held = Vec::new();
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { return };
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = head.split("path=").nth(1).and_then(|r| r.split(' ').next()).unwrap_or("");
+                    let path = path.replace("%20", " ").replace("%2F", "/");
+                    let mood = *mood.lock().unwrap();
+                    let (status, body) = match mood {
+                        Says::Nothing => {
+                            held.push(stream);
+                            continue;
+                        }
+                        Says::Refuses => ("400 Bad Request", r#"{"error":"Not signed in","code":"EIO"}"#.to_string()),
+                        Says::Answers => {
+                            let entries = listed.lock().unwrap().get(&path).cloned().unwrap_or_default();
+                            ("200 OK", format!(r#"{{"entries":[{entries}]}}"#))
+                        }
+                    };
+                    let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                }
+            });
+            let daemon = DaemonClient::new(socket).with_children_timeout(Duration::from_millis(150));
+            let drive = DriveFs::with_room(&backing, daemon, None, recording().0).unwrap();
+            let moody = Moody { drive, root, says, folders };
+            moody.holds("", &[("Docs", "folder", false), ("film.mp4", "file", false), ("Shared with me", "folder", true)]);
+            moody.holds("Docs", &[("a.txt", "file", false), ("b.txt", "file", false)]);
+            moody
+        }
+
+        fn holds(&self, folder: &str, entries: &[(&str, &str, bool)]) {
+            let rows = entries.iter().map(|(name, kind, shared)| {
+                format!(r#"{{"name":"{name}","type":"{kind}","size":1,"mtimeMs":0,"shared":{shared}}}"#)
+            });
+            self.folders.lock().unwrap().insert(folder.to_string(), rows.collect::<Vec<_>>().join(","));
+        }
+
+        /// From here on the daemon does this, and the drive asks it again rather than use a listing a second old.
+        fn now(&self, says: Says) {
+            *self.says.lock().unwrap() = says;
+            lock(&self.drive.state.listings).clear();
+        }
+
+        fn names(&self, folder: &str) -> Vec<String> {
+            let listing = self.drive.state.listing(Path::new(folder));
+            let mut names: Vec<String> = listing.entries.iter().map(|e| e.name.to_string_lossy().to_string()).collect();
+            names.retain(|n| n != listing::VOLUME_INFO_NAME);
+            names.sort();
+            names
+        }
+
+        fn has(&self, path: &str) -> bool {
+            self.drive.state.resolve(Path::new(path)).is_some()
+        }
+    }
+
+    impl Drop for Moody {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn a_daemon_too_busy_to_answer_takes_nothing_out_of_the_drive() {
+        let m = Moody::new("busy");
+        assert_eq!(m.names(""), ["Docs", "Shared with me", "film.mp4"]);
+        assert_eq!(m.names("Docs"), ["a.txt", "b.txt"]);
+        assert!(m.names("Shared with me").is_empty());
+        m.now(Says::Nothing);
+        std::fs::write(m.root.join("backing/new.txt"), b"made here meanwhile").unwrap();
+        assert_eq!(m.names(""), ["Docs", "Shared with me", "film.mp4", "new.txt"]);
+        assert!(m.has("Shared with me") && m.has("film.mp4") && m.has("Docs/a.txt"));
+        assert!(!m.has("nothing.txt"));
+        assert!(m.drive.state.is_shared_path(Path::new("Shared with me/x")), "still the shared folder, never the user's own");
+        assert_eq!(m.names("Docs"), ["a.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn what_the_daemon_says_next_replaces_what_it_said_before() {
+        let m = Moody::new("next");
+        m.names("");
+        m.names("Docs");
+        m.holds("", &[("film.mp4", "file", false)]); // Docs went, in the cloud
+        m.now(Says::Answers);
+        assert_eq!(m.names(""), ["film.mp4"]);
+        m.now(Says::Nothing);
+        assert_eq!(m.names(""), ["film.mp4"]);
+        assert!(m.names("Docs").is_empty(), "nothing is known of a folder that went");
+    }
+
+    #[test]
+    fn what_was_deleted_or_moved_through_the_drive_doesnt_come_back() {
+        let m = Moody::new("deleted");
+        m.names("");
+        m.names("Docs");
+        m.now(Says::Nothing);
+        m.drive.state.removed(Path::new("film.mp4"));
+        m.drive.state.moved(Path::new("Docs/a.txt"), Path::new("Docs/c.txt"));
+        assert_eq!(m.names(""), ["Docs", "Shared with me"]);
+        assert_eq!(m.names("Docs"), ["b.txt"]);
+        m.drive.state.removed(Path::new("Docs"));
+        assert_eq!(m.names(""), ["Shared with me"]);
+        assert!(m.names("Docs").is_empty());
+    }
+
+    #[test]
+    fn a_refusal_is_an_answer() {
+        let m = Moody::new("refused");
+        m.names("");
+        m.now(Says::Refuses);
+        assert!(m.names("").is_empty(), "signed out, say: nothing older is shown");
+        m.now(Says::Nothing);
+        assert!(m.names("").is_empty());
+    }
+
+    #[test]
+    fn a_refusal_of_one_folder_leaves_its_name_in_the_one_above() {
+        let m = Moody::new("refused-one"); // Proton couldn't be asked, say
+        m.names("");
+        m.now(Says::Refuses);
+        m.names("Shared with me");
+        m.now(Says::Nothing);
+        assert_eq!(m.names(""), ["Docs", "Shared with me", "film.mp4"]);
+    }
+
+    #[test]
+    fn a_folder_never_listed_shows_what_is_here() {
+        let m = Moody::new("never");
+        m.now(Says::Nothing);
+        std::fs::write(m.root.join("backing/here.txt"), b"here").unwrap();
+        assert_eq!(m.names(""), ["here.txt"]);
+        assert!(!m.has("film.mp4"));
+    }
+
+    #[test]
+    fn what_is_remembered_stays_within_its_limit_the_newest_kept() {
+        let entries = |n: usize| -> Vec<Entry> {
+            let entry = |i: usize| Entry {
+                name: format!("{i}").into(),
+                kind: Kind::File,
+                size: 0,
+                mtime: UNIX_EPOCH,
+                local: false,
+                placeholder: None,
+                shared: false,
+                writable: false,
+            };
+            (0..n).map(entry).collect()
+        };
+        let mut r = Remembered::default();
+        for i in 0..10 {
+            r.say(Path::new(&format!("f{i}")), entries(10), 100);
+        }
+        assert_eq!((r.entries, r.folders.len()), (100, 10));
+        r.say(Path::new("f0"), entries(10), 100); // heard of again: the newest now, and counted once
+        assert_eq!(r.entries, 100);
+        r.say(Path::new("new"), entries(10), 100);
+        assert_eq!(r.entries, 70);
+        assert!(r.get(Path::new("f0")).is_some() && r.get(Path::new("new")).is_some());
+        assert!(r.get(Path::new("f1")).is_none() && r.get(Path::new("f4")).is_none() && r.get(Path::new("f5")).is_some());
+        r.say(Path::new("big"), entries(500), 100);
+        assert_eq!((r.entries, r.folders.len()), (500, 1), "one folder over the limit is kept, alone");
     }
 
     #[test]

@@ -72,6 +72,8 @@ struct Fake {
     delete_delay: Duration,
     /// When true, GET /vfs/children returns 500 to simulate a transient daemon error (#408)
     fail_children: AtomicBool,
+    /// Listings get no answer for longer than the helper waits (#803)
+    silent: AtomicBool,
     /// Open GET /fm/events subscribers; each receives NDJSON lines to send as HTTP chunks (#408)
     events: Mutex<Vec<mpsc::Sender<String>>>,
     /// Folders whose listing takes this long, as one of the Shared with me folder fetched live from Proton (#629)
@@ -103,6 +105,7 @@ impl Fake {
             space: Value::Null,
             delete_delay: Duration::ZERO,
             fail_children: AtomicBool::new(false),
+            silent: AtomicBool::new(false),
             events: Mutex::new(Vec::new()),
             slow_listings: HashMap::new(),
             streams: Mutex::new(HashMap::new()),
@@ -328,6 +331,9 @@ fn serve(mut stream: UnixStream, backing: &Path, mountpoint: &Path, fake: &Fake,
     let (status, reply) = match (method, target.split_once('?')) {
         ("GET", Some(("/vfs/children", query))) => {
             calls.children.fetch_add(1, Ordering::SeqCst);
+            if fake.silent.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_secs(4));
+            }
             if fake.fail_children.load(Ordering::SeqCst) {
                 (500, json!({ "error": "Daemon busy" }))
             } else {
@@ -1056,6 +1062,28 @@ fn without_the_daemon_local_entries_keep_working() {
     assert_eq!(ls(&h.mountpoint), [".xdg-volume-info", "local.txt"]);
     assert_eq!(run(Command::new("cat").arg(h.path("local.txt"))).stdout, b"local");
     assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+}
+
+// #803: opening Shared with me while the daemon was too busy to answer for 3 s said that the folder was deleted
+#[test]
+fn a_daemon_too_busy_to_answer_takes_nothing_online_only_out_of_the_drive() {
+    if !enabled() {
+        return;
+    }
+    let mut h = Harness::new();
+    let shared = json!({ "name": "Shared with me", "type": "folder", "size": 0, "mtimeMs": 0, "shared": true });
+    h.start_daemon(HashMap::from([("", vec![shared, folder("Docs"), file("film.mp4", 9)]), ("Docs", vec![file("a.txt", 5)])]));
+    h.mount();
+    let all = [".xdg-volume-info", "Docs", "Shared with me", "film.mp4"];
+    assert_eq!(ls(&h.mountpoint), all);
+    assert_eq!(ls(&h.path("Docs")), ["a.txt"]);
+
+    h.daemon().fake.silent.store(true, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(1100)); // past what the helper and the kernel keep
+    assert!(ls(&h.path("Shared with me")).is_empty(), "it opens");
+    assert_eq!(ls(&h.mountpoint), all);
+    assert_eq!(ls(&h.path("Docs")), ["a.txt"]);
+    assert_eq!(std::fs::metadata(h.path("film.mp4")).unwrap().len(), 9);
 }
 
 // Final review M-1: with no daemon, every listing logs that it shows local files only; with stderr unwritable (a full
