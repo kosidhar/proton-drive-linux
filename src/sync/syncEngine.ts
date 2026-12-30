@@ -6,7 +6,6 @@ import path from 'node:path';
 
 import {
     AbortError,
-    ConnectionError,
     type DriveEvent,
     DriveEventType,
     type Logger,
@@ -42,7 +41,7 @@ import { type CloudChangeWatch, watchCloudChanges } from './cloudChanges';
 import { StateEvents } from './stateEvents';
 import { PIN_ROOT_ON_FIRST_SYNC } from './availabilityMigration';
 import { createLocalConflictCopy, formatConflictFileName, formatNotFullyWrittenName, formatVersionCopyName } from './conflictResolver';
-import { isTransient, permanentRefusal, unmappedApiCode } from './remoteErrors';
+import { cantReach, isTransient, lostConnection, permanentRefusal, unmappedApiCode } from './remoteErrors';
 import { type CloudVersion, cloudChangedSince, type PastVersion, RecentOwnChanges } from './ownChanges';
 import { homeTrash, type MoveToDesktopTrash } from './desktopTrash';
 import { BACKING_DIR, BACKING_DIR_MOVING, storageProblem } from './backingStorage';
@@ -130,6 +129,8 @@ const MAX_REPLAY_BACKOFF_MS = 60 * 60_000;
 const RMDIR_LISTINGS = 2;
 // An item that keeps failing in sync passes is tried again after 1 minute, doubling each time, up to this (#18)
 const MAX_ITEM_BACKOFF_MS = 60 * 60_000;
+// What a pass that found no connection says (#806)
+const UNREACHABLE = "Can't reach Proton Drive. Syncing goes on once you are back online";
 // A local file that changed uploads only once it has stayed as it is (size and times) this long, so that a copy that
 // stalls (a slow disk, a network share, a paused cp) doesn't upload half a file (#51). One seen changing again waits
 // twice as long each time, up to SETTLE_MAX_QUIET_MS.
@@ -2287,6 +2288,7 @@ export class ProtonDriveSyncEngine {
             }
 
             this.lastSyncAt = Date.now();
+            this.loggedFailures.delete('/');
             for (const [relPath, waiting] of this.waitingForRoom) {
                 if (waiting.pass !== this.reconcilePasses) {
                     this.forgetWaitingForRoom(relPath); // This pass had nothing to download there
@@ -2313,17 +2315,19 @@ export class ProtonDriveSyncEngine {
                 this.holdBackup(error.message, false); // Said already (see getRootFolder)
                 return;
             }
-            const msg = error instanceof Error ? error.message : String(error);
+            const offline = cantReach(error);
+            const msg = offline ? UNREACHABLE : error instanceof Error ? error.message : String(error);
             // A mismatch known is what the user needs to hear of, not that the pass couldn't reach Proton Drive (#35)
             this.lastError = this.accountMismatch?.message ?? msg;
             this.currentAction = null;
             this.state = 'error';
             this.logger.error('Reconcile failed', error);
-            this.stateDb.logActivity({
-                action: 'error',
-                localRelPath: '/',
-                details: `Sync error: ${msg}`,
-            });
+            // Offline for hours, each pass ends so: said once, until one gets through (#806)
+            if (offline) {
+                this.logFailureOnce('/', msg, `Sync error: ${msg}`);
+            } else {
+                this.stateDb.logActivity({ action: 'error', localRelPath: '/', details: `Sync error: ${msg}` });
+            }
         } finally {
             this.reconcileRunning = false;
             this.exitSkippedNamesBatch();
@@ -6844,7 +6848,7 @@ export class ProtonDriveSyncEngine {
         sendDesktopNotification({
             title: `Couldn't open ${name}`,
             body:
-                cause instanceof ConnectionError || cause instanceof AbortError
+                lostConnection(cause) || cause instanceof AbortError
                     ? `${name} can't be downloaded while Proton Drive is unreachable. Try again once you are back online.`
                     : `${name} could not be downloaded: ${message}`,
             urgency: 'normal',
@@ -10892,7 +10896,10 @@ export class ProtonDriveSyncEngine {
             this.failingItems.delete(relPath);
             return; // Written to as it uploaded: no failure, it waits to settle again (see noteChangedAsUploaded)
         }
-        if (isTransient(error) && !permanentRefusal(error) && !unmappedApiCode(error)) {
+        // A connection lost midway may be of this item alone (a big upload that is cut each time, say): it ends no pass, or
+        // nothing after the item would ever sync
+        const itsOwn = lostConnection(error) && !cantReach(error);
+        if (isTransient(error) && !itsOwn && !permanentRefusal(error) && !unmappedApiCode(error)) {
             throw error;
         }
         const message = messageOf(error);

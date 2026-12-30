@@ -1,9 +1,10 @@
 import path from 'node:path';
 
-import { ConnectionError, NodeEntity, NodeType, ProtonDriveClient, ValidationError } from '@protontech/drive-sdk';
+import { NodeEntity, NodeType, ProtonDriveClient, ValidationError } from '@protontech/drive-sdk';
 import { ProtonDrivePhotosClient } from '@protontech/drive-sdk/protonDrivePhotosClient';
 import { ProtonDrivePublicLinkClient } from '@protontech/drive-sdk/protonDrivePublicLinkClient';
 
+import { lostConnection } from '../sync/remoteErrors';
 import type { Manager } from './events/manager';
 import { getName } from './node';
 
@@ -407,12 +408,12 @@ export async function loadSharedWithMe(
     try {
         for await (const n of sdk.iterateNodes(uids)) take(n);
     } catch (e) {
-        if (e instanceof ConnectionError) throw e;
+        if (lostConnection(e)) throw e;
         for (const uid of uids.filter((u) => !seen.has(u))) {
             try {
                 for await (const n of sdk.iterateNodes([uid])) take(n);
             } catch (e2) {
-                if (e2 instanceof ConnectionError) throw e2;
+                if (lostConnection(e2)) throw e2;
             }
             if (!seen.has(uid)) onSkip?.(uid);
         }

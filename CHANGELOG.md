@@ -32,6 +32,9 @@ pre-release.
 - **A folder that couldn't sync for a while is no longer said to have failed for good.** After some time without a
   connection, Home could go on saying "Needs attention: 25 files in ~/Documents couldn't sync" though all of it was synced.
   The mark now goes once the folder syncs again (#805).
+- **What you rename, move or delete in the drive while offline is no longer undone** after ten tries when the computer
+  can't look up Proton Drive's address at all, as with no network or on a Wi-Fi's sign-in page. It waits for the connection,
+  however long that takes. The sync no longer blames each folder in turn either: it says that it can't reach Proton Drive (#806).
 - **Opening a big file no longer fills your disk past the 5 GB Proton Drive keeps free** when something else, such as a
   large copy into the drive, takes the room while it downloads: the download stops, and the app is told there is no space
   left. The same goes for a copy saved from the version history, and for files shared with you (#771).

@@ -17,6 +17,7 @@ describe('a folder marked as failed', () => {
     let engine: ProtonDriveSyncEngine;
     let d: ReturnType<typeof makeMockDrive>;
     let fails: Set<string>;
+    let why: () => Error;
     const at = (rel: string) => path.join(files, rel);
     const makeEngine = () => new ProtonDriveSyncEngine(d.sdk, d.eventsManager, { isLoggedIn: () => true }, stateDb, d.logger as never, uploadAtOnce);
     const status = (rel: string) => stateDb.getItemByPath(rel)?.syncStatus;
@@ -33,12 +34,13 @@ describe('a folder marked as failed', () => {
         stateDb.updateSettings({ syncDir: files, notificationsEnabled: false });
         d = makeMockDrive();
         fails = new Set();
+        why = () => new Error('this folder answers with nonsense');
         const sdk = d.sdk as any;
         const real = sdk.iterateFolderChildren;
         sdk.iterateFolderChildren = (folder: any, ...rest: unknown[]) => {
             const uid = typeof folder === 'string' ? folder : folder.uid;
             const node = d.nodes.get(uid);
-            if (node && fails.has(d.nameOf(node) as string)) throw new Error('this folder answers with nonsense');
+            if (node && fails.has(d.nameOf(node) as string)) throw why();
             return real(folder, ...rest);
         };
         engine = makeEngine();
@@ -74,6 +76,34 @@ describe('a folder marked as failed', () => {
         await engine.reconcileNow();
         expect(failed()).toBe(0);
         expect(d.calls.trashed).toEqual([]);
+    });
+
+    // #806: each folder was blamed in turn, a minute or more for each
+    test('a pass that finds no connection ends there: no folder is blamed for it', async () => {
+        const lookup = () => Object.assign(new TypeError('getaddrinfo EAI_AGAIN drive-api.proton.me'), { code: 'EAI_AGAIN', syscall: 'getaddrinfo' });
+        fails = new Set(['Trips', 'Work']);
+        why = lookup;
+        await engine.reconcileNow();
+        expect([status('Trips'), status('Work'), failed()]).toEqual(['synced', 'synced', 0]);
+        expect(engine.getStatus()).toMatchObject({ state: 'error', lastError: "Can't reach Proton Drive. Syncing goes on once you are back online" });
+        expect(stateDb.listActivity(100).filter((entry) => entry.action === 'error')).toHaveLength(1);
+
+        // Still away: said once, not at each try
+        await engine.reconcileNow();
+        await engine.reconcileNow();
+        expect(stateDb.listActivity(100).filter((entry) => entry.action === 'error')).toHaveLength(1);
+
+        fails = new Set();
+        await engine.reconcileNow();
+        expect(engine.getStatus()).toMatchObject({ state: 'idle', lastError: null });
+    });
+
+    test('one whose connection is lost midway is marked, and the pass goes on', async () => {
+        fails = new Set(['Trips']);
+        why = () => Object.assign(new TypeError('ECONNRESET: closed unexpectedly'), { code: 'ECONNRESET' });
+        await writeFile(at('Work/new.txt'), 'new');
+        await engine.reconcileNow();
+        expect([status('Trips'), status('Work/new.txt'), failed()]).toEqual(['error', 'synced', 1]);
     });
 
     test("a file's mark isn't its folder's to clear", async () => {
