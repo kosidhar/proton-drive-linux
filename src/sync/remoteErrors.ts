@@ -16,6 +16,8 @@ export function isTransient(error: unknown): boolean {
 // Nothing could be reached: no name found, no route, nobody there, or somebody else (a Wi-Fi's sign-in page answers with
 // a certificate of its own)
 const NOTHING_REACHED = new Set([
+    'ConnectionRefused', // Bun's own names, for some of its failures
+    'FailedToOpenSocket',
     'ENOTFOUND',
     'EAI_AGAIN',
     'ENODATA',
@@ -36,7 +38,7 @@ const NOTHING_REACHED = new Set([
     'ERR_TLS_CERT_ALTNAME_INVALID',
 ]);
 // Reached, then lost: it may be of that one request, such as a big upload that something on the way cuts each time
-const LOST_MIDWAY = new Set(['ECONNRESET', 'ECONNABORTED', 'EPIPE', 'ETIMEDOUT']);
+const LOST_MIDWAY = new Set(['ConnectionClosed', 'ConnectionReset', 'ConnectionTimeout', 'ECONNRESET', 'ECONNABORTED', 'EPIPE', 'ETIMEDOUT']);
 
 const fetchFailedWith = (error: unknown, codes: ReadonlySet<string>): boolean =>
     error instanceof TypeError && codes.has(String((error as { code?: unknown }).code));

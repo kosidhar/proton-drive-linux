@@ -70,6 +70,7 @@ describe('how Proton Drive errors are told apart', () => {
             expect([permanentRefusal(error), unmappedApiCode(error)]).toEqual([false, false]);
         }
         expect(cantReach(new ConnectionError('offline'))).toBe(true);
+        expect(cantReach(Object.assign(new TypeError('Was there a typo in the url or port?'), { code: 'FailedToOpenSocket' }))).toBe(true);
     });
 
     test('a connection lost midway, or no answer in time: transient, but it may be of that one request', async () => {

@@ -2322,10 +2322,11 @@ export class ProtonDriveSyncEngine {
             this.currentAction = null;
             this.state = 'error';
             this.logger.error('Reconcile failed', error);
-            // Offline for hours, each pass ends so: said once, until one gets through (#806)
+            // Offline for hours, each pass ends so: said once, until one ends otherwise (#806)
             if (offline) {
                 this.logFailureOnce('/', msg, `Sync error: ${msg}`);
             } else {
+                this.loggedFailures.delete('/');
                 this.stateDb.logActivity({ action: 'error', localRelPath: '/', details: `Sync error: ${msg}` });
             }
         } finally {

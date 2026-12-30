@@ -3,6 +3,8 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
+import { ServerError } from '@protontech/drive-sdk';
+
 import { ProtonDriveSyncEngine } from '../src/sync/syncEngine';
 import { SyncStateDatabase } from '../src/sync/syncStateDb';
 import { uploadAtOnce } from './helpers/engineOptions';
@@ -92,6 +94,13 @@ describe('a folder marked as failed', () => {
         await engine.reconcileNow();
         await engine.reconcileNow();
         expect(stateDb.listActivity(100).filter((entry) => entry.action === 'error')).toHaveLength(1);
+
+        // Back, with trouble of another kind, then away again: that is news
+        why = () => new ServerError('Proton Drive is having a bad day');
+        await engine.reconcileNow();
+        why = lookup;
+        await engine.reconcileNow();
+        expect(stateDb.listActivity(100).filter((entry) => entry.action === 'error')).toHaveLength(3);
 
         fails = new Set();
         await engine.reconcileNow();
