@@ -10612,7 +10612,8 @@ export class ProtonDriveSyncEngine {
             }
         }
 
-        const subFoldersToRecurse: Array<{ node: NodeEntity; relPath: string; newlyCreated: boolean }> = [];
+        // marked: its record says it failed, in an earlier pass or before a restart
+        const subFoldersToRecurse: Array<{ node: NodeEntity; relPath: string; newlyCreated: boolean; marked: boolean }> = [];
         // New files being downloaded alongside each other, all done before what comes after them in this folder, and
         // before the pass is over, however it ends: none is left running after it. Each one's failure is recorded on its
         // own; the first that would end the pass (offline, a 5xx, a rate limit: see itemFailed) is kept here, no other
@@ -10721,7 +10722,8 @@ export class ProtonDriveSyncEngine {
                         // Keep newly created folders marked syncing until their subtree has been scanned and uploaded (#53)
                         this.markPendingUpload(relPath);
                     }
-                    subFoldersToRecurse.push({ node: resolvedFolderNode, relPath, newlyCreated }); // Its failure is forgotten once listed
+                    const marked = dbRecord?.type === 'folder' && dbRecord.syncStatus === 'error';
+                    subFoldersToRecurse.push({ node: resolvedFolderNode, relPath, newlyCreated, marked }); // Its failure is forgotten once listed
                     continue;
                 }
                 this.forgetFailure(relPath);
@@ -10793,6 +10795,11 @@ export class ProtonDriveSyncEngine {
                         }
                     }
                     this.forgetFailure(sub.relPath);
+                    if (sub.marked) {
+                        // Nothing else writes the record of a folder that is in both places, so it would stay marked for
+                        // good (#805). What is in it has records, and marks, of its own
+                        this.stateDb.setItemStatus(sub.relPath, 'synced');
+                    }
                 } finally {
                     if (fetched) {
                         fetched.cancelled = true; // Not asked for now, if its turn hasn't come yet

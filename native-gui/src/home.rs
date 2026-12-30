@@ -526,11 +526,12 @@ pub const CONFLICT_CHOICES: [ConflictChoice; 3] = [
     },
 ];
 
+/// Files and folders: the count is of both (#805)
 pub fn failed_items_text(n: u64) -> String {
     if n == 1 {
-        "1 file couldn't sync".to_string()
+        "1 item couldn't sync".to_string()
     } else {
-        format!("{n} files couldn't sync")
+        format!("{n} items couldn't sync")
     }
 }
 
@@ -2270,8 +2271,8 @@ mod tests {
 
     #[test]
     fn failed_items_in_plain_words() {
-        assert_eq!(failed_items_text(1), "1 file couldn't sync");
-        assert_eq!(failed_items_text(4), "4 files couldn't sync");
+        assert_eq!(failed_items_text(1), "1 item couldn't sync");
+        assert_eq!(failed_items_text(4), "4 items couldn't sync");
     }
 
     #[test]
