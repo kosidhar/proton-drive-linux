@@ -8364,7 +8364,7 @@ mod tests {
         });
         assert!(h.text_at("Needs attention").is_some());
         assert!(h.text_at("2 problems need you").is_some());
-        assert!(h.text_at("3 files couldn't sync").is_some());
+        assert!(h.text_at("3 items couldn't sync").is_some());
         assert!(h.text_at("Proton Drive couldn't be reached").is_some());
     }
 
@@ -13298,7 +13298,7 @@ mod tests {
         assert!(h.text_at("Up to date").is_some(), "Music's own state");
         assert!(h.text_at("/data/Photos isn't syncing").is_some());
         assert!(h.text_at("Its disk isn't connected.").is_some());
-        assert!(h.text_at("2 files in /data/Work couldn't sync").is_some());
+        assert!(h.text_at("2 items in /data/Work couldn't sync").is_some());
         assert_eq!(h.app.attention.len(), 3);
         // Nothing moves: the problems are what the headline says
         h.app.status.backups.as_mut().unwrap()[0] = backups::BackupFolder { path: "/data/Documents".into(), state: "idle".into(), ..Default::default() };
@@ -13427,7 +13427,7 @@ mod tests {
         assert_eq!(h.text_at_all("Needs attention").len(), 3);
         assert!(h.text_at("1 item is missing from /data/Docs. Home asks what to do.").is_some());
         assert!(h.text_at("Its disk isn't connected.").is_some());
-        assert!(h.text_at("2 files in /data/Work couldn't sync").is_some());
+        assert!(h.text_at("2 items in /data/Work couldn't sync").is_some());
         assert!(h.text_at("Up to date").is_some());
     }
 

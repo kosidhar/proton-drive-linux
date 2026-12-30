@@ -147,7 +147,7 @@ pub fn folder_state(folder: &BackupFolder) -> (String, Tone) {
 }
 
 pub fn failed_text(path: &str, n: u64) -> String {
-    let what = if n == 1 { "1 file".to_string() } else { format!("{n} files") };
+    let what = if n == 1 { "1 item".to_string() } else { format!("{n} items") };
     format!("{what} in {} couldn't sync", shown_folder(path))
 }
 

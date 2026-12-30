@@ -29,6 +29,9 @@ pre-release.
   folder at first, and again after a refresh (#798, #801).
 - **Online-only files and Shared with me no longer disappear for a few seconds on a very busy computer.** Files could say
   that Shared with me "could not be found. Perhaps it has recently been deleted" when nothing was (#803).
+- **A folder that couldn't sync for a while is no longer said to have failed for good.** After some time without a
+  connection, Home could go on saying "Needs attention: 25 files in ~/Documents couldn't sync" though all of it was synced.
+  The mark now goes once the folder syncs again (#805).
 - **Opening a big file no longer fills your disk past the 5 GB Proton Drive keeps free** when something else, such as a
   large copy into the drive, takes the room while it downloads: the download stops, and the app is told there is no space
   left. The same goes for a copy saved from the version history, and for files shared with you (#771).
