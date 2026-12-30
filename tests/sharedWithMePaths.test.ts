@@ -12,7 +12,7 @@ const file = (uid: string, name: string, parentUid: string) =>
 
 // A fake SDK holding what is shared with the user. Only the uid iterators exist: the deprecated
 // iterateSharedNodesWithMe is absent, so calling it fails the test.
-function makePaths(opts: { shared: NodeEntity[]; children?: Record<string, NodeEntity[]>; unloadable?: string[]; extraUids?: string[] }) {
+function makePaths(opts: { shared: NodeEntity[]; children?: Record<string, NodeEntity[]>; unloadable?: string[]; extraUids?: string[]; offline?: boolean }) {
     const byUid = new Map(opts.shared.map((n) => [n.uid, n]));
     const unloadable = new Set(opts.unloadable ?? []);
     const sdk = {
@@ -20,6 +20,7 @@ function makePaths(opts: { shared: NodeEntity[]; children?: Record<string, NodeE
             for (const u of [...byUid.keys(), ...unloadable, ...(opts.extraUids ?? [])]) yield u;
         },
         async *iterateNodes(uids: string[]) {
+            if (opts.offline) throw Object.assign(new TypeError('getaddrinfo EAI_AGAIN drive-api.proton.me'), { code: 'EAI_AGAIN' });
             for (const u of uids) {
                 if (unloadable.has(u)) throw new Error(`cannot decrypt ${u}`);
                 const n = byUid.get(u);
@@ -47,6 +48,14 @@ describe('/shared-with-me paths', () => {
         const items = await paths.listSharedWithMe((uid) => skipped.push(uid));
         expect(items.map((n) => n.uid)).toEqual(['v~a']);
         expect(skipped).toEqual(['v~bad']);
+    });
+
+    // #806: each was skipped as if it couldn't be read, and nothing seemed to be shared
+    test('a connection lost while they load is a failure, never an empty list', async () => {
+        const paths = makePaths({ shared: [folder('v~a', 'Alpha')], offline: true });
+        const skipped: string[] = [];
+        await expect(paths.listSharedWithMe((uid) => skipped.push(uid))).rejects.toThrow('EAI_AGAIN');
+        expect(skipped).toEqual([]);
     });
 
     test('a node the SDK reports missing is skipped and reported', async () => {

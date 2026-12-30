@@ -7725,6 +7725,24 @@ describe('Proton Drive Ubuntu Sync Suite', () => {
                 });
             }
 
+            // #806: what fetch throws offline, which the SDK passes on as it is, counted as a failure of the change itself
+            for (const [kind, error] of [
+                ['a failed name lookup', () => Object.assign(new TypeError('getaddrinfo EAI_AGAIN drive-api.proton.me'), { code: 'EAI_AGAIN' })],
+                ['a connection lost midway', () => Object.assign(new TypeError('ECONNRESET: closed unexpectedly'), { code: 'ECONNRESET' })],
+            ] as const) {
+                test(`${kind} never gives a change up, however often it is tried`, async () => {
+                    let offline = true;
+                    const d = await refusing(() => (offline ? error() : new Error('not asked again')));
+                    for (let i = 0; i < 30; i++) {
+                        await d.engine.replayRemoteOps();
+                    }
+                    expect(d.journal().map((op) => (op.kind === 'trash' ? op.path : op.toPath))).toEqual(['Docs/a2.txt', 'Docs/b2.txt']);
+                    expect(d.engine.remoteIndex.getByPath('Docs/a2.txt')?.uid).toBe('vol~Docs/a.txt');
+                    expect(activity().filter((a) => a.includes('given up on'))).toEqual([]);
+                    offline = false;
+                });
+            }
+
             // An API code outside the 2xxx family may be what a 5xx outage or an expired session answers with (the SDK
             // keeps no HTTP status with it): only a day of failing gives it up
             describe('refused with an API code outside the 2xxx family, which a server outage can answer with', () => {

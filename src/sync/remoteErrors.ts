@@ -7,8 +7,53 @@ import { AbortError, ConnectionError, RateLimitedError, ServerError } from '@pro
 
 // The network or the server, which a later try may get past (a rate limit is a ServerError too)
 export function isTransient(error: unknown): boolean {
-    return error instanceof ConnectionError || error instanceof AbortError || error instanceof ServerError;
+    return lostConnection(error) || error instanceof AbortError || error instanceof ServerError;
 }
+
+// The SDK passes on what fetch threw as it is, and Bun's is a plain TypeError with a code (#806). Only those: a file or
+// disk of this computer can fail with some of the same codes, and a mistake in the code is a TypeError too, without one
+// of these.
+// Nothing could be reached: no name found, no route, nobody there, or somebody else (a Wi-Fi's sign-in page answers with
+// a certificate of its own)
+const NOTHING_REACHED = new Set([
+    'ConnectionRefused', // Bun's own names, for some of its failures
+    'FailedToOpenSocket',
+    'ENOTFOUND',
+    'EAI_AGAIN',
+    'ENODATA',
+    'ESERVFAIL',
+    'ECONNREFUSED',
+    'ENETDOWN',
+    'ENETUNREACH',
+    'EHOSTDOWN',
+    'EHOSTUNREACH',
+    'EPROTO',
+    'DEPTH_ZERO_SELF_SIGNED_CERT',
+    'SELF_SIGNED_CERT_IN_CHAIN',
+    'UNABLE_TO_GET_ISSUER_CERT',
+    'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+    'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+    'CERT_HAS_EXPIRED',
+    'CERT_NOT_YET_VALID',
+    'ERR_TLS_CERT_ALTNAME_INVALID',
+]);
+// Reached, then lost: it may be of that one request, such as a big upload that something on the way cuts each time
+const LOST_MIDWAY = new Set(['ConnectionClosed', 'ConnectionReset', 'ConnectionTimeout', 'ECONNRESET', 'ECONNABORTED', 'EPIPE', 'ETIMEDOUT']);
+
+const fetchFailedWith = (error: unknown, codes: ReadonlySet<string>): boolean =>
+    error instanceof TypeError && codes.has(String((error as { code?: unknown }).code));
+
+// No connection to Proton Drive at all: every request fails alike until it is back
+export function cantReach(error: unknown): boolean {
+    return error instanceof ConnectionError || nameOfError(error) === 'OfflineError' || fetchFailedWith(error, NOTHING_REACHED);
+}
+
+// That, or a connection lost midway, or no answer in time (ky's TimeoutError, once the SDK's own retries are spent)
+export function lostConnection(error: unknown): boolean {
+    return cantReach(error) || ['TimeoutError', 'NetworkError'].includes(nameOfError(error)) || fetchFailedWith(error, LOST_MIDWAY);
+}
+
+const nameOfError = (error: unknown): string => (error instanceof Error ? error.name : '');
 
 // A refusal of this one request that no later try gets past: an HTTP 4xx other than 401 (an expired session), 408 (a
 // timeout) or 429 (a rate limit), or an API code of the 2xxx validation family (the SDK maps the 2xxx codes it knows to
