@@ -4,7 +4,7 @@ import path from 'node:path';
 import { type SearchServiceProvider, ValidationError } from '@protontech/drive-sdk';
 import { LogLevel } from '@protontech/drive-sdk/telemetry';
 
-const APP_DIR_NAME = 'proton-drive-ubuntu';
+import { dataFolder, type DataParents } from './dataFolders';
 
 export enum CredentialsStoreType {
     Keychain = 'keychain',
@@ -111,21 +111,24 @@ function accountUrlFromBaseUrl(baseUrl: string): string {
     return baseUrl.endsWith('.black') ? 'account.proton.black' : 'account.proton.me';
 }
 
-function defaultDataDirs(): Pick<Config, 'cacheDir' | 'appDir' | 'logDir'> {
+/** The XDG folders the app keeps its own folders in; null when PROTON_DRIVE_CACHE_DIR names one folder for them all. */
+export function dataParents(): DataParents | null {
+    if (process.env.PROTON_DRIVE_CACHE_DIR) return null;
     const home = homedir();
-    const override = process.env.PROTON_DRIVE_CACHE_DIR;
-    if (override) {
+    return {
+        cache: process.env.XDG_CACHE_HOME || path.join(home, '.cache'),
+        data: process.env.XDG_DATA_HOME || path.join(home, '.local', 'share'),
+        state: process.env.XDG_STATE_HOME || path.join(home, '.local', 'state'),
+    };
+}
+
+function defaultDataDirs(): Pick<Config, 'cacheDir' | 'appDir' | 'logDir'> {
+    const parents = dataParents();
+    if (parents === null) {
+        const override = process.env.PROTON_DRIVE_CACHE_DIR!;
         return { cacheDir: override, appDir: override, logDir: override };
     }
-
-    const xdgCache = process.env.XDG_CACHE_HOME || path.join(home, '.cache');
-    const xdgData = process.env.XDG_DATA_HOME || path.join(home, '.local', 'share');
-    const xdgState = process.env.XDG_STATE_HOME || path.join(home, '.local', 'state');
-    return {
-        cacheDir: path.join(xdgCache, APP_DIR_NAME),
-        appDir: path.join(xdgData, APP_DIR_NAME),
-        logDir: path.join(xdgState, APP_DIR_NAME),
-    };
+    return { cacheDir: dataFolder(parents.cache), appDir: dataFolder(parents.data), logDir: dataFolder(parents.state) };
 }
 
 function parseCredentialsStore(value: string | undefined): CredentialsStoreType {

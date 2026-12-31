@@ -3,6 +3,7 @@ import { statfs } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
+import { daemonRunning } from '../cli/daemonProbe';
 import { syncLoginEntry } from '../linux/autostart';
 import { ensureSystemTrayIndicator, getSystemdServiceStatus, sendDesktopNotification } from '../linux/notifications';
 import {
@@ -19,6 +20,7 @@ import {
     sessionFields,
     THIRD_PARTY_DISCLOSURE,
 } from '../sdk';
+import { dataParents } from '../sdk/config';
 import { migrateExcludedFolders } from '../sync/availabilityMigration';
 import { checkStorage } from '../sync/backingStorage';
 import { copyingMove } from '../sync/layoutMigration';
@@ -30,6 +32,7 @@ import { NodeWithSameNameExistsValidationError, RevisionState, type Logger, type
 import { BackupFolders } from './backupFolders';
 import { defaultControlSocketPath, startControlServer } from './controlServer';
 import { controlServerOptions } from './controlWiring';
+import { followDataFolder, renameDataFolders } from './dataFolderRename';
 import { resolveDownloadsDir } from './downloadsDir';
 import { DriveController } from './driveController';
 import { pauseRoute } from './pauseRoute';
@@ -104,6 +107,13 @@ export async function startSyncDaemon(options: {
     const port = options.port ?? DEFAULT_DAEMON_PORT;
     const host = options.host ?? DEFAULT_DAEMON_HOST;
 
+    // Before anything in them is opened (#809)
+    const parents = dataParents();
+    const renames = parents === null
+        ? []
+        : await renameDataFolders(parents, () =>
+              daemonRunning({ socketPath: defaultControlSocketPath(), statusUrl: `http://${host}:${port}/api/status` }));
+
     const runtime = await initSdkRuntime({
         appVersion: DEFAULT_APP_VERSION,
         sdkVersion: DEFAULT_SDK_VERSION,
@@ -116,6 +126,8 @@ export async function startSyncDaemon(options: {
     const appDir = runtime.config.appDir;
     const stateDbPath = path.join(appDir, 'ubuntu-sync-state.sqlite');
     const stateDb = new SyncStateDatabase(stateDbPath);
+    for (const line of renames) runtime.logger.info(line);
+    followDataFolder(stateDb, appDir);
 
     const defaultBackingDir = backingDirFor(appDir);
     const syncLogger = wireSyncLogging(runtime, stateDb);

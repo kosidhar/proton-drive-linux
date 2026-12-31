@@ -138,7 +138,7 @@ rm -f ~/.local/share/applications/io.github.kosidhar.ProtonDrive.OpenDoc.desktop
    ~/.local/share/nautilus-python/extensions/kosidhar_protondrive_nautilus.py \
    ~/.local/share/nemo-python/extensions/proton_drive_nemo.py \
    ~/.local/share/icons/hicolor/scalable/emblems/emblem-protondrive-*.svg \
-   ~/.local/share/proton-drive-ubuntu/appimage \
+   ~/.local/share/proton-drive-linux/appimage \
    ~/.local/lib/qt6/plugins/kf6/overlayicon/protondrive_overlay.so \
    ~/.local/lib/qt5/plugins/kf5/overlayicon/protondrive_overlay.so
 # Dolphin's login script, unless you've edited its first line
@@ -175,7 +175,7 @@ Dolphin's sync status icons on Plasma 5 and 6. After `--system`, Dolphin shows t
 1. Open **Proton Drive** from your app menu. It starts the background service.
 2. Sign in. Proton's sign-in page opens in your browser, so the app never sees your password. Your session is kept in
    the system keyring, or, where there's no keyring, in a file in the app's data folder
-   (`~/.local/share/proton-drive-ubuntu/auth-session.json`) that only you can read. Anything running as you can read
+   (`~/.local/share/proton-drive-linux/auth-session.json`) that only you can read. Anything running as you can read
    that file too, so a keyring is better: install GNOME Keyring or KWallet (or any Secret Service provider) and sign in
    again. The app tells you when it's using the file: Settings > Account shows a line about it, `protondrive auth
    login` and `protondrive auth status` say where the session is, and the log has a warning.
@@ -212,8 +212,9 @@ uninstall leaves them there. An older version, which knows nothing of that folde
    or `./install.sh --uninstall` for the tarball.
 
 Your files in `~/ProtonDrive` and in Proton Drive are left alone. So is the app's own data: the sync database and
-caches, in `~/.local/share/proton-drive-ubuntu`, and its logs, in `~/.local/state/proton-drive-ubuntu`. Delete those
-folders yourself if you won't install it again.
+caches, in `~/.local/share/proton-drive-linux`, and its logs, in `~/.local/state/proton-drive-linux`. Delete those
+folders yourself if you won't install it again. Up to 0.3.0 they were called `proton-drive-ubuntu`: the first start of a
+newer version renames them, and leaves links at the old names for an older version installed again.
 
 ## Building the packages yourself
 

@@ -11,13 +11,18 @@ export XDG_DATA_DIRS="${HERE}/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/s
 # script that lets Dolphin find it) and the Nemo and Nautilus extensions all point at this
 # AppImage, and are offered once: a packaged or `install.sh --user` install (its `protondrive` on
 # the host) is left alone, and what an earlier run wrote is taken back. What this run writes is
-# listed after the first line of the record `proton-drive-ubuntu/appimage`, and only a listed file
+# listed after the first line of the record `proton-drive-linux/appimage`, and only a listed file
 # is ever replaced or removed. The record is also how the extensions find the AppImage, because
 # Files and Nemo don't have $APPIMAGE. Uses $data, $share, $q and $t of integrate.
 integrate_file_managers() {
   case "$data" in *'
 '*) return 0 ;; esac
-  rec="$data/proton-drive-ubuntu/appimage"
+  rec="$data/proton-drive-linux/appimage"
+  # The data folder's old name, until the service has renamed it and left a link there (#809)
+  old="$data/proton-drive-ubuntu"
+  if [ -d "$old" ] || [ -L "$old" ]; then
+    [ "$(readlink "$old")" = proton-drive-linux ] || rec="$old/appimage"
+  fi
   host="${PROTONDRIVE_HOST_ROOT:-}" # a test hook: a fake root for the host's /usr
   kio=kio/servicemenus/protondrive.desktop
   km="$data/$kio"

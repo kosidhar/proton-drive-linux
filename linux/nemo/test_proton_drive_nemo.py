@@ -609,8 +609,8 @@ class AppImageTest(unittest.TestCase):
         self.dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.dir, True)
         self.data = os.path.join(self.dir, "data")
-        os.makedirs(os.path.join(self.data, "proton-drive-ubuntu"))
-        self.record = os.path.join(self.data, "proton-drive-ubuntu", "appimage")
+        os.makedirs(os.path.join(self.data, "proton-drive-linux"))
+        self.record = os.path.join(self.data, "proton-drive-linux", "appimage")
         env = mock.patch.dict(os.environ, {"XDG_DATA_HOME": self.data})
         env.start()
         self.addCleanup(env.stop)
@@ -625,6 +625,16 @@ class AppImageTest(unittest.TestCase):
     @staticmethod
     def reset_cache():
         ext._gone_cache = (float("-inf"), False)
+
+    def test_the_record_is_in_the_folder_the_app_uses(self):
+        # The old folder until the service has renamed it, then a link to the new one (#809)
+        old = os.path.join(self.data, "proton-drive-ubuntu")
+        self.assertEqual(ext._appimage_record(), self.record)
+        os.symlink("proton-drive-linux", old)
+        self.assertEqual(ext._appimage_record(), self.record)
+        os.unlink(old)
+        os.makedirs(old)
+        self.assertEqual(ext._appimage_record(), os.path.join(old, "appimage"))
 
     def test_the_answer_is_kept_for_a_few_seconds_then_asked_again(self):
         self.installed(False)

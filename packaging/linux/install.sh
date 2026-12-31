@@ -50,7 +50,8 @@ else
 fi
 
 # Where the app keeps its data (src/sdk/config.ts): $PROTON_DRIVE_CACHE_DIR, else $XDG_DATA_HOME (or ~/.local/share)
-# /proton-drive-ubuntu; under sudo, the invoking user's
+# /proton-drive-linux; under sudo, the invoking user's. Its old name, until the service has renamed it and left a link
+# there (#809, src/sdk/dataFolders.ts)
 proton_app_dir() {
   if [ -n "${PROTON_DRIVE_CACHE_DIR:-}" ]; then
     echo "$PROTON_DRIVE_CACHE_DIR"
@@ -61,7 +62,13 @@ proton_app_dir() {
     home="$(getent passwd "$SUDO_USER" | cut -d: -f6)"
     data=""
   fi
-  echo "${data:-$home/.local/share}/proton-drive-ubuntu"
+  data="${data:-$home/.local/share}"
+  local old="$data/proton-drive-ubuntu"
+  if { [ -d "$old" ] || [ -L "$old" ]; } && [ "$(readlink "$old")" != proton-drive-linux ]; then
+    echo "$old"
+  else
+    echo "$data/proton-drive-linux"
+  fi
 }
 
 # Where the virtual drive keeps the files when another folder than the app's own was chosen (#685), one folder per line:

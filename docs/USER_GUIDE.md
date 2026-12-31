@@ -179,7 +179,7 @@ the app reads them. Jumping to the middle fetches the middle.
   gives a read error, but whether the file as a whole is as it was uploaded isn't checked.
 - **Changing it** downloads it in full first.
 - **If the connection drops,** the app gets a read error, and can read on once you are back online.
-- The parts are kept in `~/.local/share/proton-drive-ubuntu/stream-cache/`: at most 2 GB, less when the disk is nearly
+- The parts are kept in `~/.local/share/proton-drive-linux/stream-cache/`: at most 2 GB, less when the disk is nearly
   full, and none after you sign out or Proton Drive restarts.
 
 ## Apps that download many files
@@ -218,7 +218,7 @@ Files downloads more than 20 files in a minute, for example a code indexer or `r
   trash, never deletes it for good, and a notification says so; the sharer can restore it from there. That needs a
   connection, and isn't possible for the items at the top of the folder, or while a save of it waits to upload. Nothing
   there can be kept on this device, freed or hidden. Opened files are
-  kept in `~/.local/share/proton-drive-ubuntu/shared-cache/`, never in your own files, until you sign out or don't
+  kept in `~/.local/share/proton-drive-linux/shared-cache/`, never in your own files, until you sign out or don't
   open them for 30 days; Files and Dolphin mark which are downloaded, as they do yours. Docs and Sheets open in the
   browser, as yours do. On the page, an item's **⋯** menu has **Show in Files**, which opens the folder with the item
   selected. To hide the folder, turn off **Show Shared with me in the drive** in Settings; that also removes the files
@@ -258,7 +258,8 @@ it back.
 ## The virtual drive and the plain folder
 
 With the virtual drive, `~/ProtonDrive` is a FUSE view of your files. The `protondrive-vfs` helper, installed next
-to `protondrive`, serves that view. By default, downloads go to `~/.local/share/proton-drive-ubuntu/files`.
+to `protondrive`, serves that view. By default, downloads go to `~/.local/share/proton-drive-linux/files`
+(`proton-drive-ubuntu` up to 0.3.0; a newer version renames it).
 
 Proton Drive is set up as an ordinary folder, with every file downloaded, when:
 - FUSE isn't available: no `/dev/fuse`, no `fusermount3`, or no helper;
