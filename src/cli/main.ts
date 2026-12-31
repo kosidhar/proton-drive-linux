@@ -33,6 +33,7 @@ import { runVersionsCommand } from './versionsCommands';
 import type { AvailabilityAction } from '../sync/syncEngine';
 import { controlSocketDirProblem, daemonRunning, MOVING_FILES_MESSAGE, pendingMoveMarker, syncPassError } from './daemonProbe';
 import { defaultControlSocketPath } from '../daemon/controlServer';
+import { followDataFolder } from '../daemon/dataFolderRename';
 import { migrateExcludedFolders } from '../sync/availabilityMigration';
 import { forgetSharedCache } from '../daemon/sharedDrive';
 import { forgetStreamCache } from '../daemon/streams';
@@ -125,6 +126,7 @@ export function createStandaloneSyncEngine(
 ): ProtonDriveSyncEngine {
     const unavailable = storageProblem(stateDb);
     if (unavailable) throw new Error(unavailable);
+    followDataFolder(stateDb, runtime.config.appDir);
     const syncLogger = wireSyncLogging(runtime, stateDb);
     return new ProtonDriveSyncEngine(
         runtime.sdk,

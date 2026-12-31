@@ -1602,7 +1602,7 @@ fn fake_drive_status(name: &str, move_kind: Option<&str>, sync_dir: &str, home: 
         Some("layout") => Some(DriveMove {
             kind: "layout".into(),
             from: sync_dir.into(),
-            to: format!("{home}/.local/share/proton-drive-ubuntu/files"),
+            to: format!("{home}/.local/share/proton-drive-linux/files"),
             error: Some("No space left on device".into()),
             actions: vec!["finish".into(), "move-back".into()],
         }),
@@ -10974,7 +10974,7 @@ mod tests {
         assert!(h.text_rect_starting("Your session is saved").is_none());
         // A file: the line shows, once
         h.app.status.session_storage = Some("file".into());
-        h.app.status.session_path = Some("/home/u/.local/share/proton-drive-ubuntu/auth-session.json".into());
+        h.app.status.session_path = Some("/home/u/.local/share/proton-drive-linux/auth-session.json".into());
         h.frames(3);
         assert_eq!(h.text_rects_all(NOTE).len(), 1);
         // Signed out: the session is gone, so the line is too
@@ -14453,11 +14453,11 @@ mod tests {
 
         // Back to the app's own folder, without typing it; not offered while it is the one in use
         assert!(h.text_at("Use the usual folder").is_none());
-        h.app.status.default_backing_dir = Some("/home/u/.local/share/proton-drive-ubuntu/files".into());
+        h.app.status.default_backing_dir = Some("/home/u/.local/share/proton-drive-linux/files".into());
         h.click(h.text_at("Change…").unwrap());
         h.click(h.text_at("Use the usual folder").expect("a way back"));
         h.click(h.text_at("Move").unwrap());
-        assert_eq!(h.sent(), vec![r#"save {"backingDir":"/home/u/.local/share/proton-drive-ubuntu/files"}"#.to_string()]);
+        assert_eq!(h.sent(), vec![r#"save {"backingDir":"/home/u/.local/share/proton-drive-linux/files"}"#.to_string()]);
         h.event(WorkerEvent::SettingsSaved {
             seq: h.app.settings_seq,
             keys: vec!["backingDir".into()],
@@ -16433,7 +16433,7 @@ mod tests {
         assert_eq!((relocation.kind.as_str(), relocation.from.as_str()), ("relocation", "/home/u/ProtonDrive"));
         assert_eq!(relocation.actions, vec!["move-back".to_string(), "retry".to_string()]);
         let layout = fake("mounted", Some("layout")).unwrap().0.drive_move.unwrap();
-        assert_eq!((layout.kind.as_str(), layout.to.as_str()), ("layout", "/home/u/.local/share/proton-drive-ubuntu/files"));
+        assert_eq!((layout.kind.as_str(), layout.to.as_str()), ("layout", "/home/u/.local/share/proton-drive-linux/files"));
         assert_eq!(layout.actions, vec!["finish".to_string(), "move-back".to_string()]);
         assert_eq!(fake("mounted", Some("sideways")), None);
     }

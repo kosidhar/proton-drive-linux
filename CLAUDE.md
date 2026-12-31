@@ -53,7 +53,7 @@ Only when the owner asks, or as the last step of finished work they expect to us
    `activeTransfers`, and `filesMissing` null, and no folder in `backups` is `"syncing"`.
 2. **Back up the sync database first,** with SQLite's backup (not `cp`), named after the commit being installed:
    ```bash
-   D=~/.local/share/proton-drive-ubuntu
+   D=~/.local/share/proton-drive-linux
    python3 -c "import sqlite3,sys; s=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro', uri=True); d=sqlite3.connect(sys.argv[2]); s.backup(d); d.close()" \
      $D/ubuntu-sync-state.sqlite $D/ubuntu-sync-state.pre-$(git rev-parse --short HEAD).sqlite
    ```

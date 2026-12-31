@@ -276,7 +276,7 @@ export const FILES_HOLD = 'filesHold';
 
 // Meta key for the local root as the last sync pass began, and which folder it was, as JSON { root, id }: one replaced
 // while the app wasn't running is known too (see folderReplaced)
-const PASS_ROOT = 'passRoot';
+export const PASS_ROOT = 'passRoot';
 
 // What the user can do about the files missing from the folder, besides waiting for them (POST /sync/files-missing):
 // delete them from Proton Drive too (confirmFilesMissingDeleted), or keep them there, online-only

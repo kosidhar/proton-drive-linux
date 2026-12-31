@@ -19,6 +19,10 @@ pre-release.
 
 ### Changed
 
+- **The app's own folders are called `proton-drive-linux`,** no longer `proton-drive-ubuntu`. They hold the sync records,
+  the downloaded files, the cache and the logs. The first start renames them where they are: nothing is copied or
+  downloaded again, and a link stays at the old name (#809).
+
 - **Backing up other folders has a page of its own:** **Backups**, in the app's left bar, with each folder and how it is,
   what is wrong when one needs you, **Open in Files**, **Remove…**, **Add a folder…** and this computer's name. It was a card
   in Settings, which now has a button to the page, as each folder on Home does (#780).

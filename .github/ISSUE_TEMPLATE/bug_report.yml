@@ -83,6 +83,7 @@ body:
     attributes:
       label: Logs
       description: |
-        Copy the lines from around when it happened. The service's log is `~/.local/state/proton-drive-ubuntu/proton-drive.log`.
-        For the virtual drive, also `~/.local/share/proton-drive-ubuntu/vfs.log`. Logs can include file names: remove anything you don't want public.
+        Copy the lines from around when it happened. The service's log is `~/.local/state/proton-drive-linux/proton-drive.log`
+        (up to version 0.3.0, the folder is `proton-drive-ubuntu`).
+        For the virtual drive, also `~/.local/share/proton-drive-linux/vfs.log`. Logs can include file names: remove anything you don't want public.
       render: text

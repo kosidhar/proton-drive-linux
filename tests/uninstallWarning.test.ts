@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -70,4 +70,34 @@ test('a move of them that stopped is told of with both folders', () => {
     expect(said).toContain(path.join(home, 'disk'));
     expect(said).toMatch(/move/);
     expect(said).not.toContain('move them by hand');
+});
+
+// The folder is found where the app keeps it: the old name until the service has renamed it (#809)
+for (const [what, name, link] of [
+    ['the new name', 'proton-drive-linux', false],
+    ['the new name, with a link left at the old one', 'proton-drive-linux', true],
+    ['the old name, not renamed yet', 'proton-drive-ubuntu', false],
+] as const) {
+    test(`an uninstall finds the store under ${what}`, () => {
+        const home = mkdtempSync(path.join(os.tmpdir(), 'pd-uninstall-'));
+        homes.push(home);
+        const share = path.join(home, '.local', 'share');
+        mkdirSync(path.join(share, name, 'files'), { recursive: true });
+        writeFileSync(path.join(share, name, 'files', 'a.txt'), 'a');
+        if (link) symlinkSync('proton-drive-linux', path.join(share, 'proton-drive-ubuntu'));
+        const r = Bun.spawnSync(['bash', INSTALL_SH, '--user', '--uninstall'], { env: { HOME: home, PATH: '/usr/bin:/bin' } });
+        expect(r.exitCode).toBe(0);
+        expect(r.stdout.toString() + r.stderr.toString()).toContain(`${path.join(share, name, 'files')}\n`);
+    });
+}
+
+test('an uninstall goes by the new name once the records are there, whatever is at the old one', () => {
+    const home = mkdtempSync(path.join(os.tmpdir(), 'pd-uninstall-'));
+    homes.push(home);
+    const share = path.join(home, '.local', 'share');
+    for (const name of ['proton-drive-linux', 'proton-drive-ubuntu']) mkdirSync(path.join(share, name, 'files'), { recursive: true });
+    writeFileSync(path.join(share, 'proton-drive-linux', 'files', 'a.txt'), 'a');
+    new SyncStateDatabase(path.join(share, 'proton-drive-linux', 'ubuntu-sync-state.sqlite')).close();
+    const r = Bun.spawnSync(['bash', INSTALL_SH, '--user', '--uninstall'], { env: { HOME: home, PATH: '/usr/bin:/bin' } });
+    expect(r.stdout.toString() + r.stderr.toString()).toContain(`${path.join(share, 'proton-drive-linux', 'files')}\n`);
 });

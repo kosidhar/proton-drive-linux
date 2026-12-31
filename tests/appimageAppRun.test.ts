@@ -170,7 +170,7 @@ const desktopPath = (env: Env) => path.join(env.data, `applications/${APP_ID}.Op
 const mimePath = (env: Env) => path.join(env.data, `mime/packages/${APP_ID}.xml`);
 const iconPath = (env: Env, k: string) =>
     path.join(env.data, `icons/hicolor/scalable/mimetypes/application-vnd.proton.${k}.svg`);
-const recordPath = (env: Env) => path.join(env.data, 'proton-drive-ubuntu/appimage');
+const recordPath = (env: Env) => path.join(env.data, 'proton-drive-linux/appimage');
 const isExec = (f: string) => (statSync(f).mode & 0o111) !== 0;
 /** Pretends the host has nautilus-python and/or nemo-python installed. */
 function withBindings(env: Env, ...which: ('nautilus' | 'nemo')[]): void {
@@ -493,6 +493,31 @@ describe('AppImage AppRun', () => {
             expect(existsSync(desktopPath(env))).toBe(true);
         });
     }
+
+    test('(j2) the record goes in the folder the app uses: the old one until the service has renamed it (#809)', () => {
+        const old = (env: Env) => path.join(env.data, 'proton-drive-ubuntu');
+        // Not renamed yet: a folder at the new name would keep the service from renaming the old one
+        const before = fakeAppDir();
+        withBindings(before, 'nautilus');
+        mkdirSync(old(before), { recursive: true });
+        run(before, [], { APPIMAGE: appImage() });
+        expect(existsSync(path.join(old(before), 'appimage'))).toBe(true);
+        expect(existsSync(path.dirname(recordPath(before)))).toBe(false);
+        // Renamed, with a link at the old name
+        const after = fakeAppDir();
+        withBindings(after, 'nautilus');
+        mkdirSync(path.dirname(recordPath(after)), { recursive: true });
+        symlinkSync('proton-drive-linux', old(after));
+        run(after, [], { APPIMAGE: appImage() });
+        expect(existsSync(recordPath(after))).toBe(true);
+        // The records are at the new name: what is at the old one since isn't the app's folder
+        rmSync(recordPath(after));
+        rmSync(old(after));
+        mkdirSync(old(after));
+        writeFileSync(path.join(path.dirname(recordPath(after)), 'ubuntu-sync-state.sqlite'), '');
+        run(after, [], { APPIMAGE: appImage() });
+        expect(existsSync(recordPath(after))).toBe(true);
+    });
 
     test('(k2) a packaged copy of one piece blocks only that piece', () => {
         const env = fakeAppDir();

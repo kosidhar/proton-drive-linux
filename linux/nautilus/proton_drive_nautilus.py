@@ -102,7 +102,15 @@ def _data_home():
 
 
 def _appimage_record():
-    return os.path.join(_data_home(), "proton-drive-ubuntu", "appimage")
+    # The data folder's old name, until the service has renamed it and left a link there (#809)
+    old = os.path.join(_data_home(), "proton-drive-ubuntu")
+    new = os.path.join(_data_home(), "proton-drive-linux")
+    try:
+        renamed = os.readlink(old) == "proton-drive-linux"
+    except OSError:
+        renamed = not os.path.isdir(old)
+    renamed = renamed or os.path.exists(os.path.join(new, "ubuntu-sync-state.sqlite"))
+    return os.path.join(new if renamed else old, "appimage")
 
 
 def recorded_appimage():

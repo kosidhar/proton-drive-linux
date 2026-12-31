@@ -47,25 +47,20 @@ function occurrences(pattern: RegExp, allowed: (file: string, line: string) => b
     return found;
 }
 
-// proton-drive-ubuntu is only ever the data folder. Each entry says why.
-const DATA_FOLDER_ALLOWED: Array<[file: string, line: RegExp, why: string]> = [
-    ['scripts/demo-daemon.ts', /defaultBackingDir: '\/home\/user\/\.local\/share\/proton-drive-ubuntu\/files'/, 'the data folder, in made-up data'],
-    ['src/sdk/config.ts', /^const APP_DIR_NAME = 'proton-drive-ubuntu';/, 'the data folder name'],
-    ['native-gui/src/main.rs', /\.local\/share\/proton-drive-ubuntu/, 'the data folder, in the layout move and its test'],
-    ['packaging/linux/install.sh', /^# \/proton-drive-ubuntu; under sudo, the invoking user's$/, 'proton_app_dir: the data folder (comment)'],
-    ['packaging/linux/install.sh', /^  echo "\$\{data:-\$home\/\.local\/share\}\/proton-drive-ubuntu"$/, 'proton_app_dir: the data folder (echo)'],
-    ['packaging/linux/appimage/AppRun', /proton-drive-ubuntu\/appimage/, 'the AppImage record in the data folder (#554)'],
-    ['linux/nemo/proton_drive_nemo.py', /"proton-drive-ubuntu", "appimage"/, 'the AppImage record in the data folder (#554)'],
-    ['linux/nautilus/proton_drive_nautilus.py', /"proton-drive-ubuntu", "appimage"/, 'the AppImage record in the data folder (#554)'],
+// proton-drive-ubuntu is only ever the data folder's old name (#809). Each entry says why.
+const OLD_DATA_FOLDER_ALLOWED: Array<[file: string, line: RegExp, why: string]> = [
+    ['src/sdk/dataFolders.ts', /^export const OLD_DATA_FOLDER = 'proton-drive-ubuntu';$/, 'the name it is renamed from'],
+    ['packaging/linux/install.sh', /^  local old="\$data\/proton-drive-ubuntu"$/, 'proton_app_dir: in use until it is renamed'],
+    ['packaging/linux/appimage/AppRun', /^  old="\$data\/proton-drive-ubuntu"$/, 'the AppImage record, until it is renamed'],
+    ['linux/nemo/proton_drive_nemo.py', /^    old = os\.path\.join\(_data_home\(\), "proton-drive-ubuntu"\)$/, 'the AppImage record, until it is renamed'],
+    ['linux/nautilus/proton_drive_nautilus.py', /^    old = os\.path\.join\(_data_home\(\), "proton-drive-ubuntu"\)$/, 'the AppImage record, until it is renamed'],
     ['linux/nemo/test_proton_drive_nemo.py', /"proton-drive-ubuntu"/, 'its test'],
     ['linux/nautilus/test_proton_drive_nautilus.py', /"proton-drive-ubuntu"/, 'its test'],
-    ['tests/appimageAppRun.test.ts', /proton-drive-ubuntu\/appimage/, 'its test'],
-    ['docs/INSTALL.md', /proton-drive-ubuntu\/appimage/, 'removing the AppImage record'],
-    ['docs/USER_GUIDE.md', /~\/\.local\/share\/proton-drive-ubuntu\/files/, 'the data folder, where the store lives'],
-    ['docs/INSTALL.md', /^caches, in `~\/\.local\/share\/proton-drive-ubuntu`, and its logs, in `~\/\.local\/state\/proton-drive-ubuntu`\. Delete those$/, 'the data folders, which an uninstall leaves'],
-    ['CLAUDE.md', /^   D=~\/\.local\/share\/proton-drive-ubuntu$/, "the data folder, in the owner's-laptop install steps (backing up the sync database)"],
-    ['.github/ISSUE_TEMPLATE/bug_report.yml', /`~\/\.local\/state\/proton-drive-ubuntu\/proton-drive\.log`/, "the service's log, in the data folders, for bug reports"],
-    ['.github/ISSUE_TEMPLATE/bug_report.yml', /`~\/\.local\/share\/proton-drive-ubuntu\/vfs\.log`/, "the drive helper's log, in the data folder, for bug reports"],
+    ['tests/appimageAppRun.test.ts', /'proton-drive-ubuntu'/, 'its test'],
+    ['tests/uninstallWarning.test.ts', /'proton-drive-ubuntu'/, "the installer's test"],
+    ['tests/dataFolders.test.ts', /'proton-drive-ubuntu'/, "the rename's test"],
+    ['.github/ISSUE_TEMPLATE/bug_report.yml', /up to version 0\.3\.0, the folder is `proton-drive-ubuntu`/, 'where the log of an older version is'],
+    ['CHANGELOG.md', /no longer `proton-drive-ubuntu`/, 'the change itself'],
 ];
 
 describe('names after #413', () => {
@@ -85,16 +80,17 @@ describe('names after #413', () => {
         expect(occurrences(/ch\.proton\.drive|ch_proton/, () => false)).toEqual([]);
     });
 
-    test('proton-drive-ubuntu appears only as the data folder', () => {
+    test('proton-drive-ubuntu appears only as the old name of the data folder', () => {
         const found = occurrences(/proton-drive-ubuntu/, (file, line) =>
-            DATA_FOLDER_ALLOWED.some(([f, re]) => f === file && re.test(line)),
+            OLD_DATA_FOLDER_ALLOWED.some(([f, re]) => f === file && re.test(line)),
         );
         expect(found).toEqual([]);
     });
 
     test('what must not change is unchanged', () => {
-        const config = readFileSync(path.join(ROOT, 'src/sdk/config.ts'), 'utf8');
-        expect(config).toContain("const APP_DIR_NAME = 'proton-drive-ubuntu';");
+        // Another name would need another rename of every install's folders (#809)
+        const folders = readFileSync(path.join(ROOT, 'src/sdk/dataFolders.ts'), 'utf8');
+        expect(folders).toContain("export const DATA_FOLDER = 'proton-drive-linux';");
         const fileOps = readFileSync(path.join(ROOT, 'src/sdk/fileOps.ts'), 'utf8');
         expect(fileOps).toContain("process.env.PROTON_DRIVE_APP_VERSION || 'external-drive-ubuntu_sync@0.1.0-alpha'");
         expect(fileOps).toContain("export const DEFAULT_CLIENT_UID_PREFIX = 'ubuntu-sync';");
