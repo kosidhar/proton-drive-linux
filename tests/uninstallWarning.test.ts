@@ -90,3 +90,14 @@ for (const [what, name, link] of [
         expect(r.stdout.toString() + r.stderr.toString()).toContain(`${path.join(share, name, 'files')}\n`);
     });
 }
+
+test('an uninstall goes by the new name once the records are there, whatever is at the old one', () => {
+    const home = mkdtempSync(path.join(os.tmpdir(), 'pd-uninstall-'));
+    homes.push(home);
+    const share = path.join(home, '.local', 'share');
+    for (const name of ['proton-drive-linux', 'proton-drive-ubuntu']) mkdirSync(path.join(share, name, 'files'), { recursive: true });
+    writeFileSync(path.join(share, 'proton-drive-linux', 'files', 'a.txt'), 'a');
+    new SyncStateDatabase(path.join(share, 'proton-drive-linux', 'ubuntu-sync-state.sqlite')).close();
+    const r = Bun.spawnSync(['bash', INSTALL_SH, '--user', '--uninstall'], { env: { HOME: home, PATH: '/usr/bin:/bin' } });
+    expect(r.stdout.toString() + r.stderr.toString()).toContain(`${path.join(share, 'proton-drive-linux', 'files')}\n`);
+});

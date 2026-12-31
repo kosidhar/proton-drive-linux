@@ -510,6 +510,13 @@ describe('AppImage AppRun', () => {
         symlinkSync('proton-drive-linux', old(after));
         run(after, [], { APPIMAGE: appImage() });
         expect(existsSync(recordPath(after))).toBe(true);
+        // The records are at the new name: what is at the old one since isn't the app's folder
+        rmSync(recordPath(after));
+        rmSync(old(after));
+        mkdirSync(old(after));
+        writeFileSync(path.join(path.dirname(recordPath(after)), 'ubuntu-sync-state.sqlite'), '');
+        run(after, [], { APPIMAGE: appImage() });
+        expect(existsSync(recordPath(after))).toBe(true);
     });
 
     test('(k2) a packaged copy of one piece blocks only that piece', () => {

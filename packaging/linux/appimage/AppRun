@@ -21,7 +21,8 @@ integrate_file_managers() {
   # The data folder's old name, until the service has renamed it and left a link there (#809)
   old="$data/proton-drive-ubuntu"
   if [ -d "$old" ] || [ -L "$old" ]; then
-    [ "$(readlink "$old")" = proton-drive-linux ] || rec="$old/appimage"
+    [ "$(readlink "$old")" = proton-drive-linux ] || [ -e "$data/proton-drive-linux/ubuntu-sync-state.sqlite" ] ||
+      rec="$old/appimage"
   fi
   host="${PROTONDRIVE_HOST_ROOT:-}" # a test hook: a fake root for the host's /usr
   kio=kio/servicemenus/protondrive.desktop

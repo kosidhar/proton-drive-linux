@@ -64,7 +64,8 @@ proton_app_dir() {
   fi
   data="${data:-$home/.local/share}"
   local old="$data/proton-drive-ubuntu"
-  if { [ -d "$old" ] || [ -L "$old" ]; } && [ "$(readlink "$old")" != proton-drive-linux ]; then
+  if { [ -d "$old" ] || [ -L "$old" ]; } && [ "$(readlink "$old")" != proton-drive-linux ] &&
+    [ ! -e "$data/proton-drive-linux/ubuntu-sync-state.sqlite" ]; then
     echo "$old"
   else
     echo "$data/proton-drive-linux"

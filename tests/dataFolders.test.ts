@@ -82,8 +82,8 @@ describe('the app data, cache and log folders (#809)', () => {
         oldInstall();
         writeFileSync(path.join(old(parents.data), DB), 'not a database, and long enough to be told from an empty one'.repeat(20));
         rmSync(path.join(old(parents.data), `${DB}-wal`), { force: true });
-        expect(await renameDataFolders(parents, idle)).toHaveLength(1);
-        expect(dataFolder(parents.data)).toBe(old(parents.data));
+        expect((await renameDataFolders(parents, idle)).join()).toContain("can't be read");
+        for (const parent of Object.values(parents)) expect(dataFolder(parent)).toBe(old(parent));
     });
 
     test('with something in both folders the old one stays in use, and neither is touched', async () => {
@@ -104,22 +104,55 @@ describe('the app data, cache and log folders (#809)', () => {
         expect(readdirSync(now(parents.data)).sort()).toContain('files');
     });
 
-    test("a link of the user's own to another disk is renamed itself, and what it points at stays", async () => {
+    test("a link of the user's own to another disk is left as it is, and stays in use", async () => {
         const disk = path.join(top, 'disk');
-        mkdirSync(disk);
-        writeFileSync(path.join(disk, 'kept'), 'kept');
-        symlinkSync(disk, old(parents.data));
-        expect(dataFolder(parents.data)).toBe(old(parents.data));
-        await renameDataFolders(parents, idle);
-        expect(readlinkSync(now(parents.data))).toBe(disk);
-        expect(readFileSync(path.join(dataFolder(parents.data), 'kept'), 'utf8')).toBe('kept');
+        for (const target of [disk, path.join(top, 'unplugged')]) {
+            rmSync(old(parents.data), { force: true });
+            mkdirSync(disk, { recursive: true });
+            symlinkSync(target, old(parents.data));
+            expect(await renameDataFolders(parents, idle)).toEqual([]);
+            expect(readlinkSync(old(parents.data))).toBe(target);
+            expect(dataFolder(parents.data)).toBe(old(parents.data)); // on a disk that isn't there too: no empty one is started beside it
+            expect(existsSync(now(parents.data))).toBe(false);
+        }
     });
 
-    test("one to a disk that isn't there is still the app's folder: no empty one is started beside it", async () => {
-        symlinkSync(path.join(top, 'unplugged'), old(parents.data));
+    test('nothing is renamed while anything else has the records open, such as a one-off sync', async () => {
+        oldInstall();
+        const other = new SyncStateDatabase(path.join(old(parents.data), DB));
+        try {
+            expect((await renameDataFolders(parents, idle)).join()).toContain('keeps its name');
+            for (const parent of Object.values(parents)) expect(dataFolder(parent)).toBe(old(parent));
+            other.setMeta('still', 'works');
+        } finally {
+            other.close();
+        }
         await renameDataFolders(parents, idle);
-        expect(dataFolder(parents.data)).toBe(old(parents.data));
-        expect(existsSync(now(parents.data))).toBe(false);
+        const db = new SyncStateDatabase(path.join(dataFolder(parents.data), DB));
+        expect(db.getMeta('still')).toBe('works');
+        db.close();
+    });
+
+    test('once renamed, the records are where they went, whatever is made at the old name later', async () => {
+        oldInstall();
+        await renameDataFolders(parents, idle);
+        // The link gone, and an older version, or a command begun before the rename, has made the old folder again
+        rmSync(old(parents.data));
+        mkdirSync(old(parents.data));
+        expect(dataFolder(parents.data)).toBe(now(parents.data));
+        new SyncStateDatabase(path.join(old(parents.data), DB)).close();
+        expect(dataFolder(parents.data)).toBe(now(parents.data));
+        expect((await renameDataFolders(parents, idle)).join()).toContain(old(parents.data)); // said, as it may hold files
+        expect(readdirSync(old(parents.data))).toContain(DB);
+        expect(readFileSync(path.join(dataFolder(parents.data), 'files', 'waiting.txt'), 'utf8')).toBe('not uploaded yet');
+    });
+
+    test('the XDG folders may be one and the same', async () => {
+        parents = { data: parents.data, cache: parents.data, state: parents.data };
+        mkdirSync(path.join(old(parents.data), 'files'), { recursive: true });
+        new SyncStateDatabase(path.join(old(parents.data), DB)).close();
+        expect(await renameDataFolders(parents, idle)).toHaveLength(1);
+        expect(readdirSync(now(parents.data)).sort()).toEqual(['files', DB]);
     });
 
     test('a rename cut short before the link leaves the new folder in use', () => {

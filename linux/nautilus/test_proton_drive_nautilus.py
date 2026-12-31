@@ -1172,6 +1172,9 @@ class AppImageTest(unittest.TestCase):
         os.unlink(old)
         os.makedirs(old)
         self.assertEqual(ext._appimage_record(), os.path.join(old, "appimage"))
+        # The records are at the new name: it has been renamed, and this is something else
+        open(os.path.join(self.data, "proton-drive-linux", "ubuntu-sync-state.sqlite"), "w").close()
+        self.assertEqual(ext._appimage_record(), self.record)
 
     def test_the_answer_is_kept_for_a_few_seconds_then_asked_again(self):
         self.installed(False)
